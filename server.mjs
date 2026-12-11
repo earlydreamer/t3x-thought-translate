@@ -1,0 +1,666 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+
+const MAX_CACHE_ENTRIES = 500;
+const MAX_INPUT_CHARS = 50_000;
+const CACHE_SAVE_DEBOUNCE_MS = 500;
+
+function assertHttpUrl(rawUrl, label = "endpointUrl") {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw new Error(`${label} is required.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`${label} is not a valid URL.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${label} must use http or https.`);
+  }
+  return parsed.toString();
+}
+
+function splitLongPiece(piece, maxChars) {
+  if (piece.length <= maxChars) return [{ chunk: piece, sepAfter: "" }];
+
+  const segments = [];
+  let cursor = 0;
+
+  while (cursor < piece.length) {
+    if (piece.length - cursor <= maxChars) {
+      segments.push({ chunk: piece.slice(cursor), sepAfter: "" });
+      break;
+    }
+
+    const slice = piece.slice(cursor, cursor + maxChars);
+    let splitAt = -1;
+
+    const lastNewline = slice.lastIndexOf("\n");
+    if (lastNewline >= Math.floor(maxChars * 0.4)) {
+      splitAt = lastNewline;
+    } else {
+      const sentenceMatches = [...slice.matchAll(/[.!?]\s+/g)];
+      const lastSentence = sentenceMatches.at(-1);
+      if (lastSentence && lastSentence.index >= Math.floor(maxChars * 0.4)) {
+        splitAt = lastSentence.index + 1;
+      } else {
+        const lastSpace = slice.lastIndexOf(" ");
+        if (lastSpace >= Math.floor(maxChars * 0.4)) {
+          splitAt = lastSpace;
+        }
+      }
+    }
+
+    if (splitAt <= 0) {
+      segments.push({ chunk: slice, sepAfter: "" });
+      cursor += maxChars;
+    } else {
+      const sepStart = cursor + splitAt;
+      const sepMatch = piece.slice(sepStart).match(/^(\s+)/);
+      const sep = sepMatch ? sepMatch[1] : "";
+      segments.push({
+        chunk: piece.slice(cursor, sepStart),
+        sepAfter: sep,
+      });
+      cursor = sepStart + sep.length;
+    }
+  }
+
+  return segments;
+}
+
+export function splitTextSegments(text, maxChars = 1800) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+  if (input.length <= maxChars) return [{ chunk: input, sepAfter: "" }];
+
+  const parts = input.split(/(\n{2,})/);
+  const tokens = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    tokens.push({
+      text: parts[i] ?? "",
+      sep: parts[i + 1] ?? "",
+    });
+  }
+
+  const out = [];
+  let current = "";
+
+  for (const token of tokens) {
+    if (!token.text && !token.sep) continue;
+
+    if (token.text.length > maxChars) {
+      if (current) {
+        out.push({ chunk: current, sepAfter: "\n\n" });
+        current = "";
+      }
+      const sub = splitLongPiece(token.text, maxChars);
+      for (let j = 0; j < sub.length; j += 1) {
+        const isLast = j === sub.length - 1;
+        out.push({
+          chunk: sub[j].chunk,
+          sepAfter: isLast ? token.sep : sub[j].sepAfter,
+        });
+      }
+      continue;
+    }
+
+    const candidate = current ? `${current}\n\n${token.text}` : token.text;
+    if (candidate.length > maxChars && current) {
+      out.push({ chunk: current, sepAfter: "\n\n" });
+      current = token.text;
+    } else {
+      current = candidate;
+    }
+  }
+
+  if (current) {
+    out.push({ chunk: current, sepAfter: "" });
+  }
+
+  return out;
+}
+
+export function splitTextChunks(text, maxChars = 1800) {
+  return splitTextSegments(text, maxChars).map((s) => s.chunk);
+}
+
+function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
+  const normalized = assertHttpUrl(rawUrl, label);
+  const parsed = new URL(normalized);
+  const p = parsed.pathname.replace(/\/+$/, "");
+  if (!p || p === "/") {
+    parsed.pathname = "/v1/chat/completions";
+  } else if (/\/v1$/i.test(p)) {
+    parsed.pathname = `${p}/chat/completions`;
+  }
+  return parsed.toString();
+}
+
+function resolveOpenAiModelsUrl(rawUrl) {
+  const parsed = new URL(assertHttpUrl(rawUrl, "endpointUrl"));
+  const p = parsed.pathname.replace(/\/+$/, "");
+  if (!p || p === "/") {
+    parsed.pathname = "/v1/models";
+  } else if (/\/chat\/completions$/i.test(p)) {
+    parsed.pathname = p.replace(/\/chat\/completions$/i, "/models");
+  } else if (/\/v1$/i.test(p)) {
+    parsed.pathname = `${p}/models`;
+  } else {
+    parsed.pathname = `${p}/models`;
+  }
+  return parsed.toString();
+}
+
+function extractOpenAiContent(data) {
+  const content = data?.choices?.[0]?.message?.content;
+  let text = "";
+  if (typeof content === "string") {
+    text = content.trim();
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .join("")
+      .trim();
+  }
+  return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
+}
+
+function detectMyMemorySourceLang(text, targetLang) {
+  const targetBase = String(targetLang || "").toLowerCase().split("-")[0];
+  if (targetBase === "en") return "autodetect";
+  const clean = String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ");
+  const latin = clean.match(/[A-Za-z]/g)?.length ?? 0;
+  const nonLatin =
+    clean.match(
+      /[\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
+    )?.length ?? 0;
+  if (latin > 0 && nonLatin / Math.max(1, latin + nonLatin) < 0.05) {
+    return "en";
+  }
+  return "autodetect";
+}
+
+async function parseJsonResponse(res, providerLabel) {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(`${providerLabel} returned an invalid non-JSON response.`);
+  }
+}
+
+export const PROVIDERS = {
+  async mymemory(req, fetchImpl) {
+    const segments = splitTextSegments(req.text, 420);
+    const out = [];
+
+    for (const seg of segments) {
+      if (!seg.chunk.trim()) {
+        out.push(seg.chunk + seg.sepAfter);
+        continue;
+      }
+      const srcLang = detectMyMemorySourceLang(seg.chunk, req.targetLang);
+      const langpair = `${srcLang}|${req.targetLang}`;
+      const url =
+        `https://api.mymemory.translated.net/get` +
+        `?q=${encodeURIComponent(seg.chunk)}` +
+        `&langpair=${encodeURIComponent(langpair)}`;
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        throw new Error(`MyMemory returned HTTP ${res.status}`);
+      }
+      const data = await parseJsonResponse(res, "MyMemory");
+      if (data?.quotaFinished === true) {
+        throw new Error(
+          "MyMemory daily free quota finished. Switch engine to OpenAI-compatible (Ollama/OpenAI) in settings.",
+        );
+      }
+      if (Number(data?.responseStatus) !== 200) {
+        throw new Error(
+          typeof data?.responseDetails === "string" && data.responseDetails.trim()
+            ? `MyMemory error: ${data.responseDetails.trim()}`
+            : `MyMemory returned status ${data?.responseStatus ?? "unknown"}`,
+        );
+      }
+      const translatedChunk = data?.responseData?.translatedText;
+      if (typeof translatedChunk !== "string" || !translatedChunk.trim()) {
+        throw new Error("MyMemory returned an empty translation.");
+      }
+      out.push(translatedChunk + seg.sepAfter);
+    }
+
+    return out.join("");
+  },
+
+  async "openai-compatible"(req, fetchImpl) {
+    const endpointUrl = resolveOpenAiChatUrl(req.endpointUrl, "endpointUrl");
+    const model = typeof req.model === "string" ? req.model.trim() : "";
+    if (!model) {
+      throw new Error("model is required for openai-compatible engine.");
+    }
+
+    const headers = { "Content-Type": "application/json" };
+    const baseBody = {
+      model,
+      temperature: 0.1,
+      messages: [
+        {
+          role: "system",
+          content:
+            `Translate the following reasoning/thought text into ${req.targetLang}. ` +
+            `Preserve file paths, CLI commands, code identifiers, error messages, and Markdown formatting verbatim. ` +
+            `Output only the translated text with no extra commentary.`,
+        },
+        {
+          role: "user",
+          content: req.text,
+        },
+      ],
+    };
+
+    let res = await fetchImpl(endpointUrl, {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(45_000),
+      body: JSON.stringify({
+        ...baseBody,
+        chat_template_kwargs: { enable_thinking: false },
+        reasoning_effort: "none",
+      }),
+    });
+    if (res.status === 400 || res.status === 422) {
+      res = await fetchImpl(endpointUrl, {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify(baseBody),
+      });
+    }
+
+    if (!res.ok) {
+      throw new Error(`OpenAI-compatible endpoint returned HTTP ${res.status}`);
+    }
+    const data = await parseJsonResponse(res, "OpenAI-compatible endpoint");
+    const translated = extractOpenAiContent(data);
+    if (!translated) {
+      throw new Error("OpenAI-compatible endpoint returned empty content.");
+    }
+    return translated;
+  },
+};
+
+export function createTranslatorService({
+  fetchImpl = globalThis.fetch,
+  dataDir = null,
+  log = () => {},
+  maxCacheEntries = MAX_CACHE_ENTRIES,
+} = {}) {
+  if (typeof fetchImpl !== "function") {
+    throw new Error("fetch implementation is required.");
+  }
+
+  const cachePath = dataDir ? path.join(dataDir, "cache.json") : null;
+  const cache = new Map();
+  let loadPromise = null;
+  let saveTimer = null;
+  let cacheDirty = false;
+
+  async function ensureLoaded() {
+    if (!cachePath) return;
+    if (loadPromise) return loadPromise;
+
+    loadPromise = (async () => {
+      try {
+        const raw = await fs.readFile(cachePath, "utf8");
+        const parsed = JSON.parse(raw);
+        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        for (const item of entries) {
+          if (
+            Array.isArray(item) &&
+            typeof item[0] === "string" &&
+            item[1] &&
+            typeof item[1].translatedText === "string"
+          ) {
+            cache.set(item[0], {
+              translatedText: item[1].translatedText,
+              usedEngine:
+                typeof item[1].usedEngine === "string"
+                  ? item[1].usedEngine
+                  : "mymemory",
+            });
+          }
+        }
+      } catch {
+        // Cache file missing or malformed — start cleanly with empty cache.
+      }
+    })();
+
+    return loadPromise;
+  }
+
+  async function flushCacheToDisk() {
+    if (!cachePath || !cacheDirty) return;
+    cacheDirty = false;
+    const payload = JSON.stringify({
+      version: 1,
+      entries: [...cache.entries()],
+    });
+
+    try {
+      await fs.mkdir(dataDir, { recursive: true });
+      const tmpPath = `${cachePath}.tmp.${process.pid}.${Math.random()
+        .toString(16)
+        .slice(2, 8)}`;
+      try {
+        await fs.writeFile(tmpPath, payload, "utf8");
+        await fs.rename(tmpPath, cachePath);
+      } catch {
+        await fs.unlink(tmpPath).catch(() => {});
+        await fs.writeFile(cachePath, payload, "utf8");
+      }
+    } catch (error) {
+      log("Failed to write translation cache:", error?.message ?? error);
+    }
+  }
+
+  function scheduleSave() {
+    if (!cachePath) return;
+    cacheDirty = true;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      flushCacheToDisk();
+    }, CACHE_SAVE_DEBOUNCE_MS);
+    saveTimer.unref?.();
+  }
+
+  function buildCacheKey(req) {
+    const endpointKey =
+      req.engine === "openai-compatible"
+        ? String(req.endpointUrl || "").trim()
+        : "";
+    const modelKey =
+      req.engine === "openai-compatible" ? String(req.model || "").trim() : "";
+    return crypto
+      .createHash("sha256")
+      .update(
+        `${req.engine}|${req.targetLang}|${endpointKey}|${modelKey}|${req.text}`,
+      )
+      .digest("hex");
+  }
+
+  function touchCacheGet(key) {
+    if (!cache.has(key)) return null;
+    const entry = cache.get(key);
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry;
+  }
+
+  function setCacheEntry(key, value) {
+    if (cache.has(key)) {
+      cache.delete(key);
+    } else if (cache.size >= maxCacheEntries) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+    cache.set(key, value);
+    scheduleSave();
+  }
+
+  async function translate(rawReq) {
+    const req = rawReq && typeof rawReq === "object" ? rawReq : {};
+    const text = typeof req.text === "string" ? req.text : "";
+    if (!text.trim()) {
+      return { translatedText: text, usedEngine: "none", cached: true };
+    }
+    if (text.length > MAX_INPUT_CHARS) {
+      throw new Error(
+        `Thought text exceeds maximum limit of ${MAX_INPUT_CHARS} characters.`,
+      );
+    }
+
+    const engine =
+      typeof req.engine === "string" && req.engine.trim()
+        ? req.engine.trim()
+        : "mymemory";
+    if (!Object.hasOwn(PROVIDERS, engine)) {
+      throw new Error(`Unsupported translation engine: ${engine}`);
+    }
+
+    const targetLang =
+      typeof req.targetLang === "string" && req.targetLang.trim()
+        ? req.targetLang.trim()
+        : "ko";
+
+    await ensureLoaded();
+
+    const normalizedReq = {
+      text,
+      engine,
+      targetLang,
+      endpointUrl: req.endpointUrl,
+      model: req.model,
+    };
+
+    const cacheKey = buildCacheKey(normalizedReq);
+    const hit = touchCacheGet(cacheKey);
+    if (hit) {
+      return {
+        translatedText: hit.translatedText,
+        usedEngine: hit.usedEngine,
+        cached: true,
+      };
+    }
+
+    const providerFn = PROVIDERS[engine];
+    const translatedText = await providerFn(normalizedReq, fetchImpl);
+    setCacheEntry(cacheKey, {
+      translatedText,
+      usedEngine: engine,
+    });
+
+    return {
+      translatedText,
+      usedEngine: engine,
+      cached: false,
+    };
+  }
+
+  async function clearCache() {
+    await ensureLoaded();
+    const cleared = cache.size;
+    cache.clear();
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    cacheDirty = false;
+    if (cachePath) {
+      await fs.unlink(cachePath).catch(() => {});
+    }
+    return { ok: true, cleared };
+  }
+
+  async function detectLocalModels(rawReq = {}) {
+    const defaultProbes = [
+      {
+        engine: "Ollama",
+        probeUrl: "http://127.0.0.1:11434/api/tags",
+        endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        kind: "ollama",
+      },
+      {
+        engine: "LM Studio",
+        probeUrl: "http://127.0.0.1:1234/v1/models",
+        endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        kind: "openai",
+      },
+    ];
+
+    const probes = [];
+    const diagnostics = [];
+    const customEndpoint =
+      typeof rawReq?.endpointUrl === "string" ? rawReq.endpointUrl.trim() : "";
+    if (customEndpoint) {
+      try {
+        const chatUrl = resolveOpenAiChatUrl(customEndpoint, "endpointUrl");
+        const modelsUrl = resolveOpenAiModelsUrl(customEndpoint);
+        const parsed = new URL(chatUrl);
+        if (
+          !defaultProbes.some(
+            (p) => p.endpointUrl.toLowerCase() === chatUrl.toLowerCase(),
+          )
+        ) {
+          probes.push({
+            engine: parsed.host,
+            probeUrl: modelsUrl,
+            endpointUrl: chatUrl,
+            kind: "openai",
+            custom: true,
+          });
+        }
+      } catch (error) {
+        diagnostics.push({
+          engine: customEndpoint,
+          probeUrl: customEndpoint,
+          endpointUrl: customEndpoint,
+          custom: true,
+          code: "invalid-url",
+          message: String(error?.message ?? error),
+        });
+      }
+    }
+    for (const p of defaultProbes) {
+      probes.push({ ...p, custom: false });
+    }
+
+    const results = await Promise.all(
+      probes.map(async (probe) => {
+        try {
+          const res = await fetchImpl(probe.probeUrl, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(2500),
+          });
+          if (!res.ok) {
+            diagnostics.push({
+              engine: probe.engine,
+              probeUrl: probe.probeUrl,
+              endpointUrl: probe.endpointUrl,
+              custom: Boolean(probe.custom),
+              code: res.status === 403 ? "http-403" : "http-error",
+              status: res.status,
+            });
+            return null;
+          }
+          let data;
+          try {
+            data = await res.json();
+          } catch {
+            diagnostics.push({
+              engine: probe.engine,
+              probeUrl: probe.probeUrl,
+              endpointUrl: probe.endpointUrl,
+              custom: Boolean(probe.custom),
+              code: "non-json",
+            });
+            return null;
+          }
+          const list =
+            probe.kind === "ollama"
+              ? (Array.isArray(data?.models) ? data.models : []).map((m) =>
+                  typeof m?.name === "string" ? m.name.trim() : "",
+                )
+              : (Array.isArray(data?.data) ? data.data : [])
+                  .filter((m) => m?.meta?.llamaswap?.type !== "alias")
+                  .map((m) => (typeof m?.id === "string" ? m.id.trim() : ""));
+          return {
+            engine: probe.engine,
+            endpointUrl: probe.endpointUrl,
+            models: list.filter(Boolean),
+          };
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          diagnostics.push({
+            engine: probe.engine,
+            probeUrl: probe.probeUrl,
+            endpointUrl: probe.endpointUrl,
+            custom: Boolean(probe.custom),
+            code: /timeout|aborted/i.test(msg) ? "timeout" : "cors-or-offline",
+            message: msg,
+          });
+          return null;
+        }
+      }),
+    );
+
+    const detectedEngines = [];
+    const models = [];
+    const seen = new Set();
+
+    for (const item of results) {
+      if (!item) continue;
+      detectedEngines.push(item.engine);
+      for (const model of item.models) {
+        const key = `${item.endpointUrl}|${model}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        models.push({
+          engine: item.engine,
+          endpointUrl: item.endpointUrl,
+          model,
+          label: `${item.engine} · ${model}`,
+        });
+      }
+    }
+
+    return { models, detectedEngines, via: "server", diagnostics };
+  }
+
+  async function status() {
+    await ensureLoaded();
+    return {
+      providers: Object.keys(PROVIDERS),
+      cacheSize: cache.size,
+    };
+  }
+
+  function dispose() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+
+  return {
+    translate,
+    clearCache,
+    detectLocalModels,
+    status,
+    dispose,
+    flushCacheToDisk,
+  };
+}
+
+export function activate(t3x) {
+  const service = createTranslatorService({
+    dataDir: t3x?.dataDir,
+    log: (...args) => t3x?.log?.(...args),
+  });
+
+  t3x.handle("translate", (req) => service.translate(req));
+  t3x.handle("clearCache", () => service.clearCache());
+  t3x.handle("detectLocalModels", (req) => service.detectLocalModels(req));
+  t3x.handle("status", () => service.status());
+
+  return () => {
+    service.dispose();
+  };
+}
