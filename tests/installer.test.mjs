@@ -340,15 +340,45 @@ test("cleanupPluginServerArtifacts removes only plugin artifacts and preserves T
   }
 });
 
-test("manage.cjs install --dry-run detects official T3 Code without vendor directory", () => {
-  const out = execFileSync(
-    process.execPath,
-    [path.join(ROOT_DIR, "installer", "manage.cjs"), "install", "--dry-run"],
-    { encoding: "utf8" },
-  );
-  assert.match(out, /\[dry-run\]/);
-  assert.match(out, /t3x-thought-translate/);
-  assert.match(out, /ZiHao256\/t3code-extensions/);
+async function createMockOfficialT3Env({ executable = false } = {}) {
+  const localAppData = await fsp.mkdtemp(path.join(os.tmpdir(), "t3x-mock-official-"));
+  const officialDir = path.join(localAppData, "Programs", "t3code");
+  await fsp.mkdir(officialDir, { recursive: true });
+  const exePath = path.join(officialDir, "T3 Code (Beta).exe");
+  if (executable) {
+    try {
+      fs.linkSync(process.execPath, exePath);
+    } catch {
+      fs.copyFileSync(process.execPath, exePath);
+    }
+  } else {
+    await fsp.writeFile(exePath, "");
+  }
+  return {
+    localAppData,
+    officialDir,
+    exePath,
+    cleanup: () => fsp.rm(localAppData, { recursive: true, force: true, maxRetries: 3 }),
+  };
+}
+
+test("manage.cjs install --dry-run detects official T3 Code without vendor directory", async () => {
+  const mock = await createMockOfficialT3Env();
+  try {
+    const args = [path.join(ROOT_DIR, "installer", "manage.cjs"), "install", "--dry-run"];
+    if (process.platform !== "win32") {
+      args.push("--source", mock.officialDir);
+    }
+    const out = execFileSync(process.execPath, args, {
+      encoding: "utf8",
+      env: { ...process.env, LOCALAPPDATA: mock.localAppData },
+    });
+    assert.match(out, /\[dry-run\]/);
+    assert.match(out, /t3x-thought-translate/);
+    assert.match(out, /ZiHao256\/t3code-extensions/);
+  } finally {
+    await mock.cleanup();
+  }
 });
 
 test("buildDist generates clean plugin zip (default) and lightweight vendor-free installer zip", async () => {
@@ -410,27 +440,36 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
     assert.equal(fs.readFileSync(installCmd, "utf8").includes("\r\n"), true);
     assert.equal(fs.readFileSync(uninstallCmd, "utf8").includes("\r\n"), true);
 
-    const cmdOut = execFileSync(
-      "cmd.exe",
-      ["/c", installCmd, "--shared", "--dry-run"],
-      { encoding: "utf8" },
-    );
-    assert.match(cmdOut, /\[dry-run\]/);
-    assert.match(cmdOut, /ZiHao256\/t3code-extensions/);
-
-    // Verify Electron fallback runtime when Node.js is absent from PATH
-    const electronFallbackOut = execFileSync(
-      "cmd.exe",
-      ["/c", installCmd, "--isolated", "--dry-run"],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${process.env.SystemRoot || "C:\\Windows"}\\System32`,
+    const mock = await createMockOfficialT3Env({ executable: true });
+    try {
+      const cmdOut = execFileSync(
+        "cmd.exe",
+        ["/c", installCmd, "--shared", "--dry-run"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, LOCALAPPDATA: mock.localAppData },
         },
-      },
-    );
-    assert.match(electronFallbackOut, /\[dry-run\]/);
-    assert.match(electronFallbackOut, /3775/);
+      );
+      assert.match(cmdOut, /\[dry-run\]/);
+      assert.match(cmdOut, /ZiHao256\/t3code-extensions/);
+
+      // Verify Electron fallback runtime when Node.js is absent from PATH
+      const electronFallbackOut = execFileSync(
+        "cmd.exe",
+        ["/c", installCmd, "--isolated", "--dry-run"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LOCALAPPDATA: mock.localAppData,
+            PATH: `${process.env.SystemRoot || "C:\\Windows"}\\System32`,
+          },
+        },
+      );
+      assert.match(electronFallbackOut, /\[dry-run\]/);
+      assert.match(electronFallbackOut, /3775/);
+    } finally {
+      await mock.cleanup();
+    }
   }
 });
