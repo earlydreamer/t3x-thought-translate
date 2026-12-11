@@ -1,96 +1,117 @@
-# Thought Translate (`t3x-thought-translate`)
+<div align="center">
+  <h1>Thought Translate</h1>
+  <p>T3 Code의 Thought(추론) 버블을 클릭·자동·실시간 스트리밍으로 번역하는 T3 Code Extensions 플러그인</p>
+</div>
 
-T3 Code의 `Thought` 추론 버블에 원클릭 번역 버튼, 선택적 자동 번역, 실험적 실시간 스트리밍 번역 기능을 추가하는 [`ZiHao256/t3code-extensions`](https://github.com/ZiHao256/t3code-extensions) 호환 플러그인입니다.
+<div align="center">
 
-이 저장소는 **마켓플레이스 공식 배포를 기본**으로 하며, `t3code-extensions`가 아직 설치되어 있지 않은 Windows 사용자를 위해 업스트림 최신 버전을 자동으로 내려받아 설치하고 플러그인을 올려주는 **병행 원클릭 설치기**를 함께 제공합니다.
+[![릴리스][release-shield]][release-url] [![T3 Code Extensions][host-shield]][host-url] [![MIT 라이선스][license-shield]][license-url] [![빌드][checks-shield]][checks-url]
 
----
+</div>
 
-## 설치 방법
-
-### 1. 확장 마켓플레이스 설치 (기본 / 권장 — macOS · Linux · Windows 공통)
-
-이미 `T3 Code Extensions`를 사용 중이라면 별도 설치기 없이 공식 방식으로 바로 설치하고 앱 내 자동 업데이트를 받을 수 있습니다.
-
-1. `T3 Code Extensions`에서 **Settings → Extensions → Browse**로 이동합니다.
-2. **`Thought Translate`** 를 검색해 **Install**을 클릭하거나, GitHub 저장소 URL(`https://github.com/earlydreamer/t3x-thought-translate`)을 직접 입력해 설치합니다.
-   - 오프라인/수동 설치가 필요하면 GitHub Release의 **`t3x-thought-translate-v*.zip`** 파일을 확장 설정 페이지에서 ZIP으로 가져올 수 있습니다.
-3. 설치 후 `Thought` 버블 끝에 **`번역` / `원문`** 토글 버튼이 자동으로 나타납니다.
-
-> **GitHub 마켓플레이스 노출 요건**: 이 저장소를 GitHub에 공개할 때 저장소 Topic에 `t3code-extension`을 추가하고 `v*` 태그로 Release를 발행하면 `T3 Code Extensions` 커뮤니티 마켓에 자동 노출됩니다.
+<div align="center">
+  <a href="#설치-방법">설치 방법</a> &middot;
+  <a href="#주요-기능">주요 기능</a> &middot;
+  <a href="#설정">설정</a> &middot;
+  <a href="#외부-연결과-데이터">외부 연결과 데이터</a> &middot;
+  <a href="https://github.com/earlydreamer/t3x-thought-translate/releases">다운로드</a>
+</div>
 
 ---
 
-### 2. 원클릭 설치기 (병행 배포 — Windows, `t3code-extensions` 미설치 사용자용)
+## 개발 목적
 
-`t3code-extensions`를 따로 설치하기 번거로운 경우 GitHub Release의 **`t3-thought-translate-installer-win-x64-v*.zip`** 을 사용합니다.
-
-- 업스트림 `ZiHao256/t3code-extensions` 코드를 저장소에 복제(벤더링)하지 않고, 설치 실행 시 **공식 업스트림 최신 릴리즈를 직접 내려받아 그대로 설치**한 뒤 `Thought Translate` 플러그인을 자동 등록합니다.
-- 공식 T3 Code 원본 파일은 수정하지 않으며, Node.js가 없어도 공식 T3 Code의 내장 Electron 런타임으로 동작합니다.
-
-1. 실행 중인 공식 T3 Code를 종료합니다.
-2. `t3-thought-translate-installer-win-x64-v*.zip` 압축을 풀고 **`Install.cmd`** 를 실행합니다.
-   - 기본값(**공유 모드**, Enter): 기존 `~/.t3` 대화 기록·설정 유지
-   - 독립 모드(`--isolated`): `%APPDATA%\t3-extensions-profile` 및 포트 `3775`로 분리 실행
-   - 특정 업스트림 버전 고정 필요 시: `Install.cmd --upstream-ref v0.12.1`
-3. 시작 메뉴의 **`T3 Code Extensions`** 를 실행합니다.
-4. **제거**: Windows **설정 → 앱 → 설치된 앱**에서 `T3 Code Extensions (Thought Translate)` 제거 또는 **`Uninstall.cmd`** 실행 (공식 T3 Code와 `~/.t3` 대화 기록은 보존됩니다).
-
----
+T3 Code에서 에이전트의 추론 과정은 영어로 출력되는 경우가 많습니다. 매번 복사해 번역기에 옮기는 번거로움을 줄이고, 유료 API 없이 무료 공개 API나 내 PC의 로컬 LLM으로 추론 버블을 바로 읽을 수 있도록 만든 플러그인입니다.
 
 ## 주요 기능
 
-- **전 추론 버블 비침습 번역**: 완료된 토글 버블(`div[data-v2-item-type="reasoning"]`), 진행 중 비토글 버블, 도구 호출 없는 첫 추론 그룹(`s1` 단독 컨테이너), 진행 중 미리보기(`work-live`)까지 감지해 버블 끝에 `번역` / `원문` / `스트리밍 중` 토글 버튼을 제공합니다(접힌 버블에서 누르면 자동 펼침 후 번역).
-- **수동 우선 + 세밀한 자동화 토글 (`Settings → Extensions → Thought Translate`)**:
-  - **자동 번역** (기본 꺼짐): 펼쳐진 버블이 안정화되면(700ms) 자동 번역(최대 동시 2개).
-  - **실시간 스트리밍 번역 (실험적, 기본 꺼짐)**: 진행 중 `Thinking` 버블을 완성된 문장·문단 단위로 `250ms` 스로틀 증분 번역합니다. 로컬 LLM 사용 시 OpenAI 호환 **`stream: true` SSE 토큰 스트리밍**으로 첫 토큰부터 실시간 표시합니다.
-  - **접힌 버블 1줄 요약 번역** (기본 꺼짐): 접힌 `Thought` 버블을 펼치지 않고 화면에 보이는 항목부터 헤더의 1줄 요약을 번역합니다.
-  - **새 추론 버블 자동 펼치기 (실험적, 기본 꺼짐)**: 대화 중 새로 생성되는 `Thinking` / `Thought` 버블만 1회 자동으로 펼칩니다. 스레드 로드/전환 시 과거 버블 배치는 건드리지 않아 스크롤 폭주를 방지하며, 직접 접은 버블은 다시 펼치지 않습니다.
-  - 그 외 **표시 방식**(`원문 대체` / `원문 아래 병기`), **플러그인 UI 언어**(`자동` / `한국어` / `English`), **목표 언어**(`ko`, `en`, `ja`, `zh-CN`), **이미 목표 언어면 자동 번역 건너뛰기**를 지원합니다.
-- **검증된 번역 엔진 2종 + 명시적 폴백 체인 (어댑터 레지스트리 기반)**:
-  - **MyMemory (기본)**: API 키 없이 즉시 동작하는 무료 공개 REST API(420자 청킹·일일 무료 한도 감지). 원문 텍스트가 MyMemory 공개 API로 전송됩니다.
-  - **로컬 / 사설 LLM (Ollama · LM Studio · llama.cpp)**: 실행 중인 Ollama(`11434`), LM Studio(`1234`), 또는 직접 입력한 OpenAI 호환 서버의 모델 목록을 자동 감지해 드롭다운으로 제공합니다(`Enter` 또는 `다시 감지`, 실패 시 Mixed Content / HTTP 403 / CORS / non-JSON 원인 진단 표시). Gemma 4 · Qwen3 같은 추론 가능 소형 모델의 번역 지연을 막기 위해 `chat_template_kwargs: { enable_thinking: false }`와 `reasoning_effort: "none"`을 자동 적용하고, 미지원 서버(`400`/`422`)에서는 자동으로 제거해 재시도합니다.
-  - **명시적 폴백 엔진** (기본 `사용 안 함`): 로컬 원문이 동의 없이 외부로 전송되지 않도록 기본은 비활성이며, 사용자가 예비 엔진을 직접 선택한 경우에만 1차 실패 시 폴백으로 전환하고 `(폴백)` 배지를 표시합니다. 폴백까지 실패하면 각 엔진의 실패 원인을 함께 안내합니다.
-  - **백엔드 우선 + 렌더러 직접 폴백**: `t3x-server`(`server.mjs`)가 활성화된 환경에서는 Node 백엔드에서 CORS·Mixed Content 제약 없이 통신하며, `rpc.pipe`가 없는 환경(웹 클라이언트 또는 공식 `t3.exe serve` 상시 서비스 공유 시)에서는 렌더러 직접 `fetch()`로 자동 전환합니다.
-- **이중 LRU 캐시**: 클라이언트 메모리 LRU(300건) + 백엔드 디스크 LRU(500건).
+- **버블별 번역 버튼** — 추론 버블 끝에 `번역` / `원문` 버튼을 추가합니다. 접힌 버블에서 누르면 펼친 뒤 번역합니다.
+- **선택적 자동화와 실시간 스트리밍** — 기본은 버튼을 눌렀을 때만 번역하는 수동 방식입니다. 설정에서 자동 번역, 추론 진행 중 실시간 스트리밍 번역, 접힌 버블 1줄 요약 번역, 새 추론 버블 자동 펼치기를 각각 켜고 끌 수 있습니다.
+- **무료 API와 로컬 LLM 지원** — 별도 설정 없이 바로 동작하는 MyMemory와 내 PC·사설 네트워크의 OpenAI 호환 서버(Ollama · LM Studio · llama.cpp 등)를 지원합니다. 실행 중인 로컬 서버의 모델 목록을 자동으로 감지합니다.
+- **명시적 폴백 엔진** — 기본 엔진이 실패했을 때 시도할 예비 엔진을 직접 지정할 수 있습니다. 기본값은 `사용 안 함`입니다.
 
-## 로컬 LLM 연결 참고 (브라우저 직접 연결 모드)
+## 실행을 위해 필요한 것
 
-`T3 Code Extensions`가 자체 `t3x-server` 백엔드로 실행 중이면 별도 CORS 설정 없이 로컬·사설 서버에 바로 연결됩니다. 다만 공식 `t3.exe serve` 백그라운드 서비스와 공유 실행 중이라 `rpc.pipe`가 없는 경우에는 렌더러 `fetch()`로 폴백되며, 공식 T3 Code가 외부 요청의 `Origin` 헤더를 제거하므로 다음 조건이 필요합니다.
+| 항목 | 설명 |
+| --- | --- |
+| 실행 환경 | `T3 Code Extensions` (또는 Windows에서 공식 `T3 Code (Beta)` + 원클릭 설치기) |
+| 번역 수단 | MyMemory 무료 공개 API(기본) 또는 OpenAI 호환 로컬·사설 LLM 서버 |
 
-- **LM Studio**: `lms server start --cors`로 루프백 CORS 활성화 (테스트·사용 후 `lms server stop; lms server start`로 원복 가능).
-- **원격 사설 서버**: 평문 `http://`는 Electron Secure Context에서 Mixed Content로 차단되므로 HTTPS 엔드포인트가 필요합니다.
+로컬 LLM을 사용할 때는 모델의 동작 방식에 따라 번역 속도와 결과가 달라질 수 있습니다. Gemma 4·Qwen3 같은 추론 가능 모델의 지연을 줄이기 위해 thinking 비활성화 옵션을 함께 전송하며, 미지원 서버에서는 자동으로 제외해 다시 요청합니다. 개발 시 테스트한 환경은 LM Studio 기반 `google/gemma-4-e4b`입니다.
 
-## 로드맵
+## 설치 방법
 
-1. **v0.1 (현재)**: MyMemory + 로컬/사설 OpenAI 호환 LLM, 명시적 폴백 체인, SSE 토큰 스트리밍 & reasoning 자동 비활성화, 전 추론 DOM 스트리밍·접힌 요약·자동 펼치기 지원
-2. **다음 단계**: Firefox 방식 오픈소스 로컬 WASM 번역 엔진(`Bergamot` / MarianMT int8) PoC 및 오프라인 엔진 추가
-3. **확장**: 추가 번역 프로바이더(DeepL 등) 실기 검증 후 순차 추가
+### 1. T3 Code Extensions에서 설치 (macOS · Linux · Windows)
 
----
+이미 `T3 Code Extensions`를 사용 중이라면 앱 안에서 바로 설치합니다.
 
-## 개발 및 릴리즈
+1. `T3 Code Extensions`의 **Settings → Extensions → Browse**를 엽니다.
+2. `Thought Translate`를 검색해 설치하거나 저장소 주소(`https://github.com/earlydreamer/t3x-thought-translate`)를 입력합니다.
+3. 수동 설치가 필요하면 [릴리스 페이지][release-url]에서 `t3x-thought-translate-v*.zip`을 받아 확장 설정에서 ZIP으로 가져옵니다.
 
-```powershell
-# 문법 검사 및 전체 단위 테스트
+### 2. Windows 원클릭 설치기 (`t3code-extensions` 미설치 시)
+
+`t3code-extensions`가 아직 설치되어 있지 않은 Windows 환경에서는 [릴리스 페이지][release-url]의 `t3-thought-translate-installer-win-x64-v*.zip`을 사용할 수 있습니다. 공식 T3 Code 원본 파일은 수정하지 않으며, 실행 시 공식 `ZiHao256/t3code-extensions` 최신 릴리즈를 내려받아 설치하고 플러그인을 등록합니다.
+
+1. 실행 중인 공식 T3 Code를 종료합니다.
+2. 압축을 풀고 `Install.cmd`를 실행합니다.
+   - 기본값(`--shared`): 기존 `~/.t3` 대화 기록과 설정을 유지합니다.
+   - 독립 모드(`--isolated`): 별도 프로필(`%APPDATA%\t3-extensions-profile`)과 포트 `3775`로 실행합니다.
+   - 특정 업스트림 버전 고정: `Install.cmd --upstream-ref v0.12.1`
+3. 시작 메뉴에서 `T3 Code Extensions`를 실행합니다.
+4. 제거는 Windows **설정 → 앱 → 설치된 앱**의 `T3 Code Extensions (Thought Translate)` 또는 `Uninstall.cmd`에서 진행합니다. 공식 T3 Code와 `~/.t3` 데이터는 유지됩니다.
+
+## 설정
+
+**Settings → Extensions → Thought Translate**에서 모든 옵션을 조정할 수 있습니다.
+
+| 분류 | 항목 |
+| --- | --- |
+| 기본 동작 | 플러그인 UI 언어(`자동` · `한국어` · `English`), 자동 번역, 실시간 스트리밍 번역 (실험적), 접힌 버블 1줄 요약 번역, 새 추론 버블 자동 펼치기 (실험적), 표시 방식(`원문 대체` · `원문 아래 병기`), 목표 언어(`ko` · `en` · `ja` · `zh-CN`), 이미 목표 언어면 자동 번역 건너뛰기 |
+| 번역 엔진 | 기본 엔진(`MyMemory` · `로컬 / 사설 LLM`), 폴백 엔진(`사용 안 함` · 예비 엔진), 감지된 로컬 모델 및 `다시 감지`, 엔드포인트 URL, 모델 이름 |
+| 캐시 및 관리 | 번역 캐시 비우기 |
+
+## 로컬 서버 연결 참고
+
+`T3 Code Extensions`가 자체 확장 백엔드로 실행 중이면 별도 CORS 설정 없이 로컬·사설 서버에 연결합니다. 공식 `t3.exe serve` 백그라운드 서비스를 공유 실행 중이라 브라우저에서 직접 요청하는 환경에서는 다음 조건이 필요합니다.
+
+- **LM Studio**: `lms server start --cors`로 로컬 CORS를 허용합니다.
+- **원격 사설 서버**: 평문 `http://`는 Electron 보안 정책으로 차단되므로 HTTPS 주소가 필요합니다.
+
+## 외부 연결과 데이터
+
+번역 원문과 결과를 별도 개발자 서버로 수집하지 않습니다. 번역 캐시는 로컬 메모리와 디스크에만 저장합니다.
+
+| 연결 대상 | 연결 시점 | 보내는 정보 |
+| --- | --- | --- |
+| MyMemory 공개 API | MyMemory로 번역할 때 | 추론 버블 원문, 언어 쌍 |
+| 지정한 로컬·사설 LLM 서버 | 로컬·사설 LLM으로 모델 감지·번역할 때 | 모델 목록 조회 요청, 추론 버블 원문과 번역 지시 |
+| GitHub (`ZiHao256/t3code-extensions`) | Windows 원클릭 설치기를 실행할 때만 | 최신 업스트림 릴리즈 다운로드 요청 |
+
+## 개발 및 빌드
+
+Node.js 22 이상이 필요합니다.
+
+```text
 npm test
-
-# 배포 아티팩트 생성 (dist/)
-npm run dist            # 플러그인 ZIP + Windows 원클릭 설치기 ZIP 모두 생성
-npm run dist:plugin     # 마켓플레이스/수동 설치용 순수 플러그인 ZIP만 생성
-npm run dist:installer  # Windows 원클릭 설치기 ZIP만 생성
-
-# 로컬 설치/상태/제거 CLI
-node installer/manage.cjs install --dry-run
-npm run status
-npm run uninstall
+npm run dist
+npm run dist:plugin
+npm run dist:installer
 ```
 
-`v*` 태그를 푸시하면 `.github/workflows/release.yml`이 테스트와 2종 `.zip` 빌드를 실행하고 GitHub Release에 자동으로 첨부합니다.
+## 문의
 
----
+- 버그 제보 및 기능 제안: [GitHub Issues](https://github.com/earlydreamer/t3x-thought-translate/issues)
 
-## 라이선스 및 서드파티 고지
+## 라이선스
 
-- 이 저장소의 모든 코드는 [MIT License](./LICENSE)로 배포됩니다.
-- 이 플러그인은 [`ZiHao256/t3code-extensions`](https://github.com/ZiHao256/t3code-extensions) (MIT License) 확장 호스트 규격을 따르며, 병행 원클릭 설치기는 실행 시 공식 업스트림 릴리즈를 내려받아 실행합니다.
+이 저장소의 코드는 [MIT 라이선스](LICENSE)를 따릅니다. [`ZiHao256/t3code-extensions`][host-url] (MIT 라이선스) 확장 규격을 사용합니다.
+
+[release-shield]: https://img.shields.io/github/v/release/earlydreamer/t3x-thought-translate?style=flat-square&color=5B5BD6
+[release-url]: https://github.com/earlydreamer/t3x-thought-translate/releases
+[host-shield]: https://img.shields.io/badge/T3_Code_Extensions-api_v6-1F2937?style=flat-square
+[host-url]: https://github.com/ZiHao256/t3code-extensions
+[license-shield]: https://img.shields.io/badge/license-MIT-blue?style=flat-square
+[license-url]: https://github.com/earlydreamer/t3x-thought-translate/blob/main/LICENSE
+[checks-shield]: https://img.shields.io/github/actions/workflow/status/earlydreamer/t3x-thought-translate/release.yml?style=flat-square&label=release
+[checks-url]: https://github.com/earlydreamer/t3x-thought-translate/actions/workflows/release.yml
