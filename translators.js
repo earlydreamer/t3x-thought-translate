@@ -111,7 +111,7 @@ function looksLikeTargetLang(text, targetLang) {
     .replace(/https?:\/\/\S+/g, " ");
 
   const letters = clean.match(
-    /[A-Za-z\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
+    /[A-Za-z\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0E00-\u0E7F\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
   );
   if (!letters || letters.length === 0) return false;
 
@@ -119,6 +119,13 @@ function looksLikeTargetLang(text, targetLang) {
   let hangulCount = 0;
   let kanaCount = 0;
   let hanziCount = 0;
+  let cyrillicCount = 0;
+  let arabicCount = 0;
+  let devanagariCount = 0;
+  let bengaliCount = 0;
+  let tamilCount = 0;
+  let teluguCount = 0;
+  let thaiCount = 0;
 
   for (let i = 0; i < total; i += 1) {
     const code = letters[i].charCodeAt(0);
@@ -134,12 +141,33 @@ function looksLikeTargetLang(text, targetLang) {
       kanaCount += 1;
     } else if (code >= 0x4e00 && code <= 0x9fff) {
       hanziCount += 1;
+    } else if (code >= 0x0400 && code <= 0x04ff) {
+      cyrillicCount += 1;
+    } else if (code >= 0x0600 && code <= 0x06ff) {
+      arabicCount += 1;
+    } else if (code >= 0x0900 && code <= 0x097f) {
+      devanagariCount += 1;
+    } else if (code >= 0x0980 && code <= 0x09ff) {
+      bengaliCount += 1;
+    } else if (code >= 0x0b80 && code <= 0x0bff) {
+      tamilCount += 1;
+    } else if (code >= 0x0c00 && code <= 0x0c7f) {
+      teluguCount += 1;
+    } else if (code >= 0x0e00 && code <= 0x0e7f) {
+      thaiCount += 1;
     }
   }
 
   if (baseLang === "ko") return hangulCount / total >= 0.35;
   if (baseLang === "ja") return kanaCount / total >= 0.2;
   if (baseLang === "zh") return hanziCount / total >= 0.35 && hangulCount / total < 0.05;
+  if (baseLang === "ru" || baseLang === "uk") return cyrillicCount / total >= 0.35;
+  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return arabicCount / total >= 0.35;
+  if (baseLang === "hi" || baseLang === "mr") return devanagariCount / total >= 0.35;
+  if (baseLang === "bn") return bengaliCount / total >= 0.35;
+  if (baseLang === "ta") return tamilCount / total >= 0.35;
+  if (baseLang === "te") return teluguCount / total >= 0.35;
+  if (baseLang === "th") return thaiCount / total >= 0.35;
   return false;
 }
 

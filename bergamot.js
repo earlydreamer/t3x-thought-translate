@@ -20,11 +20,40 @@ const BERGAMOT_RUNTIME = Object.freeze({
 // Mozilla Firefox Translations (MPL-2.0) models repackaged in <=8MB parts on npm/jsDelivr
 // so Chromium/Electron fetch() works cleanly with CORS and SHA-256 verification.
 const BERGAMOT_MODEL_PACKAGES = Object.freeze({
-  "en->ko": Object.freeze({ pkg: "@langle/mt-en-ko", version: "2026.1125.0" }),
-  "ko->en": Object.freeze({ pkg: "@langle/mt-ko-en", version: "2026.1210.0" }),
+  // English -> 23 languages
+  "en->ar": Object.freeze({ pkg: "@langle/mt-en-ar", version: "2026.1125.0" }),
+  "en->bn": Object.freeze({ pkg: "@langle/mt-en-bn", version: "2026.1207.0" }),
+  "en->de": Object.freeze({ pkg: "@langle/mt-en-de", version: "2026.1125.0" }),
+  "en->es": Object.freeze({ pkg: "@langle/mt-en-es", version: "2026.1125.0" }),
+  "en->fa": Object.freeze({ pkg: "@langle/mt-en-fa", version: "2026.1207.0" }),
+  "en->fr": Object.freeze({ pkg: "@langle/mt-en-fr", version: "2026.1125.0" }),
+  "en->hi": Object.freeze({ pkg: "@langle/mt-en-hi", version: "2026.1125.0" }),
+  "en->id": Object.freeze({ pkg: "@langle/mt-en-id", version: "2026.1125.0" }),
+  "en->it": Object.freeze({ pkg: "@langle/mt-en-it", version: "2026.1125.0" }),
   "en->ja": Object.freeze({ pkg: "@langle/mt-en-ja", version: "2026.1125.0" }),
-  "ja->en": Object.freeze({ pkg: "@langle/mt-ja-en", version: "2026.1207.0" }),
+  "en->ko": Object.freeze({ pkg: "@langle/mt-en-ko", version: "2026.1125.0" }),
+  "en->mr": Object.freeze({ pkg: "@langle/mt-en-mr", version: "2026.1207.0" }),
+  "en->pl": Object.freeze({ pkg: "@langle/mt-en-pl", version: "2026.1125.0" }),
+  "en->pt": Object.freeze({ pkg: "@langle/mt-en-pt", version: "2026.1125.0" }),
+  "en->ru": Object.freeze({ pkg: "@langle/mt-en-ru", version: "2026.1125.0" }),
+  "en->ta": Object.freeze({ pkg: "@langle/mt-en-ta", version: "2026.1207.0" }),
+  "en->te": Object.freeze({ pkg: "@langle/mt-en-te", version: "2026.1207.0" }),
+  "en->th": Object.freeze({ pkg: "@langle/mt-en-th", version: "2026.1125.0" }),
+  "en->tr": Object.freeze({ pkg: "@langle/mt-en-tr", version: "2026.1125.0" }),
+  "en->uk": Object.freeze({ pkg: "@langle/mt-en-uk", version: "2026.1206.0" }),
+  "en->ur": Object.freeze({ pkg: "@langle/mt-en-ur", version: "2026.1207.0" }),
+  "en->vi": Object.freeze({ pkg: "@langle/mt-en-vi", version: "2026.1206.0" }),
   "en->zh": Object.freeze({ pkg: "@langle/mt-en-zh", version: "2026.1125.0" }),
+  // 10 languages -> English
+  "ar->en": Object.freeze({ pkg: "@langle/mt-ar-en", version: "2026.1211.0" }),
+  "de->en": Object.freeze({ pkg: "@langle/mt-de-en", version: "2026.1125.0" }),
+  "es->en": Object.freeze({ pkg: "@langle/mt-es-en", version: "2026.1125.0" }),
+  "fr->en": Object.freeze({ pkg: "@langle/mt-fr-en", version: "2026.1125.0" }),
+  "it->en": Object.freeze({ pkg: "@langle/mt-it-en", version: "2026.1206.0" }),
+  "ja->en": Object.freeze({ pkg: "@langle/mt-ja-en", version: "2026.1207.0" }),
+  "ko->en": Object.freeze({ pkg: "@langle/mt-ko-en", version: "2026.1210.0" }),
+  "pt->en": Object.freeze({ pkg: "@langle/mt-pt-en", version: "2026.1206.0" }),
+  "ru->en": Object.freeze({ pkg: "@langle/mt-ru-en", version: "2026.1207.0" }),
   "zh->en": Object.freeze({ pkg: "@langle/mt-zh-en", version: "2026.1207.0" }),
 });
 
@@ -33,11 +62,12 @@ const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 function normalizeBergamotLang(lang) {
   const raw = String(lang || "").trim();
   const lower = raw.toLowerCase();
+  if (lower === "zh-tw" || lower === "zh-hant" || lower === "zh-hk" || lower === "zh-mo") {
+    return "zh-Hant";
+  }
   if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "zh";
-  if (lower === "ko" || lower.startsWith("ko-")) return "ko";
-  if (lower === "ja" || lower.startsWith("ja-")) return "ja";
-  if (lower === "en" || lower.startsWith("en-")) return "en";
-  return raw;
+  const base = lower.split("-")[0];
+  return base || raw;
 }
 
 function detectBergamotSourceLang(text, targetLang) {
@@ -52,6 +82,8 @@ function detectBergamotSourceLang(text, targetLang) {
   let hangul = 0;
   let kana = 0;
   let hanzi = 0;
+  let cyrillic = 0;
+  let arabic = 0;
   let latin = 0;
   for (let i = 0; i < clean.length; i += 1) {
     const c = clean.charCodeAt(i);
@@ -61,15 +93,21 @@ function detectBergamotSourceLang(text, targetLang) {
       kana += 1;
     } else if (c >= 0x4e00 && c <= 0x9fff) {
       hanzi += 1;
+    } else if (c >= 0x0400 && c <= 0x04ff) {
+      cyrillic += 1;
+    } else if (c >= 0x0600 && c <= 0x06ff) {
+      arabic += 1;
     } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
       latin += 1;
     }
   }
-  const total = hangul + kana + hanzi + latin;
+  const total = hangul + kana + hanzi + cyrillic + arabic + latin;
   if (total === 0) return "en";
   if (hangul >= kana && hangul >= hanzi && hangul / total >= 0.15) return "ko";
   if (kana >= 3 && (kana + hanzi) / total >= 0.15) return "ja";
   if (hanzi / total >= 0.15) return "zh";
+  if (cyrillic / total >= 0.2) return "ru";
+  if (arabic / total >= 0.2) return "ar";
   return "en";
 }
 
@@ -642,10 +680,13 @@ function createBergamotManager({
     const pairKey = String(pairOrTargetLang || "").includes("->")
       ? String(pairOrTargetLang)
       : resolveBergamotDefaultPair(pairOrTargetLang).pairKey;
+    const [fromLang, toLang] = pairKey.split("->");
+    const supported = Boolean(getBergamotModelSpec(fromLang, toLang));
     const live = stateByPair.get(pairKey);
     if (live && live.phase === "downloading") {
       return {
         pairKey,
+        supported,
         installed: false,
         downloading: true,
         percent: live.percent,
@@ -655,12 +696,13 @@ function createBergamotManager({
         error: live.error || "",
       };
     }
-    const meta = await readPairMeta(pairKey);
+    const meta = supported ? await readPairMeta(pairKey) : null;
     const hasGlue = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.js"));
     const hasWasm = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.wasm"));
-    const installed = Boolean(meta && hasGlue && hasWasm);
+    const installed = Boolean(supported && meta && hasGlue && hasWasm);
     return {
       pairKey,
+      supported,
       installed,
       downloading: false,
       percent: installed ? 100 : 0,

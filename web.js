@@ -78,6 +78,27 @@ const TARGET_LANGS = [
   { id: "en", ko: "영어 (en)", en: "English (en)" },
   { id: "ja", ko: "일본어 (ja)", en: "Japanese (ja)" },
   { id: "zh-CN", ko: "중국어 간체 (zh-CN)", en: "Chinese Simplified (zh-CN)" },
+  { id: "zh-TW", ko: "중국어 번체 (zh-TW)", en: "Chinese Traditional (zh-TW)" },
+  { id: "es", ko: "스페인어 (es)", en: "Spanish (es)" },
+  { id: "fr", ko: "프랑스어 (fr)", en: "French (fr)" },
+  { id: "de", ko: "독일어 (de)", en: "German (de)" },
+  { id: "it", ko: "이탈리아어 (it)", en: "Italian (it)" },
+  { id: "pt", ko: "포르투갈어 (pt)", en: "Portuguese (pt)" },
+  { id: "ru", ko: "러시아어 (ru)", en: "Russian (ru)" },
+  { id: "pl", ko: "폴란드어 (pl)", en: "Polish (pl)" },
+  { id: "uk", ko: "우크라이나어 (uk)", en: "Ukrainian (uk)" },
+  { id: "tr", ko: "튀르키예어 (tr)", en: "Turkish (tr)" },
+  { id: "vi", ko: "베트남어 (vi)", en: "Vietnamese (vi)" },
+  { id: "th", ko: "태국어 (th)", en: "Thai (th)" },
+  { id: "id", ko: "인도네시아어 (id)", en: "Indonesian (id)" },
+  { id: "ar", ko: "아랍어 (ar)", en: "Arabic (ar)" },
+  { id: "fa", ko: "페르시아어 (fa)", en: "Persian (fa)" },
+  { id: "hi", ko: "힌디어 (hi)", en: "Hindi (hi)" },
+  { id: "bn", ko: "벵골어 (bn)", en: "Bengali (bn)" },
+  { id: "mr", ko: "마라티어 (mr)", en: "Marathi (mr)" },
+  { id: "ta", ko: "타밀어 (ta)", en: "Tamil (ta)" },
+  { id: "te", ko: "텔루구어 (te)", en: "Telugu (te)" },
+  { id: "ur", ko: "우르두어 (ur)", en: "Urdu (ur)" },
 ];
 
 const DISPLAY_MODES = {
@@ -2512,6 +2533,13 @@ function formatMb(bytes) {
 
 function formatBergamotDescription(status, settings) {
   const pairLabel = (status?.pairKey || "en->ko").replace("->", " → ");
+  if (status && status.supported === false) {
+    return uiLabel(
+      `${pairLabel} 오프라인 모델은 아직 제공되지 않습니다. 중국어 간체(zh-CN) 등 지원 언어를 선택하거나 MyMemory · 로컬 LLM을 사용해 주세요.`,
+      `An offline model for ${pairLabel} is not available yet. Select a supported language (such as zh-CN) or use MyMemory / Local LLM.`,
+      settings,
+    );
+  }
   if (status?.downloading) {
     const progressPart =
       status.totalBytes > 0
@@ -2555,6 +2583,7 @@ function Settings({ ui }) {
   const [clearing, setClearing] = React.useState(false);
   const [bergamotStatus, setBergamotStatus] = React.useState({
     pairKey: resolveBergamotDefaultPair(settings.targetLang).pairKey,
+    supported: true,
     installed: false,
     downloading: false,
     percent: 0,
@@ -2636,8 +2665,9 @@ function Settings({ ui }) {
     const targetPairKey = resolveBergamotDefaultPair(settings.targetLang).pairKey;
     const unsub = mgr.subscribe((pairKey, st) => {
       if (!active || pairKey !== targetPairKey) return;
-      setBergamotStatus({
+      setBergamotStatus((prev) => ({
         pairKey,
+        supported: prev.supported,
         installed: st.phase === "ready",
         downloading: st.phase === "downloading",
         percent: st.percent || 0,
@@ -2645,7 +2675,7 @@ function Settings({ ui }) {
         totalBytes: st.totalBytes || 0,
         version: st.version || "",
         error: st.error || "",
-      });
+      }));
     });
     return () => {
       active = false;
@@ -3118,16 +3148,21 @@ function Settings({ ui }) {
                     {
                       size: "xs",
                       variant: "outline",
-                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      disabled:
+                        bergamotBusy ||
+                        bergamotStatus.downloading ||
+                        bergamotStatus.supported === false,
                       onClick: handleDownloadBergamot,
                     },
-                    bergamotStatus.downloading
-                      ? uiLabel(
-                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
-                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
-                          settings,
-                        )
-                      : uiLabel("모델 내려받기", "Download model", settings),
+                    bergamotStatus.supported === false
+                      ? uiLabel("미지원 언어", "Unsupported", settings)
+                      : bergamotStatus.downloading
+                        ? uiLabel(
+                            `받는 중 ${bergamotStatus.percent ?? 0}%…`,
+                            `Downloading ${bergamotStatus.percent ?? 0}%…`,
+                            settings,
+                          )
+                        : uiLabel("모델 내려받기", "Download model", settings),
                   ),
             ),
           })

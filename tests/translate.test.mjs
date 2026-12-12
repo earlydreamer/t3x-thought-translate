@@ -919,13 +919,25 @@ test("bergamot model catalog, code/newline protection, and worker script builder
     "none",
   );
 
-  // Model spec lookup for all 6 CJK<->EN pairs
+  // Model spec lookup for all 33 supported pairs (23 en->X + 10 X->en) and zh-TW unsupported guard
+  assert.equal(Object.keys(utils.BERGAMOT_MODEL_PACKAGES).length, 33);
   const enkoSpec = utils.getBergamotModelSpec("en", "ko");
   assert.equal(enkoSpec.pkg, "@langle/mt-en-ko");
   assert.equal(enkoSpec.pairKey, "en->ko");
   assert.equal(utils.getBergamotModelSpec("en", "zh-CN").pairKey, "en->zh");
+  assert.equal(utils.getBergamotModelSpec("en", "zh-TW"), null);
+  assert.equal(utils.getBergamotModelSpec("en", "de").pkg, "@langle/mt-en-de");
+  assert.equal(utils.getBergamotModelSpec("en", "vi").pkg, "@langle/mt-en-vi");
   assert.equal(utils.getBergamotModelSpec("ko", "en").pkg, "@langle/mt-ko-en");
+  assert.equal(utils.getBergamotModelSpec("ru", "en").pkg, "@langle/mt-ru-en");
   assert.equal(utils.getBergamotModelSpec("en", "xx"), null);
+
+  // Extended non-Latin script detection in looksLikeTargetLang
+  assert.equal(utils.looksLikeTargetLang("Проверка перевода на русский язык.", "ru"), true);
+  assert.equal(utils.looksLikeTargetLang("اختبار الترجمة إلى اللغة العربية", "ar"), true);
+  assert.equal(utils.looksLikeTargetLang("ทดสอบการแปลภาษาไทย", "th"), true);
+  assert.equal(utils.looksLikeTargetLang("हिंदी अनुवाद परीक्षण", "hi"), true);
+  assert.equal(utils.looksLikeTargetLang("This is English reasoning text.", "de"), false);
 
   // Manifest validator accepts split parts & rejects incomplete manifests
   const validated = utils.validateBergamotManifest({
