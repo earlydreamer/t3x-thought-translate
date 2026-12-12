@@ -264,13 +264,20 @@ const LATIN_LANG_STOPWORDS = Object.freeze({
     "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
     "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
     "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
-    "sempre", "molto", "dopo",
+    "sempre", "molto", "dopo", "è", "dei", "dalla", "dalle", "dal", "alla",
+    "alle", "nei", "nelle", "sulla", "sulle", "ogni", "così", "senza",
+    "tutti", "tutte", "questi", "queste", "devo", "posso", "oppure",
+    "inoltre", "prima", "poi", "mentre", "ancora",
   ]),
   pt: new Set([
     "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
     "isso", "isto", "esta", "este", "são", "está", "também", "pode",
     "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
-    "porque", "ainda", "depois", "agora", "você", "apenas",
+    "porque", "ainda", "depois", "agora", "você", "apenas", "sem", "já",
+    "após", "então", "pois", "até", "estão", "foram", "será", "deve", "devo",
+    "preciso", "aqui", "onde", "cada", "mesmo", "mesma", "outro", "outra",
+    "tudo", "todos", "todas", "numa", "pelos", "pelas", "deste", "desta",
+    "nesse", "nessa", "disso", "nisso", "há", "só", "vou",
   ]),
 });
 
@@ -289,13 +296,12 @@ function isLatinStopwordListLine(line) {
   return hits / words.length >= 0.8;
 }
 
-function detectLatinSubLanguage(cleanText) {
-  const cleaned = stripNonProseForLangDetect(cleanText);
-  if (isLatinStopwordListLine(cleaned)) return "en";
+// Score one already-cleaned text against every Latin-script stopword list. bestLang is
+// the strongest candidate (non-English only when it beats English); foreignScore is the
+// strongest non-English score regardless of English.
+function scoreLatinStopwords(cleaned) {
   const lower = cleaned.toLowerCase();
   const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
-  if (words.length < 4) return "en";
-
   const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
   for (const w of words) {
     for (const lang of LATIN_SCRIPT_LANGS) {
@@ -312,42 +318,73 @@ function detectLatinSubLanguage(cleanText) {
   if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
   if (/[ìò]/.test(lower)) pts.it += 1.5;
 
-  let bestLang = "en";
-  let bestScore = pts.en;
-  for (const lang of ["de", "es", "fr", "it", "pt"]) {
-    if (pts[lang] > bestScore) {
-      bestLang = lang;
-      bestScore = pts[lang];
+  let foreignLang = "de";
+  let foreignScore = pts.de;
+  for (const lang of ["es", "fr", "it", "pt"]) {
+    if (pts[lang] > foreignScore) {
+      foreignLang = lang;
+      foreignScore = pts[lang];
     }
   }
+  const foreignWins = foreignScore > pts.en;
+  return {
+    words,
+    pts,
+    foreignScore,
+    bestLang: foreignWins ? foreignLang : "en",
+    bestScore: foreignWins ? foreignScore : pts.en,
+  };
+}
 
+function detectLatinSubLanguage(cleanText) {
+  const cleaned = stripNonProseForLangDetect(cleanText);
+  if (isLatinStopwordListLine(cleaned)) return "en";
+  const { words, pts, bestLang, bestScore } = scoreLatinStopwords(cleaned);
+  if (words.length < 4) return "en";
   if (bestLang === "en") return "en";
   const density = bestScore / words.length;
-  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= 0.12) {
+  // Technical prose carries many identifiers that match no stopword list, so a text with
+  // almost no English evidence may be less dense than ordinary prose.
+  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
     return bestLang;
   }
   return "en";
 }
 
+// Vote of one prose line: its language, or "" when the line is too short or neutral to say
+// anything. Such a line abstains instead of counting as English.
+function classifyLatinLine(line) {
+  const lang = detectLatinSubLanguage(line);
+  if (lang !== "en") return lang;
+  const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
+  if (pts.en < 2 && foreignScore < 4) return "";
+  return "en";
+}
+
 // Latin-script languages are close enough that a stray quoted phrase or language code
 // can win a single line. Decide them per document instead: a non-English Latin language
-// must win both whole-document scoring and a majority of real prose lines.
+// must win both whole-document scoring and a majority of the lines that voted.
 function detectLatinDocumentLanguage(text) {
   const cleaned = stripNonProseForLangDetect(text);
   const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
   const proseLines = [];
+  let decided = 0;
   for (const rawLine of cleaned.split(/\r?\n+/)) {
     const line = rawLine.trim();
     if (line.length < 10 || isLatinStopwordListLine(line)) continue;
     const words = line.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
     if (words.length < 4) continue;
-    votes[detectLatinSubLanguage(line)] += 1;
     proseLines.push(line);
+    const vote = classifyLatinLine(line);
+    if (!vote) continue;
+    votes[vote] += 1;
+    decided += 1;
   }
   if (proseLines.length === 0) return "en";
   const wholeWinner = detectLatinSubLanguage(proseLines.join(" "));
   if (wholeWinner === "en") return "en";
-  return votes[wholeWinner] * 2 > proseLines.length ? wholeWinner : "en";
+  return (decided > 0 ? votes[wholeWinner] * 2 > decided : true) ? wholeWinner : "en";
 }
 
 function detectTextLanguage(text) {

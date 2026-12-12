@@ -1671,3 +1671,266 @@ test("bergamot model removal deletes percent-encoded Cache API entries (en-%3Eja
     crypto.subtle.digest = origDigest;
   }
 });
+
+test("Spanish thought bubble auto-downloads es->en pivot and persists it for reuse", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const glueBytes = new TextEncoder().encode("var Module = {};");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3, 4]);
+  const lexBytes = new Uint8Array([5, 6]);
+  const vocabBytes = new Uint8Array([7, 8]);
+  const sha256Hex = async (bytes) => {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const modelHash = await sha256Hex(modelBytes);
+  const lexHash = await sha256Hex(lexBytes);
+  const vocabHash = await sha256Hex(vocabBytes);
+
+  const downloadedManifests = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/manifest.json")) {
+      const m = u.match(/mt-([a-z]+)-([a-z]+)@/);
+      const from = m ? m[1] : "en";
+      const to = m ? m[2] : "ja";
+      downloadedManifests.push(`${from}->${to}`);
+      return new Response(
+        JSON.stringify({
+          v: 1,
+          from,
+          to,
+          gemmPrecision: "int8shiftAlphaAll",
+          files: {
+            model: { size: modelBytes.length, sha256: modelHash, parts: [{ path: "model.bin", size: modelBytes.length, sha256: modelHash }] },
+            lex: { size: lexBytes.length, sha256: lexHash, parts: [{ path: "lex.bin", size: lexBytes.length, sha256: lexHash }] },
+            vocab: { size: vocabBytes.length, sha256: vocabHash, parts: [{ path: "vocab.spm", size: vocabBytes.length, sha256: vocabHash }] },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+    if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("model.bin")) return new Response(modelBytes, { status: 200 });
+    if (u.endsWith("lex.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("vocab.spm")) return new Response(vocabBytes, { status: 200 });
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const initPairs = [];
+  class PairAwareWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.pairKey = "";
+    }
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (msg.type === "init") {
+          this.pairKey = msg.pairKey;
+          initPairs.push(msg.pairKey);
+          this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
+        } else if (msg.type === "translate") {
+          this.onmessage?.({
+            data: {
+              type: "result",
+              id: msg.id,
+              lines: msg.lines.map((line) => `[${this.pairKey}] ${line}`),
+              elapsedMs: 5,
+            },
+          });
+        }
+      });
+    }
+    terminate() {}
+  }
+
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const expectedJsBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const expectedWasmBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(
+      data instanceof ArrayBuffer ? data : data.buffer,
+      data.byteOffset || 0,
+      data.byteLength,
+    );
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
+      return expectedJsBytes.buffer;
+    }
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) {
+      return expectedWasmBytes.buffer;
+    }
+    return origDigest(alg, data);
+  };
+
+  const prevCreateUrl = URL.createObjectURL;
+  const prevRevokeUrl = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:fake-bergamot-es-pivot";
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const mgr = utils.createBergamotManager({
+      fetchImpl: mockFetch,
+      cachesImpl: null,
+      WorkerCtor: PairAwareWorker,
+      idleUnloadMs: 0,
+      maxWorkers: 2,
+    });
+    const client = utils.createTranslationClient(host, { bergamotManager: mgr });
+
+    const spanishThought =
+      "Este párrafo existe para comprobar la detección de idioma. El plan es sencillo: primero leemos el archivo, luego ejecutamos las pruebas y finalmente revisamos los resultados. No es difícil, pero lleva tiempo.";
+
+    assert.deepEqual(await mgr.getInstalledPivotModels(), []);
+
+    const events = [];
+    const res1 = await client.translate(spanishThought, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    }, { onStatus: (st) => events.push(st) });
+
+    assert.equal(res1.usedEngine, "bergamot");
+    assert.equal(res1.usedFallback, false);
+    assert.ok(downloadedManifests.includes("es->en"), "es->en pivot model must be downloaded automatically");
+    assert.ok(downloadedManifests.includes("en->ja"), "en->ja target model must be downloaded automatically");
+    assert.ok(events.some((e) => e.phase === "downloading"), "download progress must be reported");
+    assert.deepEqual(initPairs, ["es->en", "en->ja"]);
+
+    assert.deepEqual(
+      (await mgr.getInstalledPivotModels()).map((p) => p.pairKey),
+      ["es->en"],
+    );
+
+    const manifestsBeforeSecond = downloadedManifests.length;
+    const res2 = await client.translate("Otra frase en español para verificar la reutilización sin descargas.", {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    });
+    assert.equal(res2.usedEngine, "bergamot");
+    assert.equal(downloadedManifests.length, manifestsBeforeSecond);
+    assert.equal(initPairs.length, 2);
+
+    client.dispose();
+  } finally {
+    URL.createObjectURL = prevCreateUrl;
+    URL.revokeObjectURL = prevRevokeUrl;
+    crypto.subtle.digest = origDigest;
+  }
+});
+
+const ITALIAN_REASONING = `L'utente chiede un'analisi tecnica concisa, in italiano, massimo 4 righe, senza strumenti né comandi. Il ragionamento interno deve essere solo in italiano. Ma c'è un'istruzione AGENTS.md che dice di scrivere in coreano... Però l'utente esplicitamente chiede di rispondere in italiano. Le istruzioni più specifiche e la richiesta diretta dell'utente prendono precedenza. Inoltre il system prompt dice "respond in the language of the user".
+
+La richiesta: analisi passo dopo passo su esaurimento connessioni, in massimo 4 righe, in italiano. Devo rispondere in italiano, massimo 4 righe.
+
+Devo rispondere in modo conciso. Il ragionamento interno solo in italiano (lo farò brevemente, ma essendo che devo solo rispondere, posso fare il ragionamento interno in italiano e poi rispondere).
+
+Non usare strumenti. Rispondere in massimo 4 righe.
+
+Contenuto:
+(a) La transazione tiene la connessione occupata per 3s e blocca la riga inventario → 40 connessioni si esauriscono con ~13 richieste/s, e i lock si propagano.
+(b) Tabella outbox: commit dell'aggiornamento locale in transazione breve, poi inserimento messaggio nella stessa transazione; un worker asincrono legge e consegna al servizio spedizioni, con retry.
+(c) Stati: pending → processing → sent, con lease/timeout e idempotenza; al riavvio i messaggi in processing scadono e tornano pending, così l'inventario non resta bloccato.
+
+Devo comprimere in 4 righe. Le righe possono essere dense. Rispondo in italiano.
+
+Nota: l'utente ha detto "senza usare strumenti né comandi" — quindi nessuna chiamata a tool. Rispondo direttamente.
+
+Formato: massimo 4 righe. Posso usare una riga per punto e una breve introduzione? Meglio 3 punti + eventualmente una riga. Cerco di stare in 4 righe totali.`;
+
+const PORTUGUESE_REASONING = `O usuário pede uma análise técnica concisa em português, no máximo 4 linhas, sem usar ferramentas nem comandos. Há uma instrução no system-reminder dizendo para escrever em coreano (한국어), mas a mensagem do usuário pede explicitamente em português. A instrução do usuário é mais específica e direta, então devo responder em português.
+
+Deixa eu pensar sobre a resposta. Preciso responder (a), (b) e (c) em no máximo 4 linhas, em português, sem ferramentas.
+
+(a) Verificação em memória não persiste; após reinicialização, o estado de "já processado" se perde, então duplicatas que chegam de novo são reaplicadas.
+
+(b) Uma tabela de eventos processados com número de versão crescente por conta permite idempotência: registrar o ID do evento processado (para detectar duplicatas) e gravar a versão por conta. Ao receber um evento, compara-se a versão do evento com a versão gravada; se maior, aplica e atualiza; isso garante ordem e evita duplicação.
+
+(c) Ao receber evento com versão menor que a gravada, descartar (ignorar), pois é um evento antigo/atrasado que já foi superado.
+
+Vou escrever de forma concisa em 4 linhas. Devo manter tudo em português, sem ferramentas.
+
+Não preciso usar create_goal, é tarefa de turno único. Não preciso de tools. Respondo direto.
+
+Vou formular em até 4 linhas claras.`;
+
+test("pure Italian and Portuguese technical reasoning route to it->ko / pt->ko pivots", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.resolveBergamotPair(ITALIAN_REASONING, "ko").pairKey, "it->ko");
+  assert.equal(utils.resolveBergamotRoute("it", "ko").mode, "pivot");
+  assert.equal(utils.detectMyMemorySourceLangClient(ITALIAN_REASONING, "ko"), "it");
+
+  assert.equal(utils.resolveBergamotPair(PORTUGUESE_REASONING, "ko").pairKey, "pt->ko");
+  assert.equal(utils.resolveBergamotRoute("pt", "ko").mode, "pivot");
+  assert.equal(utils.detectMyMemorySourceLangClient(PORTUGUESE_REASONING, "ko"), "pt");
+});
+
+test("English reasoning with technical acronyms and Latin-like terms keeps the direct en->ko route", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const englishReasoning = `The user wants a concise review of the order flow. I should check how DI wires the repository and whether the OS scheduler delays the worker.
+
+The outbox table needs a commit in a short transaction, then the worker reads em batches and sends them with retry. We can pick a num of retries based on the solo consumer limit.
+
+Idempotency matters here: if a message is replayed after a restart, the handler must not apply it twice, so we store the last commit version per account.
+
+Next step is to run the tests and confirm that the outbox retry path is covered.`;
+
+  assert.equal(utils.detectTextLanguage(englishReasoning).lang, "en");
+  assert.equal(utils.resolveBergamotPair(englishReasoning, "ko").pairKey, "en->ko");
+  assert.equal(utils.resolveBergamotRoute("en", "ko").mode, "direct");
+  assert.equal(utils.detectMyMemorySourceLangClient(englishReasoning, "ko"), "en");
+});
+
+test("server mymemory provider detects Italian and Portuguese reasoning as it|ko and pt|ko", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3x-tt-"));
+  // The server detects the source language per <=420-char chunk, so a tiny chunk (a single
+  // quoted English sentence) or a sparse one may land on en|ko. The test therefore checks
+  // that most substantial chunks resolve to the source pair.
+  const calls = [];
+  const fetchMock = async (url) => {
+    const parsed = new URL(String(url));
+    calls.push({ langpair: parsed.searchParams.get("langpair"), length: parsed.searchParams.get("q").length });
+    return new Response(
+      JSON.stringify({
+        responseStatus: 200,
+        quotaFinished: false,
+        responseData: { translatedText: `[MM] ${parsed.searchParams.get("q")}` },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  const service = createTranslatorService({ fetchImpl: fetchMock, dataDir: tmpDir });
+  const substantial = () => calls.filter((c) => c.length >= 300).map((c) => c.langpair);
+  const share = (pair) => substantial().filter((p) => p === pair).length / substantial().length;
+
+  try {
+    await service.translate({ text: ITALIAN_REASONING, targetLang: "ko", engine: "mymemory" });
+    assert.ok(share("it|ko") > 0.5, `it|ko share too low: ${substantial()}`);
+
+    calls.length = 0;
+    await service.translate({ text: PORTUGUESE_REASONING, targetLang: "ko", engine: "mymemory" });
+    assert.ok(share("pt|ko") > 0.5, `pt|ko share too low: ${substantial()}`);
+
+    calls.length = 0;
+    await service.translate({
+      text: "The user wants a concise review of the DI wiring, the OS scheduler, and the outbox retry path with idempotency.",
+      targetLang: "ko",
+      engine: "mymemory",
+    });
+    assert.deepEqual([...new Set(calls.map((c) => c.langpair))], ["en|ko"]);
+  } finally {
+    service.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

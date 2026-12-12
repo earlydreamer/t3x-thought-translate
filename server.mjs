@@ -199,13 +199,20 @@ const SERVER_LATIN_STOPWORDS = Object.freeze({
     "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
     "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
     "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
-    "sempre", "molto", "dopo",
+    "sempre", "molto", "dopo", "è", "dei", "dalla", "dalle", "dal", "alla",
+    "alle", "nei", "nelle", "sulla", "sulle", "ogni", "così", "senza",
+    "tutti", "tutte", "questi", "queste", "devo", "posso", "oppure",
+    "inoltre", "prima", "poi", "mentre", "ancora",
   ]),
   pt: new Set([
     "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
     "isso", "isto", "esta", "este", "são", "está", "também", "pode",
     "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
-    "porque", "ainda", "depois", "agora", "você", "apenas",
+    "porque", "ainda", "depois", "agora", "você", "apenas", "sem", "já",
+    "após", "então", "pois", "até", "estão", "foram", "será", "deve", "devo",
+    "preciso", "aqui", "onde", "cada", "mesmo", "mesma", "outro", "outra",
+    "tudo", "todos", "todas", "numa", "pelos", "pelas", "deste", "desta",
+    "nesse", "nessa", "disso", "nisso", "há", "só", "vou",
   ]),
 });
 
@@ -243,7 +250,8 @@ function detectLatinSubLanguageServer(cleanText) {
   }
   if (bestLang === "en") return "en";
   const density = bestScore / words.length;
-  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= 0.12) {
+  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
     return bestLang;
   }
   return "en";
