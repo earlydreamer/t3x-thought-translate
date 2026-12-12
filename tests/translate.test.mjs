@@ -655,7 +655,7 @@ test("server mymemory provider chunks <=420 chars, persists disk cache, and repo
     const cleared = await service2.clearCache();
     assert.equal(cleared.ok, true);
     assert.equal(cleared.cleared, 1);
-    service2.dispose();
+    await service2.dispose();
 
     quotaMode = true;
     await assert.rejects(
@@ -668,8 +668,8 @@ test("server mymemory provider chunks <=420 chars, persists disk cache, and repo
       /daily free quota/i,
     );
   } finally {
-    service.dispose();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await service.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1995,8 +1995,8 @@ test("server mymemory provider detects Italian and Portuguese reasoning as it|ko
     });
     assert.deepEqual([...new Set(calls.map((c) => c.langpair))], ["en|ko"]);
   } finally {
-    service.dispose();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await service.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2223,7 +2223,7 @@ test("stability fixes: request-level MyMemory detection, zh minor kana quote, Ab
     assert.ok(Array.isArray(parsedCache.entries) && parsedCache.entries.length >= 3);
   } finally {
     await serverService.dispose();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
   // 3. Client SSE timeout aborts underlying reader and stops emitting deltas

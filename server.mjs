@@ -714,6 +714,7 @@ export function createTranslatorService({
   let loadPromise = null;
   let saveTimer = null;
   let cacheDirty = false;
+  let flushPromise = null;
 
   async function ensureLoaded() {
     if (!cachePath) return;
@@ -753,28 +754,44 @@ export function createTranslatorService({
   }
 
   async function flushCacheToDisk() {
-    if (!cachePath || !cacheDirty) return;
-    cacheDirty = false;
-    const payload = JSON.stringify({
-      version: 1,
-      entries: [...cache.entries()],
-    });
-
-    try {
-      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
-      const tmpPath = `${cachePath}.tmp.${process.pid}.${Math.random()
-        .toString(16)
-        .slice(2, 8)}`;
-      try {
-        await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-        await fs.rename(tmpPath, cachePath);
-      } catch {
-        await fs.unlink(tmpPath).catch(() => {});
-        await fs.writeFile(cachePath, payload, { encoding: "utf8", mode: 0o600 });
-      }
-    } catch (error) {
-      log("Failed to write translation cache:", error?.message ?? error);
+    if (!cachePath) return;
+    while (flushPromise) {
+      await flushPromise;
     }
+    if (!cacheDirty) return;
+
+    const run = (async () => {
+      try {
+        while (cacheDirty) {
+          cacheDirty = false;
+          const payload = JSON.stringify({
+            version: 1,
+            entries: [...cache.entries()],
+          });
+
+          await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+          const tmpPath = `${cachePath}.tmp.${process.pid}.${Math.random()
+            .toString(16)
+            .slice(2, 8)}`;
+          try {
+            await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+            await fs.rename(tmpPath, cachePath);
+          } catch {
+            await fs.unlink(tmpPath).catch(() => {});
+            await fs.writeFile(cachePath, payload, { encoding: "utf8", mode: 0o600 });
+          }
+        }
+      } catch (error) {
+        log("Failed to write translation cache:", error?.message ?? error);
+      } finally {
+        if (flushPromise === run) {
+          flushPromise = null;
+        }
+      }
+    })();
+
+    flushPromise = run;
+    await run;
   }
 
   function scheduleSave() {
@@ -1046,6 +1063,9 @@ export function createTranslatorService({
     saveTimer = null;
     if (cacheDirty) {
       return flushCacheToDisk().catch(() => {});
+    }
+    if (flushPromise) {
+      return flushPromise.catch(() => {});
     }
     return undefined;
   }
