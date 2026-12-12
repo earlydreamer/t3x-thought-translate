@@ -2,27 +2,27 @@
   "id": "t3x-thought-translate",
   "apiVersion": 6,
   "name": "Thought Translate",
-  "version": "0.1.0",
-  "description": "Translate T3 Code Thought bubbles on demand, automatically, or incrementally while streaming using MyMemory or local LLM servers (Ollama / LM Studio).",
+  "version": "0.2.0",
+  "description": "Translate T3 Code Thought bubbles on demand, automatically, or incrementally while streaming using MyMemory, offline Firefox Bergamot WASM, or local LLM servers (Ollama / LM Studio).",
   "author": "earlydreamer",
   "repository": "https://github.com/earlydreamer/t3x-thought-translate",
   "locales": {
     "en": {
       "name": "Thought Translate",
-      "description": "Translate Thought bubbles with a per-bubble button, automatic mode, or experimental streaming mode using MyMemory or auto-detected local LLM servers (Ollama / LM Studio)."
+      "description": "Translate Thought bubbles with a per-bubble button, automatic mode, or experimental streaming mode using MyMemory, offline Firefox Bergamot WASM, or auto-detected local LLM servers (Ollama / LM Studio)."
     },
     "ko": {
       "name": "Thought 번역",
-      "description": "Thought 버블 끝에 번역 버튼을 추가해 클릭, 자동, 또는 실험적 실시간 스트리밍 모드로 번역합니다. MyMemory 및 로컬 LLM(Ollama · LM Studio 자동 감지)을 지원합니다."
+      "description": "Thought 버블 끝에 번역 버튼을 추가해 클릭, 자동, 또는 실험적 실시간 스트리밍 모드로 번역합니다. MyMemory, 오프라인 Firefox Bergamot WASM, 로컬 LLM(Ollama · LM Studio 자동 감지)을 지원합니다."
     },
     "zh": {
       "name": "Thought 思考气泡翻译",
-      "description": "在 Thought 思考气泡末尾添加翻译按钮，支持手动点击、自动及实验性流式翻译，内置 MyMemory 与本地 LLM（自动检测 Ollama / LM Studio）。"
+      "description": "在 Thought 思考气泡末尾添加翻译按钮，支持手动点击、自动及实验性流式翻译，内置 MyMemory、离线 Firefox Bergamot WASM 与本地 LLM（自动检测 Ollama / LM Studio）。"
     }
   },
   "permissions": ["ui", "server"],
   "entries": {
-    "web": ["translators.js", "web.js"],
+    "web": ["bergamot.js", "translators.js", "web.js"],
     "styles": ["styles.css"],
     "server": "server.mjs"
   }

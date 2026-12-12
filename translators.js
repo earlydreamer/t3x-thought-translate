@@ -3,8 +3,8 @@
 
 const DEFAULT_SETTINGS = Object.freeze({
   uiLang: "auto", // "auto" | "ko" | "en"
-  engine: "mymemory", // "mymemory" | "openai-compatible"
-  fallbackEngine: "none", // "none" | "mymemory" | "openai-compatible"
+  engine: "mymemory", // "mymemory" | "bergamot" | "openai-compatible"
+  fallbackEngine: "none", // "none" | "mymemory" | "bergamot" | "openai-compatible"
   targetLang: "ko", // "ko" | "en" | "ja" | "zh-CN"
   autoTranslate: false, // Manual button click by default
   streamTranslate: false, // Experimental: incremental translation while Thinking
@@ -17,8 +17,13 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
-const VALID_ENGINES = new Set(["mymemory", "openai-compatible"]);
-const VALID_FALLBACK_ENGINES = new Set(["none", "mymemory", "openai-compatible"]);
+const VALID_ENGINES = new Set(["mymemory", "bergamot", "openai-compatible"]);
+const VALID_FALLBACK_ENGINES = new Set([
+  "none",
+  "mymemory",
+  "bergamot",
+  "openai-compatible",
+]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
 
 function withTimeout(promise, ms, message) {
@@ -106,7 +111,7 @@ function looksLikeTargetLang(text, targetLang) {
     .replace(/https?:\/\/\S+/g, " ");
 
   const letters = clean.match(
-    /[A-Za-z\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
+    /[A-Za-z\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0E00-\u0E7F\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
   );
   if (!letters || letters.length === 0) return false;
 
@@ -114,6 +119,13 @@ function looksLikeTargetLang(text, targetLang) {
   let hangulCount = 0;
   let kanaCount = 0;
   let hanziCount = 0;
+  let cyrillicCount = 0;
+  let arabicCount = 0;
+  let devanagariCount = 0;
+  let bengaliCount = 0;
+  let tamilCount = 0;
+  let teluguCount = 0;
+  let thaiCount = 0;
 
   for (let i = 0; i < total; i += 1) {
     const code = letters[i].charCodeAt(0);
@@ -129,13 +141,297 @@ function looksLikeTargetLang(text, targetLang) {
       kanaCount += 1;
     } else if (code >= 0x4e00 && code <= 0x9fff) {
       hanziCount += 1;
+    } else if (code >= 0x0400 && code <= 0x04ff) {
+      cyrillicCount += 1;
+    } else if (code >= 0x0600 && code <= 0x06ff) {
+      arabicCount += 1;
+    } else if (code >= 0x0900 && code <= 0x097f) {
+      devanagariCount += 1;
+    } else if (code >= 0x0980 && code <= 0x09ff) {
+      bengaliCount += 1;
+    } else if (code >= 0x0b80 && code <= 0x0bff) {
+      tamilCount += 1;
+    } else if (code >= 0x0c00 && code <= 0x0c7f) {
+      teluguCount += 1;
+    } else if (code >= 0x0e00 && code <= 0x0e7f) {
+      thaiCount += 1;
     }
   }
 
   if (baseLang === "ko") return hangulCount / total >= 0.35;
   if (baseLang === "ja") return kanaCount / total >= 0.2;
   if (baseLang === "zh") return hanziCount / total >= 0.35 && hangulCount / total < 0.05;
+  if (baseLang === "ru" || baseLang === "uk") return cyrillicCount / total >= 0.35;
+  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return arabicCount / total >= 0.35;
+  if (baseLang === "hi" || baseLang === "mr") return devanagariCount / total >= 0.35;
+  if (baseLang === "bn") return bengaliCount / total >= 0.35;
+  if (baseLang === "ta") return tamilCount / total >= 0.35;
+  if (baseLang === "te") return teluguCount / total >= 0.35;
+  if (baseLang === "th") return thaiCount / total >= 0.35;
   return false;
+}
+
+// `bergamot.js`와 `translators.js`는 같은 new Function 스코프에서 합쳐지므로
+// 이 함수들을 양쪽에서 함께 쓸 수 있다.
+function stripNonProseForLangDetect(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\bXCODE\d+X\b/gi, " ")
+    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
+    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
+    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
+}
+
+function countScriptCharacters(text) {
+  const clean = stripNonProseForLangDetect(text);
+  const counts = {
+    latin: 0,
+    hangul: 0,
+    kana: 0,
+    hanzi: 0,
+    cyrillic: 0,
+    arabic: 0,
+    devanagari: 0,
+    bengali: 0,
+    tamil: 0,
+    telugu: 0,
+    thai: 0,
+  };
+  for (let i = 0; i < clean.length; i += 1) {
+    const c = clean.charCodeAt(i);
+    if ((c >= 0xac00 && c <= 0xd7a3) || (c >= 0x3131 && c <= 0x318e)) {
+      counts.hangul += 1;
+    } else if ((c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff)) {
+      counts.kana += 1;
+    } else if (c >= 0x4e00 && c <= 0x9fff) {
+      counts.hanzi += 1;
+    } else if (c >= 0x0400 && c <= 0x04ff) {
+      counts.cyrillic += 1;
+    } else if (c >= 0x0600 && c <= 0x06ff) {
+      counts.arabic += 1;
+    } else if (c >= 0x0900 && c <= 0x097f) {
+      counts.devanagari += 1;
+    } else if (c >= 0x0980 && c <= 0x09ff) {
+      counts.bengali += 1;
+    } else if (c >= 0x0b80 && c <= 0x0bff) {
+      counts.tamil += 1;
+    } else if (c >= 0x0c00 && c <= 0x0c7f) {
+      counts.telugu += 1;
+    } else if (c >= 0x0e00 && c <= 0x0e7f) {
+      counts.thai += 1;
+    } else if (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 0x00c0 && c <= 0x024f && c !== 0x00d7 && c !== 0x00f7)
+    ) {
+      counts.latin += 1;
+    }
+  }
+  return counts;
+}
+
+const LATIN_LANG_STOPWORDS = Object.freeze({
+  en: new Set([
+    "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
+    "from", "not", "should", "would", "will", "can", "have", "has", "was",
+    "were", "been", "be", "it", "we", "they", "which", "need", "use",
+    "but", "or", "if", "then", "just", "now", "when", "what", "how", "why",
+    "because", "about", "into", "only", "some", "more", "here", "there",
+    "their", "your", "our", "its", "let", "make", "check", "file", "line",
+  ]),
+  de: new Set([
+    "der", "das", "und", "ist", "nicht", "ein", "eine", "einem", "einen",
+    "einer", "mit", "für", "auf", "dem", "des", "sich", "auch", "werden",
+    "wird", "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss",
+    "können", "diese", "dieser", "haben", "nach", "über",
+  ]),
+  es: new Set([
+    "el", "la", "los", "las", "que", "es", "por", "para", "una", "uno",
+    "como", "pero", "más", "esto", "esta", "está", "muy", "sobre", "entre",
+    "también", "puede", "debe", "porque", "cuando", "donde", "hacer",
+    "tiene", "están", "desde", "todo", "todos",
+  ]),
+  fr: new Set([
+    "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
+    "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
+    "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
+    "très", "alors", "entre", "sans", "ceci",
+  ]),
+  it: new Set([
+    "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
+    "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
+    "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
+    "sempre", "molto", "dopo", "è", "dei", "dalla", "dalle", "dal", "alla",
+    "alle", "nei", "nelle", "sulla", "sulle", "ogni", "così", "senza",
+    "tutti", "tutte", "questi", "queste", "devo", "posso", "oppure",
+    "inoltre", "prima", "poi", "mentre", "ancora",
+  ]),
+  pt: new Set([
+    "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
+    "isso", "isto", "esta", "este", "são", "está", "também", "pode",
+    "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+    "porque", "ainda", "depois", "agora", "você", "apenas", "sem", "já",
+    "após", "então", "pois", "até", "estão", "foram", "será", "deve", "devo",
+    "preciso", "aqui", "onde", "cada", "mesmo", "mesma", "outro", "outra",
+    "tudo", "todos", "todas", "numa", "pelos", "pelas", "deste", "desta",
+    "nesse", "nessa", "disso", "nisso", "há", "só", "vou",
+  ]),
+});
+
+const LATIN_SCRIPT_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
+const LATIN_SCRIPT_LANG_SET = new Set(LATIN_SCRIPT_LANGS);
+
+function isLatinStopwordListLine(line) {
+  const words = String(line ?? "").toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+  if (words.length < 4) return false;
+  let hits = 0;
+  for (const word of words) {
+    if (LATIN_SCRIPT_LANGS.some((lang) => LATIN_LANG_STOPWORDS[lang].has(word))) {
+      hits += 1;
+    }
+  }
+  return hits / words.length >= 0.8;
+}
+
+// Score one already-cleaned text against every Latin-script stopword list. bestLang is
+// the strongest candidate (non-English only when it beats English); foreignScore is the
+// strongest non-English score regardless of English.
+function scoreLatinStopwords(cleaned) {
+  const lower = cleaned.toLowerCase();
+  const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
+  const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  for (const w of words) {
+    for (const lang of LATIN_SCRIPT_LANGS) {
+      if (LATIN_LANG_STOPWORDS[lang].has(w)) {
+        pts[lang] += 1;
+      }
+    }
+  }
+
+  // Distinct orthographic markers boost accuracy for European languages.
+  if (/[ßäöü]/.test(lower)) pts.de += 2;
+  if (/[ñ¿¡]/.test(lower)) pts.es += 2;
+  if (/[ãõ]/.test(lower)) pts.pt += 2;
+  if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
+  if (/[ìò]/.test(lower)) pts.it += 1.5;
+
+  let foreignLang = "de";
+  let foreignScore = pts.de;
+  for (const lang of ["es", "fr", "it", "pt"]) {
+    if (pts[lang] > foreignScore) {
+      foreignLang = lang;
+      foreignScore = pts[lang];
+    }
+  }
+  const foreignWins = foreignScore > pts.en;
+  return {
+    words,
+    pts,
+    foreignScore,
+    bestLang: foreignWins ? foreignLang : "en",
+    bestScore: foreignWins ? foreignScore : pts.en,
+  };
+}
+
+function detectLatinSubLanguage(cleanText) {
+  const cleaned = stripNonProseForLangDetect(cleanText);
+  if (isLatinStopwordListLine(cleaned)) return "en";
+  const { words, pts, bestLang, bestScore } = scoreLatinStopwords(cleaned);
+  if (words.length < 4) return "en";
+  if (bestLang === "en") return "en";
+  const density = bestScore / words.length;
+  // Technical prose carries many identifiers that match no stopword list, so a text with
+  // almost no English evidence may be less dense than ordinary prose.
+  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
+    return bestLang;
+  }
+  return "en";
+}
+
+// Vote of one prose line: its language, or "" when the line is too short or neutral to say
+// anything. Such a line abstains instead of counting as English.
+function classifyLatinLine(line) {
+  const lang = detectLatinSubLanguage(line);
+  if (lang !== "en") return lang;
+  const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
+  if (pts.en < 2 && foreignScore < 4) return "";
+  return "en";
+}
+
+// Latin-script languages are close enough that a stray quoted phrase or language code
+// can win a single line. Decide them per document instead: a non-English Latin language
+// must win both whole-document scoring and a majority of the lines that voted.
+function detectLatinDocumentLanguage(text) {
+  const cleaned = stripNonProseForLangDetect(text);
+  const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  const proseLines = [];
+  let decided = 0;
+  for (const rawLine of cleaned.split(/\r?\n+/)) {
+    const line = rawLine.trim();
+    if (line.length < 10 || isLatinStopwordListLine(line)) continue;
+    const words = line.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+    if (words.length < 4) continue;
+    proseLines.push(line);
+    const vote = classifyLatinLine(line);
+    if (!vote) continue;
+    votes[vote] += 1;
+    decided += 1;
+  }
+  if (proseLines.length === 0) return "en";
+  const wholeWinner = detectLatinSubLanguage(proseLines.join(" "));
+  if (wholeWinner === "en") return "en";
+  return (decided > 0 ? votes[wholeWinner] * 2 > decided : true) ? wholeWinner : "en";
+}
+
+function detectTextLanguage(text) {
+  const clean = stripNonProseForLangDetect(text);
+  const counts = countScriptCharacters(clean);
+  const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
+  if (total === 0) {
+    return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
+  }
+  const ratio = (value) => value / total;
+  const scores = {
+    en: ratio(counts.latin),
+    ko: ratio(counts.hangul),
+    ja: counts.kana > 0 ? ratio(counts.kana + counts.hanzi) : 0,
+    zh: counts.kana === 0 ? ratio(counts.hanzi) : 0,
+    ru: ratio(counts.cyrillic),
+    ar: ratio(counts.arabic),
+    hi: ratio(counts.devanagari),
+    bn: ratio(counts.bengali),
+    ta: ratio(counts.tamil),
+    te: ratio(counts.telugu),
+    th: ratio(counts.thai),
+  };
+  const ranked = Object.keys(scores).sort((a, b) => scores[b] - scores[a]);
+  let lang = ranked[0];
+  const confidence = scores[lang];
+  const secondary = ranked[1];
+  const mixed = Boolean(secondary) && scores[secondary] >= 0.15 && confidence < 0.85;
+  if (lang === "en") {
+    lang = detectLatinSubLanguage(clean);
+  }
+  return {
+    lang,
+    total,
+    confidence,
+    mixed,
+    secondaryLang: secondary || "",
+    secondaryRatio: secondary ? scores[secondary] : 0,
+    scores,
+  };
+}
+
+function toMyMemoryLangCode(lang, targetLang) {
+  const code = String(lang || "en").toLowerCase();
+  const target = String(targetLang || "").toLowerCase();
+  if (code === "zh") return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
+  return code;
 }
 
 function splitLongPieceClient(piece, maxChars) {
@@ -226,21 +522,12 @@ function splitTextSegmentsClient(text, maxChars = 420) {
 }
 
 function detectMyMemorySourceLangClient(text, targetLang) {
-  const targetBase = String(targetLang || "").toLowerCase().split("-")[0];
-  if (targetBase === "en") return "autodetect";
-  const clean = String(text || "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
-  const latin = clean.match(/[A-Za-z]/g)?.length ?? 0;
-  const nonLatin =
-    clean.match(
-      /[\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-    )?.length ?? 0;
-  if (latin > 0 && nonLatin / Math.max(1, latin + nonLatin) < 0.05) {
-    return "en";
-  }
-  return "autodetect";
+  const info = detectTextLanguage(text);
+  if (info.total < 8 || info.confidence < 0.3) return "autodetect";
+  const lang = LATIN_SCRIPT_LANG_SET.has(info.lang)
+    ? detectLatinDocumentLanguage(text)
+    : info.lang;
+  return toMyMemoryLangCode(lang, targetLang);
 }
 
 function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
@@ -593,11 +880,15 @@ async function translateWithOpenAiDirect(
   return translated;
 }
 
-// Unified engine adapter registry — add future local/remote engines (e.g. Bergamot WASM, DeepL) here.
+// Unified engine adapter registry — add future local/remote engines here.
 const ENGINE_ADAPTERS = Object.freeze({
   mymemory: Object.freeze({
     id: "mymemory",
     directTranslate: translateWithMyMemoryDirect,
+  }),
+  bergamot: Object.freeze({
+    id: "bergamot",
+    clientOnly: true,
   }),
   "openai-compatible": Object.freeze({
     id: "openai-compatible",
@@ -605,10 +896,16 @@ const ENGINE_ADAPTERS = Object.freeze({
   }),
 });
 
-function createTranslationClient(host, { maxEntries = 300 } = {}) {
+function createTranslationClient(
+  host,
+  { maxEntries = 300, bergamotManager = null } = {},
+) {
   const memoryCache = new Map();
   const inflight = new Map();
   let cacheGeneration = 0;
+  const bergamot =
+    bergamotManager ||
+    (typeof createBergamotManager === "function" ? createBergamotManager() : null);
 
   function makeCacheKey(text, settings) {
     const usesEndpoint =
@@ -644,9 +941,30 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     memoryCache.set(key, value);
   }
 
-  async function executeSingleEngine(text, settings, engineId, { onProgress = null } = {}) {
+  async function executeSingleEngine(
+    text,
+    settings,
+    engineId,
+    { onProgress = null, onStatus = null } = {},
+  ) {
     const adapter =
       ENGINE_ADAPTERS[engineId] || ENGINE_ADAPTERS[DEFAULT_SETTINGS.engine];
+
+    if (adapter.id === "bergamot") {
+      if (!bergamot || typeof bergamot.translate !== "function") {
+        throw new Error(
+          "Offline Firefox Bergamot engine is unavailable in this runtime.",
+        );
+      }
+      const translatedText = await bergamot.translate(text, settings, {
+        onStatus,
+      });
+      return {
+        translatedText,
+        usedEngine: adapter.id,
+        cached: false,
+      };
+    }
 
     const preferDirectStream =
       typeof onProgress === "function" &&
@@ -741,10 +1059,15 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     throw new Error(`Translation engine '${adapter.id}' is unavailable in this runtime.`);
   }
 
-  async function executeTranslate(text, settings, { onProgress = null } = {}) {
+  async function executeTranslate(
+    text,
+    settings,
+    { onProgress = null, onStatus = null } = {},
+  ) {
     try {
       const primary = await executeSingleEngine(text, settings, settings.engine, {
         onProgress,
+        onStatus,
       });
       return {
         ...primary,
@@ -758,6 +1081,7 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
       try {
         const fallback = await executeSingleEngine(text, settings, fb, {
           onProgress,
+          onStatus,
         });
         return {
           ...fallback,
@@ -782,7 +1106,7 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
   async function translate(
     text,
     rawSettings,
-    { bypassCache = false, onProgress = null } = {},
+    { bypassCache = false, onProgress = null, onStatus = null } = {},
   ) {
     const sourceText = typeof text === "string" ? text : String(text ?? "");
     if (!sourceText.trim()) {
@@ -813,7 +1137,10 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     }
 
     const genAtStart = cacheGeneration;
-    const promise = executeTranslate(sourceText, settings, { onProgress })
+    const promise = executeTranslate(sourceText, settings, {
+      onProgress,
+      onStatus,
+    })
       .then((res) => {
         if (genAtStart === cacheGeneration) {
           setCached(key, {
@@ -878,6 +1205,12 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     primeCache,
     clearMemoryCache,
     getMemoryCacheSize: () => memoryCache.size,
+    getBergamotManager: () => bergamot,
+    dispose: () => {
+      if (bergamot && typeof bergamot.dispose === "function") {
+        bergamot.dispose();
+      }
+    },
   };
 }
 

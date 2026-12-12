@@ -168,22 +168,133 @@ function extractOpenAiContent(data) {
   return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
 }
 
+const SERVER_LATIN_STOPWORDS = Object.freeze({
+  en: new Set([
+    "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
+    "from", "not", "should", "would", "will", "can", "have", "has", "was",
+    "were", "been", "be", "it", "we", "they", "which", "need", "use",
+    "but", "or", "if", "then", "just", "now", "when", "what", "how", "why",
+    "because", "about", "into", "only", "some", "more", "here", "there",
+    "their", "your", "our", "its", "let", "make", "check", "file", "line",
+  ]),
+  de: new Set([
+    "der", "das", "und", "ist", "nicht", "ein", "eine", "einem", "einen",
+    "einer", "mit", "für", "auf", "dem", "des", "sich", "auch", "werden",
+    "wird", "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss",
+    "können", "diese", "dieser", "haben", "nach", "über",
+  ]),
+  es: new Set([
+    "el", "la", "los", "las", "que", "es", "por", "para", "una", "uno",
+    "como", "pero", "más", "esto", "esta", "está", "muy", "sobre", "entre",
+    "también", "puede", "debe", "porque", "cuando", "donde", "hacer",
+    "tiene", "están", "desde", "todo", "todos",
+  ]),
+  fr: new Set([
+    "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
+    "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
+    "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
+    "très", "alors", "entre", "sans", "ceci",
+  ]),
+  it: new Set([
+    "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
+    "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
+    "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
+    "sempre", "molto", "dopo", "è", "dei", "dalla", "dalle", "dal", "alla",
+    "alle", "nei", "nelle", "sulla", "sulle", "ogni", "così", "senza",
+    "tutti", "tutte", "questi", "queste", "devo", "posso", "oppure",
+    "inoltre", "prima", "poi", "mentre", "ancora",
+  ]),
+  pt: new Set([
+    "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
+    "isso", "isto", "esta", "este", "são", "está", "também", "pode",
+    "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+    "porque", "ainda", "depois", "agora", "você", "apenas", "sem", "já",
+    "após", "então", "pois", "até", "estão", "foram", "será", "deve", "devo",
+    "preciso", "aqui", "onde", "cada", "mesmo", "mesma", "outro", "outra",
+    "tudo", "todos", "todas", "numa", "pelos", "pelas", "deste", "desta",
+    "nesse", "nessa", "disso", "nisso", "há", "só", "vou",
+  ]),
+});
+
+const SERVER_LATIN_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
+
+function detectLatinSubLanguageServer(cleanText) {
+  const lower = String(cleanText || "").toLowerCase();
+  const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
+  if (words.length < 4) return "en";
+  let stopHits = 0;
+  const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  for (const w of words) {
+    let matched = false;
+    for (const lang of SERVER_LATIN_LANGS) {
+      if (SERVER_LATIN_STOPWORDS[lang].has(w)) {
+        pts[lang] += 1;
+        matched = true;
+      }
+    }
+    if (matched) stopHits += 1;
+  }
+  if (stopHits / words.length >= 0.8) return "en";
+  if (/[ßäöü]/.test(lower)) pts.de += 2;
+  if (/[ñ¿¡]/.test(lower)) pts.es += 2;
+  if (/[ãõ]/.test(lower)) pts.pt += 2;
+  if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
+  if (/[ìò]/.test(lower)) pts.it += 1.5;
+  let bestLang = "en";
+  let bestScore = pts.en;
+  for (const lang of ["de", "es", "fr", "it", "pt"]) {
+    if (pts[lang] > bestScore) {
+      bestLang = lang;
+      bestScore = pts[lang];
+    }
+  }
+  if (bestLang === "en") return "en";
+  const density = bestScore / words.length;
+  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
+    return bestLang;
+  }
+  return "en";
+}
+
 function detectMyMemorySourceLang(text, targetLang) {
-  const targetBase = String(targetLang || "").toLowerCase().split("-")[0];
-  if (targetBase === "en") return "autodetect";
   const clean = String(text || "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
-  const latin = clean.match(/[A-Za-z]/g)?.length ?? 0;
-  const nonLatin =
-    clean.match(
-      /[\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-    )?.length ?? 0;
-  if (latin > 0 && nonLatin / Math.max(1, latin + nonLatin) < 0.05) {
-    return "en";
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
+    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
+    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
+  const count = (pattern) => clean.match(pattern)?.length ?? 0;
+  const latin = count(/[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]/g);
+  const hangul = count(/[\uAC00-\uD7A3\u3131-\u318E]/g);
+  const kana = count(/[\u3040-\u309F\u30A0-\u30FF]/g);
+  const hanzi = count(/[\u4E00-\u9FFF]/g);
+  const scores = [
+    ["en", latin],
+    ["ko", hangul],
+    ["ja", kana > 0 ? kana + hanzi : 0],
+    ["zh", kana ? 0 : hanzi],
+    ["ru", count(/[\u0400-\u04FF]/g)],
+    ["ar", count(/[\u0600-\u06FF]/g)],
+    ["hi", count(/[\u0900-\u097F]/g)],
+    ["bn", count(/[\u0980-\u09FF]/g)],
+    ["ta", count(/[\u0B80-\u0BFF]/g)],
+    ["te", count(/[\u0C00-\u0C7F]/g)],
+    ["th", count(/[\u0E00-\u0E7F]/g)],
+  ];
+  const total = scores.reduce((sum, [, score]) => sum + score, 0);
+  if (total < 8) return "autodetect";
+  scores.sort((a, b) => b[1] - a[1]);
+  const [rawLang, score] = scores[0];
+  if (score / total < 0.3) return "autodetect";
+  const lang = rawLang === "en" ? detectLatinSubLanguageServer(clean) : rawLang;
+  if (lang === "zh") {
+    const target = String(targetLang || "").toLowerCase();
+    return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
   }
-  return "autodetect";
+  return lang;
 }
 
 async function parseJsonResponse(res, providerLabel) {

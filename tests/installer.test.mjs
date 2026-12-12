@@ -394,6 +394,7 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
   // 1. Plugin-only dist contains only plugin files + LICENSE
   for (const rel of [
     "plugin.json",
+    "bergamot.js",
     "translators.js",
     "web.js",
     "styles.css",
