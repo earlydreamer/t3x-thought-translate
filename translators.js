@@ -3,8 +3,8 @@
 
 const DEFAULT_SETTINGS = Object.freeze({
   uiLang: "auto", // "auto" | "ko" | "en"
-  engine: "mymemory", // "mymemory" | "openai-compatible"
-  fallbackEngine: "none", // "none" | "mymemory" | "openai-compatible"
+  engine: "mymemory", // "mymemory" | "bergamot" | "openai-compatible"
+  fallbackEngine: "none", // "none" | "mymemory" | "bergamot" | "openai-compatible"
   targetLang: "ko", // "ko" | "en" | "ja" | "zh-CN"
   autoTranslate: false, // Manual button click by default
   streamTranslate: false, // Experimental: incremental translation while Thinking
@@ -17,8 +17,13 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
-const VALID_ENGINES = new Set(["mymemory", "openai-compatible"]);
-const VALID_FALLBACK_ENGINES = new Set(["none", "mymemory", "openai-compatible"]);
+const VALID_ENGINES = new Set(["mymemory", "bergamot", "openai-compatible"]);
+const VALID_FALLBACK_ENGINES = new Set([
+  "none",
+  "mymemory",
+  "bergamot",
+  "openai-compatible",
+]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
 
 function withTimeout(promise, ms, message) {
@@ -593,11 +598,15 @@ async function translateWithOpenAiDirect(
   return translated;
 }
 
-// Unified engine adapter registry — add future local/remote engines (e.g. Bergamot WASM, DeepL) here.
+// Unified engine adapter registry — add future local/remote engines here.
 const ENGINE_ADAPTERS = Object.freeze({
   mymemory: Object.freeze({
     id: "mymemory",
     directTranslate: translateWithMyMemoryDirect,
+  }),
+  bergamot: Object.freeze({
+    id: "bergamot",
+    clientOnly: true,
   }),
   "openai-compatible": Object.freeze({
     id: "openai-compatible",
@@ -605,10 +614,16 @@ const ENGINE_ADAPTERS = Object.freeze({
   }),
 });
 
-function createTranslationClient(host, { maxEntries = 300 } = {}) {
+function createTranslationClient(
+  host,
+  { maxEntries = 300, bergamotManager = null } = {},
+) {
   const memoryCache = new Map();
   const inflight = new Map();
   let cacheGeneration = 0;
+  const bergamot =
+    bergamotManager ||
+    (typeof createBergamotManager === "function" ? createBergamotManager() : null);
 
   function makeCacheKey(text, settings) {
     const usesEndpoint =
@@ -644,9 +659,30 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     memoryCache.set(key, value);
   }
 
-  async function executeSingleEngine(text, settings, engineId, { onProgress = null } = {}) {
+  async function executeSingleEngine(
+    text,
+    settings,
+    engineId,
+    { onProgress = null, onStatus = null } = {},
+  ) {
     const adapter =
       ENGINE_ADAPTERS[engineId] || ENGINE_ADAPTERS[DEFAULT_SETTINGS.engine];
+
+    if (adapter.id === "bergamot") {
+      if (!bergamot || typeof bergamot.translate !== "function") {
+        throw new Error(
+          "Offline Firefox Bergamot engine is unavailable in this runtime.",
+        );
+      }
+      const translatedText = await bergamot.translate(text, settings, {
+        onStatus,
+      });
+      return {
+        translatedText,
+        usedEngine: adapter.id,
+        cached: false,
+      };
+    }
 
     const preferDirectStream =
       typeof onProgress === "function" &&
@@ -741,10 +777,15 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     throw new Error(`Translation engine '${adapter.id}' is unavailable in this runtime.`);
   }
 
-  async function executeTranslate(text, settings, { onProgress = null } = {}) {
+  async function executeTranslate(
+    text,
+    settings,
+    { onProgress = null, onStatus = null } = {},
+  ) {
     try {
       const primary = await executeSingleEngine(text, settings, settings.engine, {
         onProgress,
+        onStatus,
       });
       return {
         ...primary,
@@ -758,6 +799,7 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
       try {
         const fallback = await executeSingleEngine(text, settings, fb, {
           onProgress,
+          onStatus,
         });
         return {
           ...fallback,
@@ -782,7 +824,7 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
   async function translate(
     text,
     rawSettings,
-    { bypassCache = false, onProgress = null } = {},
+    { bypassCache = false, onProgress = null, onStatus = null } = {},
   ) {
     const sourceText = typeof text === "string" ? text : String(text ?? "");
     if (!sourceText.trim()) {
@@ -813,7 +855,10 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     }
 
     const genAtStart = cacheGeneration;
-    const promise = executeTranslate(sourceText, settings, { onProgress })
+    const promise = executeTranslate(sourceText, settings, {
+      onProgress,
+      onStatus,
+    })
       .then((res) => {
         if (genAtStart === cacheGeneration) {
           setCached(key, {
@@ -878,6 +923,12 @@ function createTranslationClient(host, { maxEntries = 300 } = {}) {
     primeCache,
     clearMemoryCache,
     getMemoryCacheSize: () => memoryCache.size,
+    getBergamotManager: () => bergamot,
+    dispose: () => {
+      if (bergamot && typeof bergamot.dispose === "function") {
+        bergamot.dispose();
+      }
+    },
   };
 }
 

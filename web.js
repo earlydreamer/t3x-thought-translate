@@ -16,6 +16,10 @@ const ENGINE_LABELS = {
     ko: "MyMemory (무료 공개 번역 API · 기본)",
     en: "MyMemory (Free Public API · Default)",
   },
+  bergamot: {
+    ko: "오프라인 로컬 번역기 (Firefox Bergamot · WASM)",
+    en: "Offline Local NMT (Firefox Bergamot · WASM)",
+  },
   "openai-compatible": {
     ko: "로컬 / 사설 LLM (Ollama · LM Studio · llama.cpp)",
     en: "Local / Private LLM (Ollama · LM Studio · llama.cpp)",
@@ -24,6 +28,7 @@ const ENGINE_LABELS = {
 
 const ENGINE_SHORT_NAMES = {
   mymemory: "MyMemory",
+  bergamot: "Bergamot",
   "openai-compatible": "Local LLM",
 };
 
@@ -31,6 +36,10 @@ const FALLBACK_ENGINE_LABELS = {
   none: {
     ko: "사용 안 함 (실패 시 오류 표시)",
     en: "None (show error on failure)",
+  },
+  bergamot: {
+    ko: "오프라인 로컬 번역기 (Firefox Bergamot)",
+    en: "Offline Local NMT (Firefox Bergamot)",
   },
   mymemory: {
     ko: "MyMemory (무료 공개 번역 API)",
@@ -396,7 +405,8 @@ function updateButtonAppearance(row, state, settings) {
   btn.removeAttribute("data-state");
 
   if (state.loading) {
-    btn.textContent = uiLabel("번역 중…", "Translating…", settings);
+    btn.textContent =
+      state.loadingText || uiLabel("번역 중…", "Translating…", settings);
     btn.setAttribute("data-state", "loading");
     btn.title = uiLabel("번역 진행 중", "Translating thought bubble", settings);
     return;
@@ -716,6 +726,7 @@ async function runTranslation(row, { force = false } = {}) {
   }
 
   state.loading = true;
+  state.loadingText = "";
   state.error = null;
   syncBubbleRender(row, settings);
 
@@ -733,6 +744,17 @@ async function runTranslation(row, { force = false } = {}) {
     const res = await translationClient.translate(sourceText, settings, {
       bypassCache: force,
       onProgress: (partialText) => paintToken.push(partialText),
+      onStatus: (status) => {
+        if (disposed || !row.isConnected) return;
+        if (status?.phase === "downloading") {
+          state.loadingText = uiLabel(
+            `모델 받는 중 ${status.percent ?? 0}%…`,
+            `Downloading ${status.percent ?? 0}%…`,
+            getSettings(),
+          );
+          updateButtonAppearance(row, state, getSettings());
+        }
+      },
     });
     paintToken.cancel();
     if (disposed || !row.isConnected) return;
@@ -753,6 +775,7 @@ async function runTranslation(row, { force = false } = {}) {
   } finally {
     paintToken.cancel();
     state.loading = false;
+    state.loadingText = "";
     if (!disposed && row.isConnected) {
       syncBubbleRender(row, getSettings());
     }
@@ -2482,12 +2505,65 @@ function formatLocalScanDescription(localScan, settings) {
   );
 }
 
+function formatMb(bytes) {
+  const n = Number(bytes) || 0;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatBergamotDescription(status, settings) {
+  const pairLabel = (status?.pairKey || "en->ko").replace("->", " → ");
+  if (status?.downloading) {
+    const progressPart =
+      status.totalBytes > 0
+        ? ` (${formatMb(status.downloadedBytes)} / ${formatMb(status.totalBytes)})`
+        : "";
+    return uiLabel(
+      `${pairLabel} 오프라인 모델을 내려받는 중… ${status.percent ?? 0}%${progressPart}`,
+      `Downloading ${pairLabel} offline model… ${status.percent ?? 0}%${progressPart}`,
+      settings,
+    );
+  }
+  if (status?.error) {
+    return uiLabel(
+      `${pairLabel} 모델 준비 실패: ${status.error}`,
+      `Failed to prepare ${pairLabel} model: ${status.error}`,
+      settings,
+    );
+  }
+  if (status?.installed) {
+    const sizePart = status.totalBytes > 0 ? ` · ${formatMb(status.totalBytes)}` : "";
+    const verPart = status.version ? `v${status.version}` : "";
+    const meta = [verPart, sizePart.replace(/^ · /, "")].filter(Boolean).join(" · ");
+    return uiLabel(
+      `${pairLabel} 오프라인 모델 설치됨${meta ? ` (${meta})` : ""}. 원문을 외부로 보내지 않고 로컬에서 번역합니다.`,
+      `${pairLabel} offline model installed${meta ? ` (${meta})` : ""}. Translates locally without sending text externally.`,
+      settings,
+    );
+  }
+  return uiLabel(
+    `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 Mozilla Firefox Translations CDN에서 내려받으며(약 50~68 MB · MPL-2.0), 이후 완전 오프라인으로 동작합니다.`,
+    `${pairLabel} model is not installed yet. Downloads once from Mozilla Firefox Translations CDN (~50-68 MB · MPL-2.0), then works fully offline.`,
+    settings,
+  );
+}
+
 function Settings({ ui }) {
   host.useLang();
   const stored = host.storage.use("settings", DEFAULT_SETTINGS);
   const settings = normalizeSettings(stored);
   const [cacheMessage, setCacheMessage] = React.useState("");
   const [clearing, setClearing] = React.useState(false);
+  const [bergamotStatus, setBergamotStatus] = React.useState({
+    pairKey: resolveBergamotDefaultPair(settings.targetLang).pairKey,
+    installed: false,
+    downloading: false,
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    version: "",
+    error: "",
+  });
+  const [bergamotBusy, setBergamotBusy] = React.useState(false);
   const [localScan, setLocalScan] = React.useState({
     loading: false,
     models: [],
@@ -2531,6 +2607,81 @@ function Settings({ ui }) {
   const usesLocalLlm =
     settings.engine === "openai-compatible" ||
     settings.fallbackEngine === "openai-compatible";
+
+  const usesBergamot =
+    settings.engine === "bergamot" || settings.fallbackEngine === "bergamot";
+
+  const refreshBergamotStatus = React.useCallback(async () => {
+    const mgr = translationClient.getBergamotManager?.();
+    if (!mgr) return;
+    try {
+      const st = await mgr.getModelStatus(settings.targetLang);
+      setBergamotStatus(st);
+    } catch {
+      // Ignore cache probe failure
+    }
+  }, [settings.targetLang]);
+
+  React.useEffect(() => {
+    if (!usesBergamot) return;
+    const mgr = translationClient.getBergamotManager?.();
+    if (!mgr) return;
+    let active = true;
+    mgr
+      .getModelStatus(settings.targetLang)
+      .then((st) => {
+        if (active) setBergamotStatus(st);
+      })
+      .catch(() => {});
+    const targetPairKey = resolveBergamotDefaultPair(settings.targetLang).pairKey;
+    const unsub = mgr.subscribe((pairKey, st) => {
+      if (!active || pairKey !== targetPairKey) return;
+      setBergamotStatus({
+        pairKey,
+        installed: st.phase === "ready",
+        downloading: st.phase === "downloading",
+        percent: st.percent || 0,
+        downloadedBytes: st.downloadedBytes || 0,
+        totalBytes: st.totalBytes || 0,
+        version: st.version || "",
+        error: st.error || "",
+      });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [usesBergamot, settings.targetLang]);
+
+  const handleDownloadBergamot = async () => {
+    const mgr = translationClient.getBergamotManager?.();
+    if (!mgr) return;
+    setBergamotBusy(true);
+    try {
+      await mgr.downloadModelForTarget(settings.targetLang);
+      await refreshBergamotStatus();
+    } catch (error) {
+      setBergamotStatus((prev) => ({
+        ...prev,
+        downloading: false,
+        error: String(error?.message ?? error),
+      }));
+    } finally {
+      setBergamotBusy(false);
+    }
+  };
+
+  const handleRemoveBergamot = async () => {
+    const mgr = translationClient.getBergamotManager?.();
+    if (!mgr) return;
+    setBergamotBusy(true);
+    try {
+      await mgr.removeModelForTarget(settings.targetLang);
+      await refreshBergamotStatus();
+    } finally {
+      setBergamotBusy(false);
+    }
+  };
 
   React.useEffect(() => {
     if (!usesLocalLlm) return;
@@ -2865,8 +3016,8 @@ function Settings({ ui }) {
       h(ui.Row, {
         title: uiLabel("기본 엔진", "Engine", settings),
         description: uiLabel(
-          "MyMemory는 별도 설정 없이 바로 동작하며 원문이 외부 공개 API로 전송됩니다. 내 PC에서 비공개로 번역하려면 로컬 LLM(Ollama · LM Studio)을 선택하세요.",
-          "MyMemory works out of the box (sends thought text to MyMemory's public API). Select Local LLM (Ollama · LM Studio) for private local translation.",
+          "MyMemory는 설정 없이 바로 동작합니다(원문이 외부 API로 전송). 오프라인 로컬 번역기(Firefox Bergamot)나 로컬 LLM을 선택하면 원문을 외부로 보내지 않고 번역합니다.",
+          "MyMemory works out of the box (sends thought text externally). Choose Offline Local NMT (Firefox Bergamot) or Local LLM to keep translations fully local.",
           settings,
         ),
         control: h(
@@ -2940,6 +3091,47 @@ function Settings({ ui }) {
           ),
         ),
       }),
+      usesBergamot
+        ? h(ui.Row, {
+            title: uiLabel(
+              "오프라인 모델 (Firefox Bergamot)",
+              "Offline model (Firefox Bergamot)",
+              settings,
+            ),
+            description: formatBergamotDescription(bergamotStatus, settings),
+            control: h(
+              "div",
+              { className: "flex items-center gap-2" },
+              bergamotStatus.installed
+                ? h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleRemoveBergamot,
+                    },
+                    uiLabel("모델 삭제", "Remove model", settings),
+                  )
+                : h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleDownloadBergamot,
+                    },
+                    bergamotStatus.downloading
+                      ? uiLabel(
+                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
+                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
+                          settings,
+                        )
+                      : uiLabel("모델 내려받기", "Download model", settings),
+                  ),
+            ),
+          })
+        : null,
       usesLocalLlm
         ? h(ui.Row, {
             title: uiLabel("감지된 로컬 모델", "Detected local models", settings),
@@ -3011,6 +3203,47 @@ function Settings({ ui }) {
             ),
           })
         : null,
+      usesBergamot
+        ? h(ui.Row, {
+            title: uiLabel(
+              "오프라인 모델 (Firefox Bergamot)",
+              "Offline model (Firefox Bergamot)",
+              settings,
+            ),
+            description: formatBergamotDescription(bergamotStatus, settings),
+            control: h(
+              "div",
+              { className: "flex items-center gap-2" },
+              bergamotStatus.installed
+                ? h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleRemoveBergamot,
+                    },
+                    uiLabel("모델 삭제", "Remove model", settings),
+                  )
+                : h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleDownloadBergamot,
+                    },
+                    bergamotStatus.downloading
+                      ? uiLabel(
+                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
+                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
+                          settings,
+                        )
+                      : uiLabel("모델 내려받기", "Download model", settings),
+                  ),
+            ),
+          })
+        : null,
       usesLocalLlm
         ? h(ui.Row, {
             title: uiLabel("엔드포인트 URL", "Endpoint URL", settings),
@@ -3031,6 +3264,47 @@ function Settings({ ui }) {
                 }
               },
             }),
+          })
+        : null,
+      usesBergamot
+        ? h(ui.Row, {
+            title: uiLabel(
+              "오프라인 모델 (Firefox Bergamot)",
+              "Offline model (Firefox Bergamot)",
+              settings,
+            ),
+            description: formatBergamotDescription(bergamotStatus, settings),
+            control: h(
+              "div",
+              { className: "flex items-center gap-2" },
+              bergamotStatus.installed
+                ? h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleRemoveBergamot,
+                    },
+                    uiLabel("모델 삭제", "Remove model", settings),
+                  )
+                : h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleDownloadBergamot,
+                    },
+                    bergamotStatus.downloading
+                      ? uiLabel(
+                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
+                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
+                          settings,
+                        )
+                      : uiLabel("모델 내려받기", "Download model", settings),
+                  ),
+            ),
           })
         : null,
       usesLocalLlm
@@ -3090,6 +3364,7 @@ if (typeof document !== "undefined" && document.body) {
 
 return () => {
   disposed = true;
+  translationClient.dispose?.();
   offSettings?.();
   observer?.disconnect();
   observer = null;

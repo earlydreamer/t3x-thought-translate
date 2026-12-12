@@ -23,6 +23,9 @@ function createMockReact() {
       return { type, props: props ?? null, children };
     },
     useEffect() {},
+    useCallback(fn) {
+      return fn;
+    },
     useState(initial) {
       const value = typeof initial === "function" ? initial() : initial;
       return [value, () => {}];
@@ -101,10 +104,11 @@ function createMockHost({ serverCallImpl } = {}) {
 }
 
 async function loadTranslatorUtils(host) {
+  const bergamotSrc = await fs.readFile(path.join(ROOT_DIR, "bergamot.js"), "utf8");
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, normalizeSettings, hashText, looksLikeTargetLang, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession };`,
+    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_GLUE_SHA256, normalizeSettings, hashText, looksLikeTargetLang, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, selectBergamotModelRecords, selectBergamotWasmRecord, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -119,7 +123,7 @@ test("plugin.json conforms to t3code-extensions manifest rules and referenced fi
   assert.match(manifest.version, /^\d+\.\d+\.\d+/);
   assert.ok(manifest.permissions.includes("ui"));
   assert.ok(manifest.permissions.includes("server"));
-  assert.deepEqual(manifest.entries.web, ["translators.js", "web.js"]);
+  assert.deepEqual(manifest.entries.web, ["bergamot.js", "translators.js", "web.js"]);
   assert.deepEqual(manifest.entries.styles, ["styles.css"]);
   assert.equal(manifest.entries.server, "server.mjs");
 
@@ -139,12 +143,14 @@ test("plugin.json conforms to t3code-extensions manifest rules and referenced fi
 });
 
 test("concatenated web entries compile inside new Function(host) and register/clean up cleanly", async () => {
-  const translatorsSrc = await fs.readFile(
-    path.join(ROOT_DIR, "translators.js"),
-    "utf8",
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
   );
-  const webSrc = await fs.readFile(path.join(ROOT_DIR, "web.js"), "utf8");
-  const combined = `${translatorsSrc}\n;\n${webSrc}`;
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
 
   const run = new Function("host", combined);
   const mock = createMockHost();
@@ -177,6 +183,7 @@ test("normalizeSettings migrates legacy engines, validates uiLang/streamTranslat
 
   assert.deepEqual(Object.keys(utils.ENGINE_ADAPTERS), [
     "mymemory",
+    "bergamot",
     "openai-compatible",
   ]);
   assert.equal(utils.DEFAULT_SETTINGS.engine, "mymemory");
@@ -894,5 +901,295 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
     assert.deepEqual(customBodies[0].chat_template_kwargs, { enable_thinking: false });
   } finally {
     globalThis.fetch = prevFetch;
+  }
+});
+
+test("bergamot model selector, code/newline protection, and worker script builder work deterministically", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.normalizeSettings({ engine: "bergamot" }).engine, "bergamot");
+  assert.equal(
+    utils.normalizeSettings({ engine: "openai-compatible", fallbackEngine: "bergamot" })
+      .fallbackEngine,
+    "bergamot",
+  );
+  assert.equal(
+    utils.normalizeSettings({ engine: "bergamot", fallbackEngine: "bergamot" }).fallbackEngine,
+    "none",
+  );
+
+  // Select desktop model over Android-only and ignore alpha/nightly records
+  const sampleRecords = [
+    { fromLang: "en", toLang: "ko", version: "2.0a1", fileType: "model", filter_expression: "env.channel == 'nightly'", attachment: { location: "a", size: 100 } },
+    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "model", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "m21", size: 400 } },
+    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "lex", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "l21", size: 100 } },
+    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "srcvocab", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "sv21", size: 10 } },
+    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "trgvocab", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "tv21", size: 10 } },
+    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "model", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "m20", size: 600, filename: "model.enko.intgemm8.bin" } },
+    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "lex", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "l20", size: 120 } },
+    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "vocab", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "v20", size: 20 } },
+  ];
+  const picked = utils.selectBergamotModelRecords(sampleRecords, "en", "ko");
+  assert.ok(picked);
+  assert.equal(picked.version, "2.0");
+  assert.equal(picked.androidOnly, false);
+  assert.equal(picked.totalBytes, 740);
+  assert.equal(picked.files.model.attachment.location, "m20");
+
+  // WASM selector matches major v3
+  const wasmPicked = utils.selectBergamotWasmRecord([
+    { name: "bergamot-translator", version: "2.0", attachment: { location: "w2" } },
+    { name: "bergamot-translator", version: "3.0", attachment: { location: "w3" } },
+    { name: "bergamot-translator", version: "4.0", attachment: { location: "w4" } },
+    { name: "fasttext-wasm", version: "3.0", attachment: { location: "ft" } },
+  ]);
+  assert.equal(wasmPicked.version, "3.0");
+  assert.equal(wasmPicked.attachment.location, "w3");
+
+  // Code fences, inline code, URLs, and paragraph breaks survive round-trip untouched
+  const srcText = [
+    "Check `extractTextFromHidden()` and https://example.com/docs first.",
+    "",
+    "```js",
+    "const x = 1;",
+    "```",
+    "",
+    "Second paragraph stays separated.",
+  ].join("\n");
+  const prepared = utils.prepareBergamotSegments(srcText);
+  assert.equal(prepared.translatableIndices.length, 2);
+  const firstMasked = prepared.segments[prepared.translatableIndices[0]].masked;
+  assert.ok(firstMasked.includes("XCODE0X"));
+  assert.ok(firstMasked.includes("XCODE1X"));
+  assert.ok(!firstMasked.includes("extractTextFromHidden"));
+
+  const reassembled = utils.reassembleBergamotSegments(prepared, [
+    "먼저 XCODE0X 및 XCODE1X를 확인합니다.",
+    "두 번째 문단은 분리되어 유지됩니다.",
+  ]);
+  assert.equal(
+    reassembled,
+    [
+      "먼저 `extractTextFromHidden()` 및 https://example.com/docs를 확인합니다.",
+      "",
+      "```js",
+      "const x = 1;",
+      "```",
+      "",
+      "두 번째 문단은 분리되어 유지됩니다.",
+    ].join("\n"),
+  );
+
+  // Language pair resolution
+  assert.deepEqual(utils.resolveBergamotDefaultPair("zh-CN"), {
+    fromLang: "en",
+    toLang: "zh-Hans",
+    pairKey: "en->zh-Hans",
+  });
+  assert.equal(utils.resolveBergamotPair("안녕하세요 테스트입니다", "en").pairKey, "ko->en");
+
+  // Worker source includes loadBergamot glue and handler
+  const workerSrc = utils.buildBergamotWorkerSource("function loadBergamot(){}");
+  assert.doesNotThrow(() => new Function(workerSrc));
+});
+
+test("bergamot offline manager caches models, reports progress, translates via worker, supports fallback, and removes models", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const glueBytes = new TextEncoder().encode("function loadBergamot() {}");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3, 4]);
+  const lexBytes = new Uint8Array([5, 6]);
+  const vocabBytes = new Uint8Array([7, 8]);
+
+  const sha256Hex = async (bytes) => {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+
+  // Use mock fetch that returns valid hashes (skip glue sha mismatch by stubbing crypto.subtle? No — test actual hash verification using WASM/model hashes!)
+  const wasmHash = await sha256Hex(wasmBytes);
+  const modelHash = await sha256Hex(modelBytes);
+  const lexHash = await sha256Hex(lexBytes);
+  const vocabHash = await sha256Hex(vocabBytes);
+
+  // Stub fetch for Remote Settings + CDN, and verify glue integrity with real matching hash or stubbed Worker
+  let downloadCalls = 0;
+  const mockFetch = async (url) => {
+    const u = String(url);
+    downloadCalls += 1;
+    if (u.includes("translations-wasm/records")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              name: "bergamot-translator",
+              version: "3.0",
+              attachment: { location: "wasm/3.0.wasm", size: wasmBytes.length, hash: wasmHash },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.includes("translations-models/records")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "model", attachment: { location: "m.bin", size: modelBytes.length, hash: modelHash, filename: "model.enko.intgemm8.bin" } },
+            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "lex", attachment: { location: "l.bin", size: lexBytes.length, hash: lexHash } },
+            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "vocab", attachment: { location: "v.spm", size: vocabBytes.length, hash: vocabHash } },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("wasm/3.0.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("m.bin")) return new Response(modelBytes, { status: 200 });
+    if (u.endsWith("l.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("v.spm")) return new Response(vocabBytes, { status: 200 });
+    if (u.includes("bergamot-translator.js")) {
+      // Return empty? No — SHA256 check is enforced on glue; test failure on tamper first!
+      return new Response(glueBytes, { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  let workerInits = 0;
+  let workerTranslates = 0;
+  class FakeWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (msg.type === "init") {
+          workerInits += 1;
+          this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
+        } else if (msg.type === "translate") {
+          workerTranslates += 1;
+          this.onmessage?.({
+            data: {
+              type: "result",
+              id: msg.id,
+              lines: msg.lines.map((line) => `[KO] ${line}`),
+              elapsedMs: 12,
+            },
+          });
+        }
+      });
+    }
+    terminate() {}
+  }
+
+  // 1. Tampered glue must fail SHA-256 integrity check
+  const strictMgr = utils.createBergamotManager({
+    fetchImpl: mockFetch,
+    cachesImpl: null,
+    WorkerCtor: FakeWorker,
+    idleUnloadMs: 0,
+  });
+  await assert.rejects(
+    () => strictMgr.downloadModelForTarget("ko"),
+    /SHA-256 integrity check failed/,
+  );
+
+  // 2. With valid glue hash (stubbed digest only for glueBytes) -> full download, cache hit, translate, fallback, remove
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const expectedGlueHex = utils.BERGAMOT_GLUE_SHA256;
+  const expectedGlueBytes = Uint8Array.from(
+    expectedGlueHex.match(/../g).map((h) => parseInt(h, 16)),
+  );
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer, data.byteOffset || 0, data.byteLength);
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
+      return expectedGlueBytes.buffer;
+    }
+    return origDigest(alg, data);
+  };
+
+  try {
+    const prevCreateUrl = URL.createObjectURL;
+    const prevRevokeUrl = URL.revokeObjectURL;
+    URL.createObjectURL = () => "blob:fake-bergamot-worker";
+    URL.revokeObjectURL = () => {};
+    try {
+      const mgr = utils.createBergamotManager({
+        fetchImpl: mockFetch,
+        cachesImpl: null,
+        WorkerCtor: FakeWorker,
+        idleUnloadMs: 0,
+      });
+
+      const statusBefore = await mgr.getModelStatus("ko");
+      assert.equal(statusBefore.installed, false);
+      assert.equal(statusBefore.pairKey, "en->ko");
+
+      const progressEvents = [];
+      const client = utils.createTranslationClient(host, { bergamotManager: mgr });
+      const res1 = await client.translate("Hello `code()` world.", {
+        engine: "bergamot",
+        targetLang: "ko",
+      }, {
+        onStatus: (st) => progressEvents.push(st),
+      });
+      assert.equal(res1.translatedText, "[KO] Hello `code()` world.");
+      assert.equal(res1.usedEngine, "bergamot");
+      assert.equal(res1.usedFallback, false);
+      assert.equal(workerInits, 1);
+      assert.equal(workerTranslates, 1);
+      assert.ok(progressEvents.length > 0);
+
+      const statusAfter = await mgr.getModelStatus("ko");
+      assert.equal(statusAfter.installed, true);
+      assert.equal(statusAfter.version, "2.0");
+
+      // Second translation must reuse cached model & worker without re-downloading
+      const callsBefore = downloadCalls;
+      const res2 = await client.translate("Second offline sentence.", {
+        engine: "bergamot",
+        targetLang: "ko",
+      });
+      assert.equal(res2.translatedText, "[KO] Second offline sentence.");
+      assert.equal(downloadCalls, callsBefore);
+      assert.equal(workerInits, 1);
+      assert.equal(workerTranslates, 2);
+
+      // Local LLM failure -> explicit fallback to offline Bergamot works cleanly
+      const prevGlobalFetch = globalThis.fetch;
+      globalThis.fetch = async () => {
+        throw new TypeError("Local LLM offline");
+      };
+      try {
+        const fbRes = await client.translate("Fallback to offline Bergamot.", {
+          engine: "openai-compatible",
+          fallbackEngine: "bergamot",
+          targetLang: "ko",
+          endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+          model: "gemma-4-e4b",
+        });
+        assert.equal(fbRes.translatedText, "[KO] Fallback to offline Bergamot.");
+        assert.equal(fbRes.usedEngine, "bergamot");
+        assert.equal(fbRes.usedFallback, true);
+      } finally {
+        globalThis.fetch = prevGlobalFetch;
+      }
+
+      // Remove cached model -> status flips back to not installed
+      await mgr.removeModelForTarget("ko");
+      const statusRemoved = await mgr.getModelStatus("ko");
+      assert.equal(statusRemoved.installed, false);
+      client.dispose();
+    } finally {
+      URL.createObjectURL = prevCreateUrl;
+      URL.revokeObjectURL = prevRevokeUrl;
+    }
+  } finally {
+    crypto.subtle.digest = origDigest;
   }
 });
