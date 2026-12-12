@@ -3203,47 +3203,6 @@ function Settings({ ui }) {
             ),
           })
         : null,
-      usesBergamot
-        ? h(ui.Row, {
-            title: uiLabel(
-              "오프라인 모델 (Firefox Bergamot)",
-              "Offline model (Firefox Bergamot)",
-              settings,
-            ),
-            description: formatBergamotDescription(bergamotStatus, settings),
-            control: h(
-              "div",
-              { className: "flex items-center gap-2" },
-              bergamotStatus.installed
-                ? h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: bergamotBusy || bergamotStatus.downloading,
-                      onClick: handleRemoveBergamot,
-                    },
-                    uiLabel("모델 삭제", "Remove model", settings),
-                  )
-                : h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: bergamotBusy || bergamotStatus.downloading,
-                      onClick: handleDownloadBergamot,
-                    },
-                    bergamotStatus.downloading
-                      ? uiLabel(
-                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
-                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
-                          settings,
-                        )
-                      : uiLabel("모델 내려받기", "Download model", settings),
-                  ),
-            ),
-          })
-        : null,
       usesLocalLlm
         ? h(ui.Row, {
             title: uiLabel("엔드포인트 URL", "Endpoint URL", settings),
@@ -3264,47 +3223,6 @@ function Settings({ ui }) {
                 }
               },
             }),
-          })
-        : null,
-      usesBergamot
-        ? h(ui.Row, {
-            title: uiLabel(
-              "오프라인 모델 (Firefox Bergamot)",
-              "Offline model (Firefox Bergamot)",
-              settings,
-            ),
-            description: formatBergamotDescription(bergamotStatus, settings),
-            control: h(
-              "div",
-              { className: "flex items-center gap-2" },
-              bergamotStatus.installed
-                ? h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: bergamotBusy || bergamotStatus.downloading,
-                      onClick: handleRemoveBergamot,
-                    },
-                    uiLabel("모델 삭제", "Remove model", settings),
-                  )
-                : h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: bergamotBusy || bergamotStatus.downloading,
-                      onClick: handleDownloadBergamot,
-                    },
-                    bergamotStatus.downloading
-                      ? uiLabel(
-                          `받는 중 ${bergamotStatus.percent ?? 0}%…`,
-                          `Downloading ${bergamotStatus.percent ?? 0}%…`,
-                          settings,
-                        )
-                      : uiLabel("모델 내려받기", "Download model", settings),
-                  ),
-            ),
           })
         : null,
       usesLocalLlm
