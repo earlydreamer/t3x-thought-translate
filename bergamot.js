@@ -648,17 +648,29 @@ function createBergamotManager({
 
   async function deleteCachePrefix(prefix) {
     const fullPrefix = cacheKey(prefix);
+    let normalizedPrefix = fullPrefix;
+    try {
+      if (typeof URL === "function") {
+        normalizedPrefix = new URL(fullPrefix).href;
+      }
+    } catch {
+      normalizedPrefix = fullPrefix;
+    }
+    const matchesPrefix = (url) => {
+      const str = String(url || "");
+      return str.startsWith(fullPrefix) || str.startsWith(normalizedPrefix);
+    };
     const cache = await openCache();
     if (cache) {
       const keys = await cache.keys();
       for (const req of keys) {
-        if (req.url.startsWith(fullPrefix)) {
+        if (matchesPrefix(req?.url)) {
           await cache.delete(req);
         }
       }
     }
     for (const k of [...memoryStore.keys()]) {
-      if (k.startsWith(fullPrefix)) memoryStore.delete(k);
+      if (matchesPrefix(k)) memoryStore.delete(k);
     }
   }
 

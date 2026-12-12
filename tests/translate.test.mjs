@@ -1557,3 +1557,117 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
     crypto.subtle.digest = origDigest;
   }
 });
+
+test("bergamot model removal deletes percent-encoded Cache API entries (en-%3Eja)", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // Browser Cache API normalizes URLs via Request/URL, turning '>' into '%3E'.
+  const store = new Map();
+  const normalizeUrl = (input) =>
+    new URL(typeof input === "string" ? input : input.url).href;
+  const mockCache = {
+    async put(req, res) {
+      const url = normalizeUrl(req);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      store.set(url, buf);
+    },
+    async match(req) {
+      const url = normalizeUrl(req);
+      const buf = store.get(url);
+      return buf ? new Response(buf.slice()) : undefined;
+    },
+    async keys() {
+      return [...store.keys()].map((url) => ({ url }));
+    },
+    async delete(req) {
+      return store.delete(normalizeUrl(req));
+    },
+  };
+  const mockCaches = {
+    async open() {
+      return mockCache;
+    },
+  };
+
+  const glueBytes = new TextEncoder().encode("var Module = {};");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3, 4]);
+  const lexBytes = new Uint8Array([5, 6]);
+  const vocabBytes = new Uint8Array([7, 8]);
+  const sha256Hex = async (bytes) => {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const modelHash = await sha256Hex(modelBytes);
+  const lexHash = await sha256Hex(lexBytes);
+  const vocabHash = await sha256Hex(vocabBytes);
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/manifest.json")) {
+      return new Response(
+        JSON.stringify({
+          v: 1,
+          from: "en",
+          to: "ja",
+          gemmPrecision: "int8shiftAlphaAll",
+          files: {
+            model: { size: modelBytes.length, sha256: modelHash, parts: [{ path: "model.bin", size: modelBytes.length, sha256: modelHash }] },
+            lex: { size: lexBytes.length, sha256: lexHash, parts: [{ path: "lex.bin", size: lexBytes.length, sha256: lexHash }] },
+            vocab: { size: vocabBytes.length, sha256: vocabHash, parts: [{ path: "vocab.spm", size: vocabBytes.length, sha256: vocabHash }] },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+    if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("model.bin")) return new Response(modelBytes, { status: 200 });
+    if (u.endsWith("lex.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("vocab.spm")) return new Response(vocabBytes, { status: 200 });
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const expectedJsBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const expectedWasmBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(
+      data instanceof ArrayBuffer ? data : data.buffer,
+      data.byteOffset || 0,
+      data.byteLength,
+    );
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
+      return expectedJsBytes.buffer;
+    }
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) {
+      return expectedWasmBytes.buffer;
+    }
+    return origDigest(alg, data);
+  };
+
+  try {
+    const mgr = utils.createBergamotManager({
+      fetchImpl: mockFetch,
+      cachesImpl: mockCaches,
+      WorkerCtor: class {},
+      idleUnloadMs: 0,
+    });
+    await mgr.downloadModelForTarget("ja");
+    assert.ok([...store.keys()].some((k) => k.includes("models/en-%3Eja/meta.json")));
+    assert.equal((await mgr.getModelStatus("ja")).installed, true);
+
+    await mgr.removeModelForTarget("ja");
+    assert.equal((await mgr.getModelStatus("ja")).installed, false);
+    assert.equal(
+      [...store.keys()].some((k) => k.includes("models/en-%3Eja/")),
+      false,
+    );
+  } finally {
+    crypto.subtle.digest = origDigest;
+  }
+});
