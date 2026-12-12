@@ -419,7 +419,14 @@ function detectLatinSubLanguage(cleanText) {
   if (words.length < 4) return "en";
   if (bestLang === "en") return "en";
   const density = bestScore / words.length;
-  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  const enDensity = pts.en / words.length;
+  // Scale English tolerance with document length so long European-language technical
+  // prose with a few English terms does not fall back to "en" (장문 유럽어 기술 문서 오판 방지).
+  const minDensity =
+    (pts.en <= 1 || (enDensity <= 0.02 && bestScore >= pts.en * 4)) &&
+    bestScore >= 6
+      ? 0.08
+      : 0.12;
   if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
     return bestLang;
   }
@@ -432,7 +439,8 @@ function classifyLatinLine(line) {
   const lang = detectLatinSubLanguage(line);
   if (lang !== "en") return lang;
   const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
-  if (pts.en < 2 && foreignScore < 4) return "";
+  // A line with zero English stopwords must never vote "en" (영어 불용어 0개 줄의 영어 투표 차단).
+  if (pts.en < 2 && (foreignScore < 4 || pts.en === 0)) return "";
   return "en";
 }
 

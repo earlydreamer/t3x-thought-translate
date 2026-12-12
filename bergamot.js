@@ -230,9 +230,22 @@ function detectBergamotSegmentLang(
   const lang = normalizeBergamotLang(info.lang);
   // Latin-script segments follow the document decision: a quoted German or Spanish
   // example line must not pull its own pivot model for an English bubble.
+  // For non-Latin documents, keep sentences that still contain meaningful doc-script
+  // text on the document's pivot language so English technical terms do not bypass
+  // source->en and leave non-Latin words untranslated (비라틴 문서 내 영문 기술용어 혼용 문장의 피벗 우회 방지).
   if (latinScriptLangSet.has(lang)) {
     const doc = normalizeBergamotLang(docLang);
-    return latinScriptLangSet.has(doc) ? doc : "en";
+    if (latinScriptLangSet.has(doc)) return doc;
+    const docScoreKey = doc === "zh-Hant" ? "zh" : doc;
+    const docScore =
+      docScoreKey && info.scores && typeof info.scores[docScoreKey] === "number"
+        ? info.scores[docScoreKey]
+        : 0;
+    const docChars = Math.round(docScore * info.total);
+    if (doc && (docScore >= 0.15 || docChars >= 4)) {
+      return doc;
+    }
+    return "en";
   }
   return lang;
 }
