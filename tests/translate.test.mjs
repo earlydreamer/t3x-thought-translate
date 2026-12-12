@@ -919,13 +919,16 @@ test("bergamot model catalog, code/newline protection, and worker script builder
     "none",
   );
 
-  // Model spec lookup for all 33 supported pairs (23 en->X + 10 X->en) and zh-TW unsupported guard
+  // Model spec lookup for all 33 supported pairs (23 en->X + 10 X->en) + zh-TW via en->zh + cn2twp
   assert.equal(Object.keys(utils.BERGAMOT_MODEL_PACKAGES).length, 33);
   const enkoSpec = utils.getBergamotModelSpec("en", "ko");
   assert.equal(enkoSpec.pkg, "@langle/mt-en-ko");
   assert.equal(enkoSpec.pairKey, "en->ko");
   assert.equal(utils.getBergamotModelSpec("en", "zh-CN").pairKey, "en->zh");
-  assert.equal(utils.getBergamotModelSpec("en", "zh-TW"), null);
+  const zhTwSpec = utils.getBergamotModelSpec("en", "zh-TW");
+  assert.equal(zhTwSpec.pairKey, "en->zh");
+  assert.equal(zhTwSpec.displayPairKey, "en->zh-Hant");
+  assert.equal(zhTwSpec.postProcess, "cn2twp");
   assert.equal(utils.getBergamotModelSpec("en", "de").pkg, "@langle/mt-en-de");
   assert.equal(utils.getBergamotModelSpec("en", "vi").pkg, "@langle/mt-en-vi");
   assert.equal(utils.getBergamotModelSpec("ko", "en").pkg, "@langle/mt-ko-en");

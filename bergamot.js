@@ -17,6 +17,13 @@ const BERGAMOT_RUNTIME = Object.freeze({
   wasmSize: 5_174_294,
 });
 
+const BERGAMOT_OPENCC = Object.freeze({
+  pkg: "opencc-js@1.0.5",
+  jsPath: "dist/umd/cn2t.js",
+  jsSha256: "6f8dc5cf43d72930a0449bde3e905c477601177165c11750dc44be853ff82fec",
+  size: 1_060_190,
+});
+
 // Mozilla Firefox Translations (MPL-2.0) models repackaged in <=8MB parts on npm/jsDelivr
 // so Chromium/Electron fetch() works cleanly with CORS and SHA-256 verification.
 const BERGAMOT_MODEL_PACKAGES = Object.freeze({
@@ -134,16 +141,22 @@ function resolveBergamotDefaultPair(targetLang) {
 function getBergamotModelSpec(fromLang, toLang) {
   const from = normalizeBergamotLang(fromLang);
   const to = normalizeBergamotLang(toLang);
-  const pairKey = `${from}->${to}`;
+  const needsTwp = to === "zh-Hant";
+  const modelFrom = from === "zh-Hant" ? "zh" : from;
+  const modelTo = needsTwp ? "zh" : to;
+  const pairKey = `${modelFrom}->${modelTo}`;
+  const displayPairKey = `${from}->${to}`;
   const entry = BERGAMOT_MODEL_PACKAGES[pairKey];
   if (!entry) return null;
   return {
     pairKey,
-    fromLang: from,
-    toLang: to,
+    displayPairKey,
+    fromLang: modelFrom,
+    toLang: modelTo,
     pkg: entry.pkg,
     version: entry.version,
     pkgRef: `${entry.pkg}@${entry.version}`,
+    postProcess: needsTwp ? "cn2twp" : "",
   };
 }
 
@@ -250,8 +263,9 @@ function reassembleBergamotSegments(prepared, translatedLines) {
     .join("");
 }
 
-function buildBergamotWorkerSource(glueSource) {
+function buildBergamotWorkerSource(glueSource, openccSource = "") {
   return `
+${String(openccSource || "")}
 ;(function () {
   var GEMM_FALLBACK_MAP = {
     int8_prepare_a: "int8PrepareAFallback",
@@ -272,6 +286,18 @@ ${String(glueSource || "")}
   var currentService = null;
   var currentPairKey = "";
   var currentMemory = [];
+  var twpConverter = null;
+
+  function applyPostProcess(text, postProcess) {
+    if (postProcess !== "cn2twp") return text;
+    if (!twpConverter) {
+      if (!self.OpenCC || typeof self.OpenCC.Converter !== "function") {
+        throw new Error("OpenCC converter is not loaded in worker.");
+      }
+      twpConverter = self.OpenCC.Converter({ from: "cn", to: "twp" });
+    }
+    return twpConverter(text);
+  }
 
   function freeModel() {
     try { if (currentService && currentService.delete) currentService.delete(); } catch (_) {}
@@ -426,7 +452,8 @@ ${String(glueSource || "")}
         var responses = currentService.translate(currentModel, vecStr, vecOpt);
         var out = [];
         for (var j = 0; j < lines.length; j += 1) {
-          out.push(responses.get(j).getTranslatedText());
+          var rawLine = responses.get(j).getTranslatedText();
+          out.push(applyPostProcess(rawLine, msg.postProcess));
         }
         vecStr.delete();
         vecOpt.delete();
@@ -489,6 +516,7 @@ function createBergamotManager({
   const stateByPair = new Map();
   let worker = null;
   let workerUrl = null;
+  let workerHasOpencc = false;
   let loadedPairKey = "";
   let workerInitPromise = null;
   let idleTimer = null;
@@ -676,16 +704,34 @@ function createBergamotManager({
     return { glueBytes, wasmBytes };
   }
 
+  async function ensureOpenccBytes(onChunk) {
+    const key = "runtime/opencc-cn2t-1.0.5.js";
+    let bytes = await readCacheBytes(key);
+    if (!bytes || bytes.byteLength === 0) {
+      bytes = await fetchFromMirrors(
+        `${BERGAMOT_OPENCC.pkg}/${BERGAMOT_OPENCC.jsPath}`,
+        {
+          expectedSha256: BERGAMOT_OPENCC.jsSha256,
+          onChunk: (delta) => onChunk?.(delta),
+        },
+      );
+      await writeCacheBytes(key, bytes, "text/javascript; charset=utf-8");
+    }
+    return bytes;
+  }
+
   async function getModelStatus(pairOrTargetLang) {
-    const pairKey = String(pairOrTargetLang || "").includes("->")
+    const displayPairKey = String(pairOrTargetLang || "").includes("->")
       ? String(pairOrTargetLang)
       : resolveBergamotDefaultPair(pairOrTargetLang).pairKey;
-    const [fromLang, toLang] = pairKey.split("->");
-    const supported = Boolean(getBergamotModelSpec(fromLang, toLang));
-    const live = stateByPair.get(pairKey);
+    const [fromLang, toLang] = displayPairKey.split("->");
+    const spec = getBergamotModelSpec(fromLang, toLang);
+    const supported = Boolean(spec);
+    const storagePairKey = spec ? spec.pairKey : displayPairKey;
+    const live = stateByPair.get(displayPairKey) || stateByPair.get(storagePairKey);
     if (live && live.phase === "downloading") {
       return {
-        pairKey,
+        pairKey: displayPairKey,
         supported,
         installed: false,
         downloading: true,
@@ -696,18 +742,20 @@ function createBergamotManager({
         error: live.error || "",
       };
     }
-    const meta = supported ? await readPairMeta(pairKey) : null;
+    const meta = supported ? await readPairMeta(storagePairKey) : null;
     const hasGlue = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.js"));
     const hasWasm = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.wasm"));
-    const installed = Boolean(supported && meta && hasGlue && hasWasm);
+    const needsOpencc = spec?.postProcess === "cn2twp";
+    const hasOpencc = !needsOpencc || Boolean(await readCacheBytes("runtime/opencc-cn2t-1.0.5.js"));
+    const installed = Boolean(supported && meta && hasGlue && hasWasm && hasOpencc);
     return {
-      pairKey,
+      pairKey: displayPairKey,
       supported,
       installed,
       downloading: false,
       percent: installed ? 100 : 0,
-      downloadedBytes: installed ? meta.totalBytes || 0 : 0,
-      totalBytes: meta?.totalBytes || 0,
+      downloadedBytes: installed ? (meta.totalBytes || 0) + (needsOpencc ? BERGAMOT_OPENCC.size : 0) : 0,
+      totalBytes: (meta?.totalBytes || 0) + (needsOpencc ? BERGAMOT_OPENCC.size : 0),
       version: meta?.version || "",
       error: live?.error || "",
     };
@@ -720,12 +768,14 @@ function createBergamotManager({
         `Firefox Bergamot offline model is not available for ${normalizeBergamotLang(fromLang)}->${normalizeBergamotLang(toLang)}.`,
       );
     }
-    const { pairKey } = spec;
-    const existing = activeDownloads.get(pairKey);
+    const { pairKey, displayPairKey, postProcess } = spec;
+    const needsOpencc = postProcess === "cn2twp";
+    const downloadKey = needsOpencc ? displayPairKey : pairKey;
+    const existing = activeDownloads.get(downloadKey);
     if (existing) {
       if (typeof onProgress === "function") {
         const unsub = subscribe((k, st) => {
-          if (k === pairKey && st.phase === "downloading") {
+          if ((k === downloadKey || k === pairKey) && st.phase === "downloading") {
             onProgress(st);
           }
         });
@@ -738,7 +788,10 @@ function createBergamotManager({
       const existingMeta = await readPairMeta(pairKey);
       const cachedGlue = await readCacheBytes("runtime/bergamot-worker-0.4.9.js");
       const cachedWasm = await readCacheBytes("runtime/bergamot-worker-0.4.9.wasm");
-      if (existingMeta && cachedGlue && cachedWasm) {
+      const cachedOpencc = needsOpencc
+        ? await readCacheBytes("runtime/opencc-cn2t-1.0.5.js")
+        : null;
+      if (existingMeta && cachedGlue && cachedWasm && (!needsOpencc || cachedOpencc)) {
         const files = {};
         let allPresent = true;
         for (const ft of existingMeta.fileTypes || []) {
@@ -750,29 +803,40 @@ function createBergamotManager({
           files[ft] = b;
         }
         if (allPresent) {
-          emitState(pairKey, {
+          const readyPatch = {
             phase: "ready",
             percent: 100,
             downloadedBytes: existingMeta.totalBytes || 0,
             totalBytes: existingMeta.totalBytes || 0,
             version: existingMeta.version || "",
             error: "",
-          });
+          };
+          emitState(pairKey, readyPatch);
+          if (displayPairKey !== pairKey) emitState(displayPairKey, readyPatch);
           return {
             pairKey,
+            displayPairKey,
             fromLang: existingMeta.fromLang,
             toLang: existingMeta.toLang,
+            postProcess,
             version: existingMeta.version,
             gemmPrecision: existingMeta.gemmPrecision || "int8shiftAlphaAll",
             totalBytes: existingMeta.totalBytes || 0,
             glueBytes: cachedGlue,
             wasmBytes: cachedWasm,
+            openccBytes: cachedOpencc,
             files,
           };
         }
       }
 
-      emitState(pairKey, {
+      const emitBoth = (patch) => {
+        const st = emitState(pairKey, patch);
+        if (displayPairKey !== pairKey) emitState(displayPairKey, patch);
+        return st;
+      };
+
+      emitBoth({
         phase: "downloading",
         percent: 0,
         downloadedBytes: 0,
@@ -786,8 +850,11 @@ function createBergamotManager({
         const manifest = validateBergamotManifest(rawManifest);
 
         const needWasm = !(cachedWasm && cachedWasm.byteLength > 0);
+        const needOpenccFetch = needsOpencc && !(cachedOpencc && cachedOpencc.byteLength > 0);
         const totalBytes =
-          manifest.totalBytes + (needWasm ? BERGAMOT_RUNTIME.wasmSize : 0);
+          manifest.totalBytes +
+          (needWasm ? BERGAMOT_RUNTIME.wasmSize : 0) +
+          (needOpenccFetch ? BERGAMOT_OPENCC.size : 0);
         let downloadedBytes = 0;
 
         const reportProgress = (delta) => {
@@ -796,7 +863,7 @@ function createBergamotManager({
             totalBytes > 0
               ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
               : 0;
-          const st = emitState(pairKey, {
+          const st = emitBoth({
             phase: "downloading",
             percent: pct,
             downloadedBytes,
@@ -816,6 +883,11 @@ function createBergamotManager({
         const { glueBytes, wasmBytes } = await ensureRuntimeFiles((delta) => {
           if (needWasm) reportProgress(delta);
         });
+        const openccBytes = needsOpencc
+          ? await ensureOpenccBytes((delta) => {
+              if (needOpenccFetch) reportProgress(delta);
+            })
+          : null;
 
         const files = {};
         for (const [fileType, fileSpec] of manifest.fileEntries) {
@@ -861,11 +933,11 @@ function createBergamotManager({
           "application/json",
         );
 
-        const readyState = emitState(pairKey, {
+        const readyState = emitBoth({
           phase: "ready",
           percent: 100,
           downloadedBytes: totalBytes,
-          totalBytes: manifest.totalBytes,
+          totalBytes: manifest.totalBytes + (needsOpencc ? BERGAMOT_OPENCC.size : 0),
           version: spec.version,
           error: "",
         });
@@ -879,17 +951,20 @@ function createBergamotManager({
 
         return {
           pairKey,
+          displayPairKey,
           fromLang: spec.fromLang,
           toLang: spec.toLang,
+          postProcess,
           version: spec.version,
           gemmPrecision: manifest.gemmPrecision,
           totalBytes: manifest.totalBytes,
           glueBytes,
           wasmBytes,
+          openccBytes,
           files,
         };
       } catch (err) {
-        emitState(pairKey, {
+        emitBoth({
           phase: "error",
           error: String(err?.message ?? err),
         });
@@ -897,9 +972,9 @@ function createBergamotManager({
       }
     })();
 
-    activeDownloads.set(pairKey, work);
+    activeDownloads.set(downloadKey, work);
     return work.finally(() => {
-      activeDownloads.delete(pairKey);
+      activeDownloads.delete(downloadKey);
     });
   }
 
@@ -933,6 +1008,7 @@ function createBergamotManager({
       workerUrl = null;
     }
     loadedPairKey = "";
+    workerHasOpencc = false;
     workerInitPromise = null;
     for (const [, pending] of pendingReqs) {
       pending.reject(new Error("Bergamot worker was unloaded."));
@@ -958,14 +1034,15 @@ function createBergamotManager({
   }
 
   async function ensureWorkerReady(bundle) {
+    const needOpencc = Boolean(bundle.openccBytes && bundle.openccBytes.byteLength > 0);
     while (workerInitPromise) {
       await workerInitPromise;
-      if (worker && loadedPairKey === bundle.pairKey) {
+      if (worker && loadedPairKey === bundle.pairKey && (!needOpencc || workerHasOpencc)) {
         scheduleIdleUnload();
         return;
       }
     }
-    if (worker && loadedPairKey === bundle.pairKey) {
+    if (worker && loadedPairKey === bundle.pairKey && (!needOpencc || workerHasOpencc)) {
       scheduleIdleUnload();
       return;
     }
@@ -974,12 +1051,19 @@ function createBergamotManager({
       if (typeof WorkerCtor !== "function") {
         throw new Error("Web Worker is unavailable in this environment.");
       }
+      if (worker && needOpencc && !workerHasOpencc) {
+        unloadWorker();
+      }
       if (!worker) {
         const glueSource = new TextDecoder().decode(bundle.glueBytes);
-        const workerSource = buildBergamotWorkerSource(glueSource);
+        const openccSource = needOpencc
+          ? new TextDecoder().decode(bundle.openccBytes)
+          : "";
+        const workerSource = buildBergamotWorkerSource(glueSource, openccSource);
         const blob = new Blob([workerSource], { type: "text/javascript" });
         workerUrl = URL.createObjectURL(blob);
         worker = new WorkerCtor(workerUrl);
+        workerHasOpencc = needOpencc;
         worker.onmessage = (ev) => {
           const data = ev.data || {};
           const pending = pendingReqs.get(data.id);
@@ -1069,6 +1153,7 @@ function createBergamotManager({
     const res = await postWorkerRequest({
       type: "translate",
       lines: linesToTranslate,
+      postProcess: bundle.postProcess || "",
     });
     scheduleIdleUnload();
 
@@ -1082,18 +1167,22 @@ function createBergamotManager({
 
   async function removeModelForTarget(targetLang) {
     const pair = resolveBergamotDefaultPair(targetLang);
-    if (loadedPairKey === pair.pairKey) {
+    const spec = getBergamotModelSpec(pair.fromLang, pair.toLang);
+    const storagePairKey = spec ? spec.pairKey : pair.pairKey;
+    if (loadedPairKey === storagePairKey) {
       unloadWorker();
     }
-    await deleteCachePrefix(`models/${pair.pairKey}/`);
-    emitState(pair.pairKey, {
+    await deleteCachePrefix(`models/${storagePairKey}/`);
+    const idlePatch = {
       phase: "idle",
       percent: 0,
       downloadedBytes: 0,
       totalBytes: 0,
       version: "",
       error: "",
-    });
+    };
+    emitState(storagePairKey, idlePatch);
+    if (pair.pairKey !== storagePairKey) emitState(pair.pairKey, idlePatch);
     return { pairKey: pair.pairKey, removed: true };
   }
 
