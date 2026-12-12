@@ -30,16 +30,29 @@ const VALID_TARGET_LANGS = new Set([
   "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
 ]);
 
-function withTimeout(promise, ms, message) {
+function withTimeout(promise, ms, message, controller = null) {
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      if (controller) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }
       reject(new Error(message));
     }, ms);
   });
   return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
     if (timer !== null) clearTimeout(timer);
   });
+}
+
+async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = 15000, message = "Request timed out.") {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const reqInit = controller ? { ...init, signal: controller.signal } : init;
+  return withTimeout(fetchImpl(url, reqInit), timeoutMs, message, controller);
 }
 
 function normalizeSettings(raw) {
@@ -109,70 +122,37 @@ function looksLikeTargetLang(text, targetLang) {
   const lang = String(targetLang || "").toLowerCase();
   const baseLang = lang.split("-")[0];
 
-  // Strip inline code, fenced code blocks, and URLs so technical tokens don't skew ratios.
-  const clean = text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
+  const counts = countScriptCharacters(text);
+  const total =
+    counts.latin +
+    counts.hangul +
+    counts.kana +
+    counts.hanzi +
+    counts.cyrillic +
+    counts.arabic +
+    counts.devanagari +
+    counts.bengali +
+    counts.tamil +
+    counts.telugu +
+    counts.thai;
+  if (total === 0) return false;
 
-  const letters = clean.match(
-    /[A-Za-z\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0E00-\u0E7F\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-  );
-  if (!letters || letters.length === 0) return false;
-
-  const total = letters.length;
-  let hangulCount = 0;
-  let kanaCount = 0;
-  let hanziCount = 0;
-  let cyrillicCount = 0;
-  let arabicCount = 0;
-  let devanagariCount = 0;
-  let bengaliCount = 0;
-  let tamilCount = 0;
-  let teluguCount = 0;
-  let thaiCount = 0;
-
-  for (let i = 0; i < total; i += 1) {
-    const code = letters[i].charCodeAt(0);
-    if (
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0x3131 && code <= 0x318e)
-    ) {
-      hangulCount += 1;
-    } else if (
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff)
-    ) {
-      kanaCount += 1;
-    } else if (code >= 0x4e00 && code <= 0x9fff) {
-      hanziCount += 1;
-    } else if (code >= 0x0400 && code <= 0x04ff) {
-      cyrillicCount += 1;
-    } else if (code >= 0x0600 && code <= 0x06ff) {
-      arabicCount += 1;
-    } else if (code >= 0x0900 && code <= 0x097f) {
-      devanagariCount += 1;
-    } else if (code >= 0x0980 && code <= 0x09ff) {
-      bengaliCount += 1;
-    } else if (code >= 0x0b80 && code <= 0x0bff) {
-      tamilCount += 1;
-    } else if (code >= 0x0c00 && code <= 0x0c7f) {
-      teluguCount += 1;
-    } else if (code >= 0x0e00 && code <= 0x0e7f) {
-      thaiCount += 1;
-    }
+  if (baseLang === "ko") return counts.hangul / total >= 0.35;
+  if (baseLang === "ja") return counts.kana / total >= 0.2;
+  if (baseLang === "zh") return counts.hanzi / total >= 0.35 && counts.hangul / total < 0.05;
+  if (baseLang === "ru" || baseLang === "uk") return counts.cyrillic / total >= 0.35;
+  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return counts.arabic / total >= 0.35;
+  if (baseLang === "hi" || baseLang === "mr") return counts.devanagari / total >= 0.35;
+  if (baseLang === "bn") return counts.bengali / total >= 0.35;
+  if (baseLang === "ta") return counts.tamil / total >= 0.35;
+  if (baseLang === "te") return counts.telugu / total >= 0.35;
+  if (baseLang === "th") return counts.thai / total >= 0.35;
+  if (LATIN_SCRIPT_LANG_SET.has(baseLang) && counts.latin / total >= 0.7) {
+    const clean = stripNonProseForLangDetect(text);
+    const words = clean.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+    if (words.length < 4) return false;
+    return detectLatinDocumentLanguage(text) === baseLang;
   }
-
-  if (baseLang === "ko") return hangulCount / total >= 0.35;
-  if (baseLang === "ja") return kanaCount / total >= 0.2;
-  if (baseLang === "zh") return hanziCount / total >= 0.35 && hangulCount / total < 0.05;
-  if (baseLang === "ru" || baseLang === "uk") return cyrillicCount / total >= 0.35;
-  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return arabicCount / total >= 0.35;
-  if (baseLang === "hi" || baseLang === "mr") return devanagariCount / total >= 0.35;
-  if (baseLang === "bn") return bengaliCount / total >= 0.35;
-  if (baseLang === "ta") return tamilCount / total >= 0.35;
-  if (baseLang === "te") return teluguCount / total >= 0.35;
-  if (baseLang === "th") return thaiCount / total >= 0.35;
   return false;
 }
 
@@ -400,11 +380,22 @@ function detectTextLanguage(text) {
     return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
   }
   const ratio = (value) => value / total;
+  // Brief Japanese kana quote inside Chinese Hanzi prose (e.g. a single particle) must not flip zh->ja.
+  const isMinorKanaQuoteInHanzi =
+    counts.hanzi > 0 &&
+    counts.kana > 0 &&
+    counts.kana < 4 &&
+    counts.kana / (counts.kana + counts.hanzi) < 0.08;
   const scores = {
     en: ratio(counts.latin),
     ko: ratio(counts.hangul),
-    ja: counts.kana > 0 ? ratio(counts.kana + counts.hanzi) : 0,
-    zh: counts.kana === 0 ? ratio(counts.hanzi) : 0,
+    ja:
+      counts.kana > 0
+        ? isMinorKanaQuoteInHanzi
+          ? ratio(counts.kana)
+          : ratio(counts.kana + counts.hanzi)
+        : 0,
+    zh: counts.kana === 0 || isMinorKanaQuoteInHanzi ? ratio(counts.hanzi) : 0,
     ru: ratio(counts.cyrillic),
     ar: ratio(counts.arabic),
     hi: ratio(counts.devanagari),
@@ -652,6 +643,8 @@ async function translateWithMyMemoryDirect(
     throw new Error("fetch is unavailable for direct MyMemory translation.");
   }
   const targetLang = settings.targetLang;
+  const srcLang = detectMyMemorySourceLangClient(text, targetLang);
+  const langpair = `${srcLang}|${targetLang}`;
   const segments = splitTextSegmentsClient(text, 420);
   const out = [];
   for (const seg of segments) {
@@ -659,16 +652,17 @@ async function translateWithMyMemoryDirect(
       out.push(seg.chunk + seg.sepAfter);
       continue;
     }
-    const srcLang = detectMyMemorySourceLangClient(seg.chunk, targetLang);
     const url =
       `https://api.mymemory.translated.net/get` +
       `?q=${encodeURIComponent(seg.chunk)}` +
-      `&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`;
-    const res = await withTimeout(
-      fetchImpl(url, {
+      `&langpair=${encodeURIComponent(langpair)}`;
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
         method: "GET",
         headers: { Accept: "application/json" },
-      }),
+      },
       timeoutMs,
       "Direct MyMemory request timed out.",
     );
@@ -718,14 +712,30 @@ function extractOpenAiDeltaText(chunk) {
   return "";
 }
 
-async function readOpenAiSseStream(res, onDelta) {
+async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let rawAccum = "";
   let lastEmitted = "";
 
+  const onAbort = () => {
+    try {
+      reader.cancel(signal?.reason).catch(() => {});
+    } catch {
+      // Ignore cancel error
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   const processLine = (line) => {
+    if (signal?.aborted) return;
     const trimmed = line.trim();
     if (!trimmed || !trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
@@ -740,7 +750,7 @@ async function readOpenAiSseStream(res, onDelta) {
     if (!piece) return;
     rawAccum += piece;
     const clean = stripThinkPrefix(rawAccum);
-    if (clean && clean !== lastEmitted) {
+    if (clean && clean !== lastEmitted && !signal?.aborted) {
       lastEmitted = clean;
       try {
         onDelta(clean);
@@ -752,8 +762,9 @@ async function readOpenAiSseStream(res, onDelta) {
 
   try {
     while (true) {
+      if (signal?.aborted) break;
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       let nlIdx;
       while ((nlIdx = buffer.indexOf("\n")) >= 0) {
@@ -762,13 +773,21 @@ async function readOpenAiSseStream(res, onDelta) {
         processLine(line);
       }
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split(/\r?\n/)) {
-        processLine(line);
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
       }
     }
   } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock?.();
     } catch {
@@ -819,12 +838,14 @@ async function translateWithOpenAiDirect(
 
   const sendPost = async (bodyObj) => {
     try {
-      return await withTimeout(
-        fetchImpl(parsedUrl.toString(), {
+      return await fetchWithTimeout(
+        fetchImpl,
+        parsedUrl.toString(),
+        {
           method: "POST",
           headers,
           body: JSON.stringify(bodyObj),
-        }),
+        },
         timeoutMs,
         "Local/private LLM endpoint timed out.",
       );
@@ -877,10 +898,13 @@ async function translateWithOpenAiDirect(
     res.body &&
     typeof res.body.getReader === "function"
   ) {
+    const streamController =
+      typeof AbortController === "function" ? new AbortController() : null;
     const streamed = await withTimeout(
-      readOpenAiSseStream(res, onDelta),
+      readOpenAiSseStream(res, onDelta, { signal: streamController?.signal }),
       timeoutMs,
       "Local/private LLM stream timed out.",
+      streamController,
     );
     if (!streamed) {
       throw new Error("OpenAI-compatible endpoint returned empty stream.");
@@ -1329,11 +1353,13 @@ async function detectLocalModelsDirect(
   const results = await Promise.all(
     probes.map(async (probe) => {
       try {
-        const res = await withTimeout(
-          fetchImpl(probe.probeUrl, {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          probe.probeUrl,
+          {
             method: "GET",
             headers: { Accept: "application/json" },
-          }),
+          },
           timeoutMs,
           `${probe.engine} probe timed out`,
         );

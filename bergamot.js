@@ -65,6 +65,7 @@ const BERGAMOT_MODEL_PACKAGES = Object.freeze({
 });
 
 const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
+const BERGAMOT_WORKER_REQUEST_TIMEOUT_MS = 120_000;
 const BERGAMOT_MAX_WORKERS = 2;
 const BERGAMOT_PIVOT_SOURCE_LANGS = Object.freeze(
   Object.keys(BERGAMOT_MODEL_PACKAGES)
@@ -605,6 +606,7 @@ function createBergamotManager({
   cachesImpl = typeof caches !== "undefined" ? caches : null,
   WorkerCtor = typeof Worker === "function" ? Worker : null,
   idleUnloadMs = BERGAMOT_IDLE_UNLOAD_MS,
+  workerTimeoutMs = BERGAMOT_WORKER_REQUEST_TIMEOUT_MS,
   maxWorkers = BERGAMOT_MAX_WORKERS,
 } = {}) {
   const memoryStore = new Map();
@@ -612,6 +614,7 @@ function createBergamotManager({
   const activeDownloads = new Map();
   const stateByPair = new Map();
   const workerSlots = new Map();
+  let openccDownloadPromise = null;
   let idleTimer = null;
   let nextReqId = 1;
 
@@ -850,14 +853,23 @@ function createBergamotManager({
     const key = "runtime/opencc-cn2t-1.0.5.js";
     let bytes = await readCacheBytes(key);
     if (!bytes || bytes.byteLength === 0) {
-      bytes = await fetchFromMirrors(
-        `${BERGAMOT_OPENCC.pkg}/${BERGAMOT_OPENCC.jsPath}`,
-        {
-          expectedSha256: BERGAMOT_OPENCC.jsSha256,
-          onChunk: (delta) => onChunk?.(delta),
-        },
-      );
-      await writeCacheBytes(key, bytes, "text/javascript; charset=utf-8");
+      if (!openccDownloadPromise) {
+        openccDownloadPromise = fetchFromMirrors(
+          `${BERGAMOT_OPENCC.pkg}/${BERGAMOT_OPENCC.jsPath}`,
+          {
+            expectedSha256: BERGAMOT_OPENCC.jsSha256,
+            onChunk: (delta) => onChunk?.(delta),
+          },
+        )
+          .then(async (downloaded) => {
+            await writeCacheBytes(key, downloaded, "text/javascript; charset=utf-8");
+            return downloaded;
+          })
+          .finally(() => {
+            openccDownloadPromise = null;
+          });
+      }
+      bytes = await openccDownloadPromise;
     }
     return bytes;
   }
@@ -912,18 +924,27 @@ function createBergamotManager({
     }
     const { pairKey, displayPairKey, postProcess } = spec;
     const needsOpencc = postProcess === "cn2twp";
-    const downloadKey = needsOpencc ? displayPairKey : pairKey;
+    const downloadKey = pairKey;
     const existing = activeDownloads.get(downloadKey);
     if (existing) {
+      let unsub = null;
       if (typeof onProgress === "function") {
-        const unsub = subscribe((k, st) => {
-          if ((k === downloadKey || k === pairKey) && st.phase === "downloading") {
+        unsub = subscribe((k, st) => {
+          if ((k === displayPairKey || k === pairKey) && st.phase === "downloading") {
             onProgress(st);
           }
         });
-        return existing.finally(unsub);
       }
-      return existing;
+      try {
+        const res = await existing;
+        if (needsOpencc && !res.openccBytes) {
+          const openccBytes = await ensureOpenccBytes();
+          return { ...res, displayPairKey, postProcess, openccBytes };
+        }
+        return { ...res, displayPairKey, postProcess };
+      } finally {
+        if (unsub) unsub();
+      }
     }
 
     const work = (async () => {
@@ -1158,6 +1179,7 @@ function createBergamotManager({
     slot.ready = false;
     slot.initPromise = null;
     for (const [, pending] of slot.pendingReqs) {
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error("Bergamot worker was unloaded."));
     }
     slot.pendingReqs.clear();
@@ -1189,9 +1211,9 @@ function createBergamotManager({
       for (const [key, slot] of workerSlots.entries()) {
         if (key === keepPairKey) continue;
         const busy = Boolean(slot.initPromise) || slot.pendingReqs.size > 0;
-        const score = busy ? slot.lastUsed + 1e12 : slot.lastUsed;
-        if (score < victimTime) {
-          victimTime = score;
+        if (busy) continue;
+        if (slot.lastUsed < victimTime) {
+          victimTime = slot.lastUsed;
           victimKey = key;
         }
       }
@@ -1200,17 +1222,27 @@ function createBergamotManager({
     }
   }
 
-  function postWorkerRequest(slot, msg, transferList = []) {
+  function postWorkerRequest(slot, msg, transferList = [], { timeoutMs = workerTimeoutMs } = {}) {
     return new Promise((resolve, reject) => {
       if (!slot || !slot.worker) {
         reject(new Error("Bergamot worker is not running."));
         return;
       }
       const id = nextReqId++;
-      slot.pendingReqs.set(id, { resolve, reject });
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const pending = slot.pendingReqs.get(id);
+          if (!pending) return;
+          slot.pendingReqs.delete(id);
+          reject(new Error(`Bergamot worker request timed out (${msg.type || "request"}).`));
+        }, timeoutMs);
+      }
+      slot.pendingReqs.set(id, { resolve, reject, timer });
       try {
         slot.worker.postMessage({ ...msg, id }, transferList);
       } catch (err) {
+        if (timer !== null) clearTimeout(timer);
         slot.pendingReqs.delete(id);
         reject(err);
       }
@@ -1273,6 +1305,7 @@ function createBergamotManager({
       const pending = slot.pendingReqs.get(data.id);
       if (!pending) return;
       slot.pendingReqs.delete(data.id);
+      if (pending.timer) clearTimeout(pending.timer);
       if (data.type === "error") {
         pending.reject(new Error(data.message || "Bergamot worker error."));
       } else {
@@ -1282,6 +1315,7 @@ function createBergamotManager({
     worker.onerror = (ev) => {
       const err = new Error(ev?.message || "Bergamot worker crashed.");
       for (const [, pending] of slot.pendingReqs) {
+        if (pending.timer) clearTimeout(pending.timer);
         pending.reject(err);
       }
       slot.pendingReqs.clear();

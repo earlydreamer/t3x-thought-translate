@@ -30,6 +30,9 @@ function createMockReact() {
       const value = typeof initial === "function" ? initial() : initial;
       return [value, () => {}];
     },
+    useRef(initial) {
+      return { current: initial };
+    },
   };
 }
 
@@ -108,7 +111,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -2106,5 +2109,247 @@ test("security boundaries: fail-closed SHA-256, targetLang allowlist, URL creden
     if (cryptoDesc) {
       Object.defineProperty(globalThis, "crypto", cryptoDesc);
     }
+  }
+});
+
+test("stability fixes: request-level MyMemory detection, zh minor kana quote, AbortController cancel, worker pool & cache normalization", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. Brief kana quote inside Chinese Hanzi prose must stay Chinese
+  assert.equal(
+    utils.detectTextLanguage("先检查文档中关于「の」的处理逻辑，再确认所有缓存条目都已经更新完成并将结果写入本地磁盘。").lang,
+    "zh",
+  );
+  assert.equal(
+    utils.detectTextLanguage("日本語のテスト文章を確認しています。").lang,
+    "ja",
+  );
+  assert.equal(
+    utils.looksLikeTargetLang("This is English reasoning text checking the handler.", "en"),
+    true,
+  );
+  assert.equal(
+    utils.looksLikeTargetLang("Das ist ein wichtiger Test für die lokale Übersetzung.", "de"),
+    true,
+  );
+  assert.equal(
+    utils.looksLikeTargetLang("Das ist ein wichtiger Test für die lokale Übersetzung.", "en"),
+    false,
+  );
+
+  // 2. Request-level MyMemory language detection sends consistent langpair across ALL chunks (including short ones)
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3x-stab-"));
+  const serverLangPairs = [];
+  const serverService = createTranslatorService({
+    dataDir: tmpDir,
+    fetchImpl: async (url) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === "api.mymemory.translated.net") {
+        serverLangPairs.push(parsed.searchParams.get("langpair"));
+        return new Response(
+          JSON.stringify({
+            responseStatus: 200,
+            quotaFinished: false,
+            responseData: { translatedText: `[MM] ${parsed.searchParams.get("q")}` },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "정규화 캐시 적중" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  try {
+    await serverService.translate({ text: ITALIAN_REASONING, targetLang: "ko", engine: "mymemory" });
+    assert.ok(serverLangPairs.length > 2);
+    assert.deepEqual([...new Set(serverLangPairs)], ["it|ko"]);
+
+    serverLangPairs.length = 0;
+    await serverService.translate({ text: PORTUGUESE_REASONING, targetLang: "ko", engine: "mymemory" });
+    assert.ok(serverLangPairs.length > 2);
+    assert.deepEqual([...new Set(serverLangPairs)], ["pt|ko"]);
+
+    // Trailing-slash / base-path URL variants share one cache entry
+    const c1 = await serverService.translate({
+      text: "Check endpoint cache key normalization.",
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:11434",
+      model: "qwen2.5:7b",
+    });
+    assert.equal(c1.cached, false);
+    const c2 = await serverService.translate({
+      text: "Check endpoint cache key normalization.",
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+    });
+    assert.equal(c2.cached, true);
+
+    // dispose() flushes dirty cache to disk before shutdown
+    await serverService.dispose();
+    const rawCache = await fs.readFile(path.join(tmpDir, "cache.json"), "utf8");
+    const parsedCache = JSON.parse(rawCache);
+    assert.ok(Array.isArray(parsedCache.entries) && parsedCache.entries.length >= 3);
+  } finally {
+    await serverService.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Client SSE timeout aborts underlying reader and stops emitting deltas
+  let streamCancelled = false;
+  let deltaCount = 0;
+  const mockSseFetch = async (_url, init) => {
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"첫 토큰"}}]}\n\n'));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    assert.ok(init?.signal instanceof AbortSignal);
+    return new Response(stream, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+    });
+  };
+  await assert.rejects(
+    () =>
+      utils.translateWithOpenAiDirect(
+        "Stream will time out",
+        {
+          engine: "openai-compatible",
+          targetLang: "ko",
+          endpointUrl: "http://127.0.0.1:1234",
+          model: "gemma-4-e4b",
+        },
+        {
+          fetchImpl: mockSseFetch,
+          timeoutMs: 25,
+          onDelta: () => {
+            deltaCount += 1;
+          },
+        },
+      ),
+    /timed out/i,
+  );
+  assert.equal(streamCancelled, true);
+  assert.ok(deltaCount <= 1);
+
+  // 4. Bergamot worker timeout rejects hanging requests cleanly and never evicts busy slots
+  const prevCreateUrl = URL.createObjectURL;
+  const prevRevokeUrl = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:fake-timeout-worker";
+  URL.revokeObjectURL = () => {};
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const glueBytes = new TextEncoder().encode("var Module = {};");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3]);
+  const lexBytes = new Uint8Array([4, 5]);
+  const vocabBytes = new Uint8Array([6, 7]);
+  const sha256Hex = async (bytes) => {
+    const digest = await origDigest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const mHash = await sha256Hex(modelBytes);
+  const lHash = await sha256Hex(lexBytes);
+  const vHash = await sha256Hex(vocabBytes);
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const jsShaBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const wasmShaBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
+  const openccBytes = new TextEncoder().encode("/* opencc */");
+  const openccShaBytes = hexToBytes("6f8dc5cf43d72930a0449bde3e905c477601177165c11750dc44be853ff82fec");
+
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer, data.byteOffset || 0, data.byteLength);
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) return jsShaBytes.buffer;
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) return wasmShaBytes.buffer;
+    if (view.byteLength === openccBytes.byteLength && view[0] === openccBytes[0]) return openccShaBytes.buffer;
+    return origDigest(alg, data);
+  };
+
+  let zhModelDownloads = 0;
+  class HangingWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+    }
+    postMessage(msg) {
+      if (msg.type === "init") {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
+        });
+      }
+      // Deliberately never replies to "translate" so timeout triggers.
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  try {
+    const mgr = utils.createBergamotManager({
+      cachesImpl: null,
+      WorkerCtor: HangingWorker,
+      idleUnloadMs: 0,
+      workerTimeoutMs: 30,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/manifest.json")) {
+          return new Response(
+            JSON.stringify({
+              v: 1,
+              gemmPrecision: "int8shiftAlphaAll",
+              files: {
+                model: { size: 3, sha256: mHash, parts: [{ path: "m.bin", size: 3, sha256: mHash }] },
+                lex: { size: 2, sha256: lHash, parts: [{ path: "l.bin", size: 2, sha256: lHash }] },
+                vocab: { size: 2, sha256: vHash, parts: [{ path: "v.spm", size: 2, sha256: vHash }] },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+        if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+        if (u.endsWith("cn2t.js")) return new Response(openccBytes, { status: 200 });
+        if (u.endsWith("m.bin")) {
+          zhModelDownloads += 1;
+          return new Response(modelBytes, { status: 200 });
+        }
+        if (u.endsWith("l.bin")) return new Response(lexBytes, { status: 200 });
+        if (u.endsWith("v.spm")) return new Response(vocabBytes, { status: 200 });
+        throw new Error(`Unexpected fetch: ${u}`);
+      },
+    });
+
+    // Concurrent downloads for en->zh-CN and en->zh-TW share the underlying en->zh download lock
+    const [s1, s2] = await Promise.all([
+      mgr.downloadModelForTarget("zh-CN"),
+      mgr.downloadModelForTarget("zh-TW"),
+    ]);
+    assert.equal(zhModelDownloads, 1);
+    assert.equal(s1.pairKey, "en->zh");
+    assert.equal(s2.pairKey, "en->zh");
+    assert.ok(s2.openccBytes && s2.openccBytes.byteLength > 0);
+
+    await assert.rejects(
+      () => mgr.translate("Hello world.", { targetLang: "zh-CN" }),
+      /timed out/i,
+    );
+    mgr.dispose();
+  } finally {
+    URL.createObjectURL = prevCreateUrl;
+    URL.revokeObjectURL = prevRevokeUrl;
+    crypto.subtle.digest = origDigest;
   }
 });

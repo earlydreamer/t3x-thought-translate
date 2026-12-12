@@ -1814,8 +1814,10 @@ function ensureStandaloneBar(bodyEl, state, settings) {
   const btn = bar.querySelector('[data-t3x-tt="btn"]');
   if (btn) {
     btn.removeAttribute("data-state");
+    btn.removeAttribute("title");
     if (state.loading) {
-      btn.textContent = uiLabel("번역 중…", "Translating…", settings);
+      btn.textContent =
+        state.loadingText || uiLabel("번역 중…", "Translating…", settings);
       btn.setAttribute("data-state", "loading");
     } else if (state.streamActive && isStandaloneBodyLive(bodyEl)) {
       btn.textContent = uiLabel("스트리밍 중", "Streaming", settings);
@@ -2080,6 +2082,7 @@ async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
   }
 
   state.loading = true;
+  state.loadingText = "";
   state.error = null;
   syncStandaloneRender(bodyEl, state, settings);
 
@@ -2097,6 +2100,20 @@ async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
     const res = await translationClient.translate(sourceText, settings, {
       bypassCache: force,
       onProgress: (partialText) => paintStandaloneToken.push(partialText),
+      onStatus: (status) => {
+        if (disposed || !bodyEl.isConnected) return;
+        if (status?.phase === "downloading") {
+          const pairTag = status.pairKey
+            ? ` (${String(status.pairKey).replace("->", "→")})`
+            : "";
+          state.loadingText = uiLabel(
+            `모델 받는 중${pairTag} ${status.percent ?? 0}%…`,
+            `Downloading${pairTag} ${status.percent ?? 0}%…`,
+            getSettings(),
+          );
+          ensureStandaloneBar(bodyEl, state, getSettings());
+        }
+      },
     });
     paintStandaloneToken.cancel();
     if (disposed || !bodyEl.isConnected) return;
@@ -2116,6 +2133,7 @@ async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
   } finally {
     paintStandaloneToken.cancel();
     state.loading = false;
+    state.loadingText = "";
     if (!disposed && bodyEl.isConnected) {
       syncStandaloneRender(bodyEl, state, getSettings());
     }
@@ -2144,7 +2162,15 @@ async function onStandaloneButtonClick(bodyEl) {
     return;
   }
 
-  if (state.translatedText && !state.error) {
+  const currentText = extractReasoningText(bodyEl);
+  const currentHash = hashText(currentText);
+  if (
+    state.translatedText &&
+    state.sourceHash === currentHash &&
+    state.targetLang === settings.targetLang &&
+    (state.showingTranslation || state.requestedEngine === settings.engine) &&
+    !state.error
+  ) {
     state.showingTranslation = !state.showingTranslation;
     syncStandaloneRender(bodyEl, state, settings);
     return;
@@ -2280,6 +2306,21 @@ function hydrateRowFromCacheOrSnapshot(row, state, settings) {
 function scanReasoningRows() {
   if (disposed || typeof document === "undefined") return;
   const settings = getSettings();
+
+  for (const prevRow of [...knownRows]) {
+    if (!prevRow.isConnected) {
+      const prevState = bubbleStates.get(prevRow);
+      if (prevState?.autoTimer) {
+        clearTimeout(prevState.autoTimer);
+        prevState.autoTimer = null;
+      }
+      if (prevState?.streamTimer) {
+        clearTimeout(prevState.streamTimer);
+        prevState.streamTimer = null;
+      }
+      knownRows.delete(prevRow);
+    }
+  }
 
   // Process standalone bodies first so any unmounting s1 container records its snapshot
   // before newly mounted div[data-v2-item-type="reasoning"] rows hydrate from it.
@@ -2600,6 +2641,13 @@ function formatBergamotDescription(status, settings, pivotModels = []) {
 
 function Settings({ ui }) {
   host.useLang();
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const stored = host.storage.use("settings", DEFAULT_SETTINGS);
   const settings = normalizeSettings(stored);
   const [cacheMessage, setCacheMessage] = React.useState("");
@@ -2635,6 +2683,7 @@ function Settings({ ui }) {
     setLocalScan((prev) => ({ ...prev, loading: true }));
     try {
       const res = await detectLocalModels(host, customEndpoint);
+      if (!mountedRef.current) return;
       setLocalScan({
         loading: false,
         models: res.models || [],
@@ -2645,6 +2694,7 @@ function Settings({ ui }) {
         scanned: true,
       });
     } catch {
+      if (!mountedRef.current) return;
       setLocalScan({
         loading: false,
         models: [],
@@ -2674,6 +2724,7 @@ function Settings({ ui }) {
           ? mgr.getInstalledPivotModels()
           : Promise.resolve([]),
       ]);
+      if (!mountedRef.current) return;
       setBergamotStatus(st);
       setBergamotPivotModels(pivots || []);
     } catch {
@@ -2733,15 +2784,16 @@ function Settings({ ui }) {
     setBergamotBusy(true);
     try {
       await mgr.downloadModelForTarget(settings.targetLang);
-      await refreshBergamotStatus();
+      if (mountedRef.current) await refreshBergamotStatus();
     } catch (error) {
+      if (!mountedRef.current) return;
       setBergamotStatus((prev) => ({
         ...prev,
         downloading: false,
         error: String(error?.message ?? error),
       }));
     } finally {
-      setBergamotBusy(false);
+      if (mountedRef.current) setBergamotBusy(false);
     }
   };
 
@@ -2751,9 +2803,9 @@ function Settings({ ui }) {
     setBergamotBusy(true);
     try {
       await mgr.removeModelForTarget(settings.targetLang);
-      await refreshBergamotStatus();
+      if (mountedRef.current) await refreshBergamotStatus();
     } finally {
-      setBergamotBusy(false);
+      if (mountedRef.current) setBergamotBusy(false);
     }
   };
 
@@ -2768,9 +2820,9 @@ function Settings({ ui }) {
           await mgr.removeModelPair(item.pairKey);
         }
       }
-      await refreshBergamotStatus();
+      if (mountedRef.current) await refreshBergamotStatus();
     } finally {
-      setBergamotBusy(false);
+      if (mountedRef.current) setBergamotBusy(false);
     }
   };
 
@@ -2827,6 +2879,7 @@ function Settings({ ui }) {
           }
         }
       }
+      if (!mountedRef.current) return;
       setCacheMessage(
         serverSkipped
           ? uiLabel(
@@ -2841,9 +2894,10 @@ function Settings({ ui }) {
             ),
       );
     } catch (error) {
+      if (!mountedRef.current) return;
       setCacheMessage(String(error?.message ?? error));
     } finally {
-      setClearing(false);
+      if (mountedRef.current) setClearing(false);
     }
   };
 
