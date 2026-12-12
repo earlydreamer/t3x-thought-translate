@@ -84,11 +84,19 @@ function normalizeBergamotLang(lang) {
   return base || raw;
 }
 
-function detectBergamotSourceLang(text, targetLang) {
-  const info = detectTextLanguage(text);
+function detectBergamotSourceLang(
+  text,
+  _targetLang,
+  {
+    detectTextLanguageFn = detectTextLanguage,
+    detectLatinDocumentLanguageFn = detectLatinDocumentLanguage,
+    latinScriptLangSet = LATIN_SCRIPT_LANG_SET,
+  } = {},
+) {
+  const info = detectTextLanguageFn(text);
   if (info.total === 0) return "en";
-  if (LATIN_SCRIPT_LANG_SET.has(info.lang)) {
-    return detectLatinDocumentLanguage(text);
+  if (latinScriptLangSet.has(info.lang)) {
+    return detectLatinDocumentLanguageFn(text);
   }
   return normalizeBergamotLang(info.lang);
 }
@@ -203,8 +211,15 @@ function splitMixedBergamotLine(maskedLine) {
   return parts.length > 1 ? parts : [{ text: line, sep: "" }];
 }
 
-function detectBergamotSegmentLang(maskedText, docLang) {
-  const info = detectTextLanguage(maskedText);
+function detectBergamotSegmentLang(
+  maskedText,
+  docLang,
+  {
+    detectTextLanguageFn = detectTextLanguage,
+    latinScriptLangSet = LATIN_SCRIPT_LANG_SET,
+  } = {},
+) {
+  const info = detectTextLanguageFn(maskedText);
   if (info.total === 0) return "";
   if (info.total < 6 && info.confidence < 0.7) {
     return normalizeBergamotLang(docLang);
@@ -215,9 +230,9 @@ function detectBergamotSegmentLang(maskedText, docLang) {
   const lang = normalizeBergamotLang(info.lang);
   // Latin-script segments follow the document decision: a quoted German or Spanish
   // example line must not pull its own pivot model for an English bubble.
-  if (LATIN_SCRIPT_LANG_SET.has(lang)) {
+  if (latinScriptLangSet.has(lang)) {
     const doc = normalizeBergamotLang(docLang);
-    return LATIN_SCRIPT_LANG_SET.has(doc) ? doc : "en";
+    return latinScriptLangSet.has(doc) ? doc : "en";
   }
   return lang;
 }
@@ -608,7 +623,15 @@ function createBergamotManager({
   idleUnloadMs = BERGAMOT_IDLE_UNLOAD_MS,
   workerTimeoutMs = BERGAMOT_WORKER_REQUEST_TIMEOUT_MS,
   maxWorkers = BERGAMOT_MAX_WORKERS,
+  detectTextLanguageFn = typeof detectTextLanguage === "function" ? detectTextLanguage : null,
+  detectLatinDocumentLanguageFn = typeof detectLatinDocumentLanguage === "function" ? detectLatinDocumentLanguage : null,
+  latinScriptLangSet = typeof LATIN_SCRIPT_LANG_SET !== "undefined" ? LATIN_SCRIPT_LANG_SET : null,
 } = {}) {
+  const langDeps = {
+    ...(detectTextLanguageFn ? { detectTextLanguageFn } : {}),
+    ...(detectLatinDocumentLanguageFn ? { detectLatinDocumentLanguageFn } : {}),
+    ...(latinScriptLangSet ? { latinScriptLangSet } : {}),
+  };
   const memoryStore = new Map();
   const listeners = new Set();
   const activeDownloads = new Map();
@@ -1399,22 +1422,23 @@ function createBergamotManager({
       return input;
     }
 
-    const docLang = detectBergamotSourceLang(input, toLang);
+    const docLang = detectBergamotSourceLang(input, toLang, langDeps);
     const linePlans = [];
     const pieces = [];
     const charsByLang = new Map();
     let totalDocChars = 0;
 
+    const textLangFn = langDeps.detectTextLanguageFn || detectTextLanguage;
     for (const segIdx of prepared.translatableIndices) {
       const maskedLine = prepared.segments[segIdx].masked;
-      const lineInfo = detectTextLanguage(maskedLine);
+      const lineInfo = textLangFn(maskedLine);
       const rawPieces = lineInfo.mixed
         ? splitMixedBergamotLine(maskedLine)
         : [{ text: maskedLine, sep: "" }];
       const startPieceIdx = pieces.length;
       for (const p of rawPieces) {
-        const pieceInfo = detectTextLanguage(p.text);
-        const fromLang = detectBergamotSegmentLang(p.text, docLang);
+        const pieceInfo = textLangFn(p.text);
+        const fromLang = detectBergamotSegmentLang(p.text, docLang, langDeps);
         const charCount = pieceInfo.total || 0;
         if (fromLang && charCount > 0) {
           totalDocChars += charCount;

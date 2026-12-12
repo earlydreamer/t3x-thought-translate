@@ -10,7 +10,7 @@
     "url": "https://github.com/earlydreamer/t3x-thought-translate.git"
   },
   "scripts": {
-    "test": "node --check server.mjs && node --check installer/bundle-seed.cjs && node --check installer/upstream.cjs && node --check installer/manage.cjs && node --check scripts/build-dist.mjs && node --test tests/translate.test.mjs tests/installer.test.mjs",
+    "test": "node --check core.js && node --check bergamot.js && node --check translators.js && node --check web/labels.js && node --check web/dom.js && node --check web/result-ui.js && node --check web/settings.js && node --check web.js && node --check server.mjs && node --check installer/bundle-seed.cjs && node --check installer/upstream.cjs && node --check installer/manage.cjs && node --check scripts/build-dist.mjs && node --check scripts/sync-core.mjs && node scripts/sync-core.mjs --check && node --test tests/translate.test.mjs tests/installer.test.mjs",
     "dist": "node scripts/build-dist.mjs --all",
     "dist:plugin": "node scripts/build-dist.mjs --plugin",
     "dist:installer": "node scripts/build-dist.mjs --installer",

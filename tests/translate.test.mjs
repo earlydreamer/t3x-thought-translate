@@ -107,11 +107,12 @@ function createMockHost({ serverCallImpl } = {}) {
 }
 
 async function loadTranslatorUtils(host) {
+  const coreSrc = await fs.readFile(path.join(ROOT_DIR, "core.js"), "utf8");
   const bergamotSrc = await fs.readFile(path.join(ROOT_DIR, "bergamot.js"), "utf8");
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -119,14 +120,35 @@ async function loadTranslatorUtils(host) {
 test("plugin.json conforms to t3code-extensions manifest rules and referenced files exist", async () => {
   const raw = await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8");
   const manifest = JSON.parse(raw);
+  const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "package.json"), "utf8"));
+  const iss = await fs.readFile(path.join(ROOT_DIR, "installer", "setup.iss"), "utf8");
 
   assert.match(manifest.id, /^[a-z0-9][a-z0-9.-]{1,63}$/);
   assert.equal(manifest.apiVersion, 6);
   assert.ok(typeof manifest.name === "string" && manifest.name.length <= 60);
   assert.match(manifest.version, /^\d+\.\d+\.\d+/);
+  assert.equal(pkg.version, manifest.version);
+  assert.ok(
+    iss.includes(`#define MyAppVersion "${manifest.version}"`),
+    "installer/setup.iss MyAppVersion must match plugin.json version",
+  );
+  assert.ok(
+    iss.includes(`BundleSourceDir "..\\dist\\t3-thought-translate-installer-win-x64-v${manifest.version}"`),
+    "installer/setup.iss BundleSourceDir must match plugin.json version",
+  );
+
   assert.ok(manifest.permissions.includes("ui"));
   assert.ok(manifest.permissions.includes("server"));
-  assert.deepEqual(manifest.entries.web, ["bergamot.js", "translators.js", "web.js"]);
+  assert.deepEqual(manifest.entries.web, [
+    "core.js",
+    "bergamot.js",
+    "translators.js",
+    "web/labels.js",
+    "web/dom.js",
+    "web/result-ui.js",
+    "web/settings.js",
+    "web.js",
+  ]);
   assert.deepEqual(manifest.entries.styles, ["styles.css"]);
   assert.equal(manifest.entries.server, "server.mjs");
 
@@ -134,12 +156,15 @@ test("plugin.json conforms to t3code-extensions manifest rules and referenced fi
   assert.ok(manifest.locales?.ko?.name);
   assert.ok(manifest.locales?.zh?.name);
 
+  const PATH_RE = /^(?!\/)(?!.*\.\.)[\w./-]+$/;
   const allFiles = [
     ...manifest.entries.web,
     ...manifest.entries.styles,
     manifest.entries.server,
   ];
+  assert.ok(allFiles.length <= 64, "t3code-extensions MAX_FILES is 64");
   for (const relPath of allFiles) {
+    assert.match(relPath, PATH_RE, `${relPath} must satisfy upstream PATH_RE`);
     const stat = await fs.stat(path.join(ROOT_DIR, relPath));
     assert.ok(stat.isFile(), `${relPath} must exist`);
   }
@@ -2351,5 +2376,184 @@ test("stability fixes: request-level MyMemory detection, zh minor kana quote, Ab
     URL.createObjectURL = prevCreateUrl;
     URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
+  }
+});
+
+test("concatenated web UI prunes detached reasoning rows and cleans up Settings unmount safely", async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const combined = (
+    await Promise.all(
+      manifest.entries.web.map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+
+  const effectCleanups = [];
+  const mock = createMockHost({
+    autoTranslate: true,
+    streamTranslate: false,
+  });
+  mock.host.React.useEffect = (fn) => {
+    const ret = fn();
+    if (typeof ret === "function") effectCleanups.push(ret);
+  };
+
+  let rowConnected = true;
+  let buttonClicks = [];
+  const headerEl = {
+    tagName: "DIV",
+    children: [],
+    childNodes: [],
+    attributes: new Map([
+      ["aria-expanded", "true"],
+      ["aria-label", "Thought"],
+    ]),
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    },
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    },
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    addEventListener() {},
+    appendChild(child) {
+      this.children.push(child);
+    },
+    querySelector() {
+      return null;
+    },
+    click() {
+      buttonClicks.push("header");
+    },
+  };
+  const detailsEl = {
+    tagName: "DIV",
+    children: [
+      {
+        nodeType: 1,
+        tagName: "P",
+        hasAttribute: () => false,
+        innerText: "Wait, let us check why the cache is stale here.",
+        childNodes: [
+          { nodeType: 3, nodeValue: "Wait, let us check why the cache is stale here." },
+        ],
+      },
+    ],
+    attributes: new Map(),
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    },
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    },
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    appendChild() {},
+  };
+  headerEl.nextElementSibling = detailsEl;
+  const rowEl = {
+    get isConnected() {
+      return rowConnected;
+    },
+    children: [headerEl, detailsEl],
+    querySelectorAll() {
+      return [];
+    },
+    querySelector() {
+      return null;
+    },
+    getBoundingClientRect() {
+      return { width: 100, height: 40, top: 10, bottom: 50 };
+    },
+  };
+
+  const makeBlankEl = (tag) => ({
+    tagName: tag.toUpperCase(),
+    attributes: new Map(),
+    children: [],
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    },
+    addEventListener() {},
+    appendChild(c) {
+      this.children.push(c);
+    },
+    remove() {},
+  });
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  let observerCb = null;
+  const prevMO = globalThis.MutationObserver;
+
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { lang: "ko" },
+    body: { tagName: "BODY" },
+    createElement: makeBlankEl,
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') {
+        return rowConnected ? [rowEl] : [];
+      }
+      return [];
+    },
+  };
+
+  try {
+    const cleanup = new Function("host", combined)(mock.host);
+    const SettingsComp = mock.getSettingsComponent();
+    const mockUi = new Proxy(
+      {},
+      {
+        get(_t, prop) {
+          return (props, ...children) => ({ uiType: String(prop), props, children });
+        },
+      },
+    );
+    SettingsComp({ ui: mockUi });
+    // Detach row and trigger a DOM scan via MutationObserver callback
+    rowConnected = false;
+    observerCb?.([{ type: "childList", addedNodes: [{ nodeType: 1, matches: () => false, querySelector: () => rowEl }] }]);
+    while (effectCleanups.length) effectCleanups.pop()();
+    cleanup();
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    globalThis.MutationObserver = prevMO;
   }
 });

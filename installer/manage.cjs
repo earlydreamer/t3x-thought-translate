@@ -156,6 +156,26 @@ function resolvePaths(baseDir = path.resolve(__dirname, "..")) {
   );
 }
 
+function readFallbackPluginVersion() {
+  for (const rel of [
+    ["..", "plugin", "plugin.json"],
+    ["..", "plugin.json"],
+    ["..", "package.json"],
+  ]) {
+    try {
+      const candidate = path.join(__dirname, ...rel);
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (typeof parsed?.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Ignore malformed candidate and fall through to next file
+    }
+  }
+  return "0.0.0";
+}
+
 function readBundleMetadata(paths) {
   if (paths.pluginDir) {
     const manifestPath = path.join(paths.pluginDir, "plugin.json");
@@ -175,7 +195,7 @@ function readBundleMetadata(paths) {
 
   return {
     pluginId: PLUGIN_ID,
-    pluginVersion: "0.2.0",
+    pluginVersion: readFallbackPluginVersion(),
     pluginName: "Thought Translate",
     upstreamRepo: UPSTREAM_REPO,
   };
@@ -360,7 +380,7 @@ function buildUninstallRegistryArgs({
 }) {
   const entries = [
     ["DisplayName", "REG_SZ", displayName],
-    ["DisplayVersion", "REG_SZ", String(version || "0.2.0")],
+    ["DisplayVersion", "REG_SZ", String(version || readFallbackPluginVersion())],
     ["Publisher", "REG_SZ", PLUGIN_ID],
     ["InstallLocation", "REG_SZ", installDir],
     [

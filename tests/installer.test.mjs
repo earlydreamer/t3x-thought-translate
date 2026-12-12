@@ -396,15 +396,19 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
   assert.ok(installerDist.zipSizeBytes < 100_000, "installer zip should stay lightweight without vendored host");
 
   // 1. Plugin-only dist contains only plugin files + LICENSE
-  for (const rel of [
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const expectedPluginFiles = [
     "plugin.json",
-    "bergamot.js",
-    "translators.js",
-    "web.js",
-    "styles.css",
-    "server.mjs",
+    ...(Array.isArray(manifest.entries?.web)
+      ? manifest.entries.web
+      : [manifest.entries?.web].filter(Boolean)),
+    ...(manifest.entries?.styles ?? []),
+    ...(manifest.entries?.server ? [manifest.entries.server] : []),
     "LICENSE",
-  ]) {
+  ];
+  for (const rel of expectedPluginFiles) {
     assert.ok(fs.existsSync(path.join(pluginDist.stageDir, rel)), `Missing ${rel} in plugin dist`);
   }
   assert.equal(fs.existsSync(path.join(pluginDist.stageDir, "installer")), false);

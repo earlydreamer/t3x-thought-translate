@@ -7,10 +7,19 @@ const MAX_INPUT_CHARS = 50_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const CACHE_SAVE_DEBOUNCE_MS = 500;
 
+// @sync-core:start
+// Shared pure utilities for t3x-thought-translate (client & server).
+// Loaded first inside `new Function("host", ...)` for web entries and synced into server.mjs.
+// Do NOT use ES module import/export syntax here.
+
 const VALID_TARGET_LANGS = new Set([
   "ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "it", "pt", "ru", "pl",
   "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
 ]);
+
+function isValidTargetLang(targetLang) {
+  return typeof targetLang === "string" && VALID_TARGET_LANGS.has(targetLang.trim());
+}
 
 function isBlockedAddressHost(hostname) {
   const h = String(hostname || "")
@@ -44,6 +53,82 @@ function assertHttpUrl(rawUrl, label = "endpointUrl") {
     throw new Error(`${label} cannot target link-local or unspecified addresses.`);
   }
   return parsed.toString();
+}
+
+function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
+  const normalized = assertHttpUrl(rawUrl, label);
+  const parsed = new URL(normalized);
+  const p = parsed.pathname.replace(/\/+$/, "");
+  if (!p || p === "/") {
+    parsed.pathname = "/v1/chat/completions";
+  } else if (/\/v1$/i.test(p)) {
+    parsed.pathname = `${p}/chat/completions`;
+  }
+  return parsed.toString();
+}
+
+function resolveOpenAiModelsUrl(rawUrl) {
+  const parsed = new URL(assertHttpUrl(rawUrl, "endpointUrl"));
+  const p = parsed.pathname.replace(/\/+$/, "");
+  if (!p || p === "/") {
+    parsed.pathname = "/v1/models";
+  } else if (/\/chat\/completions$/i.test(p)) {
+    parsed.pathname = p.replace(/\/chat\/completions$/i, "/models");
+  } else if (/\/v1$/i.test(p)) {
+    parsed.pathname = `${p}/models`;
+  } else {
+    parsed.pathname = `${p}/models`;
+  }
+  return parsed.toString();
+}
+
+function extractOpenAiContent(data) {
+  const content = data?.choices?.[0]?.message?.content;
+  let text = "";
+  if (typeof content === "string") {
+    text = content.trim();
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .join("")
+      .trim();
+  }
+  return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
+}
+
+function stripThinkPrefix(raw) {
+  const str = typeof raw === "string" ? raw : "";
+  if (/^\s*<think>/i.test(str)) {
+    const endMatch = str.match(/<\/think>\s*/i);
+    if (!endMatch) return "";
+    return str.slice(endMatch.index + endMatch[0].length).trimStart();
+  }
+  return str.replace(/^<think>[\s\S]*?<\/think>\s*/i, "");
+}
+
+function extractOpenAiDeltaText(chunk) {
+  const delta = chunk?.choices?.[0]?.delta?.content;
+  if (typeof delta === "string") return delta;
+  if (Array.isArray(delta)) {
+    return delta
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return "";
+}
+
+function parseProbeModels(probe, data) {
+  if (probe.kind === "ollama") {
+    const list = Array.isArray(data?.models) ? data.models : [];
+    return list
+      .map((item) => (typeof item?.name === "string" ? item.name.trim() : ""))
+      .filter(Boolean);
+  }
+  const list = Array.isArray(data?.data) ? data.data : [];
+  return list
+    .filter((item) => item?.meta?.llamaswap?.type !== "alias")
+    .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
+    .filter(Boolean);
 }
 
 function splitLongPiece(piece, maxChars) {
@@ -95,7 +180,7 @@ function splitLongPiece(piece, maxChars) {
   return segments;
 }
 
-export function splitTextSegments(text, maxChars = 1800) {
+function splitTextSegments(text, maxChars = 1800) {
   const input = typeof text === "string" ? text : String(text ?? "");
   if (!input) return [];
   if (input.length <= maxChars) return [{ chunk: input, sepAfter: "" }];
@@ -147,52 +232,71 @@ export function splitTextSegments(text, maxChars = 1800) {
   return out;
 }
 
-export function splitTextChunks(text, maxChars = 1800) {
+function splitTextChunks(text, maxChars = 1800) {
   return splitTextSegments(text, maxChars).map((s) => s.chunk);
 }
 
-function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
-  const normalized = assertHttpUrl(rawUrl, label);
-  const parsed = new URL(normalized);
-  const p = parsed.pathname.replace(/\/+$/, "");
-  if (!p || p === "/") {
-    parsed.pathname = "/v1/chat/completions";
-  } else if (/\/v1$/i.test(p)) {
-    parsed.pathname = `${p}/chat/completions`;
-  }
-  return parsed.toString();
+function stripNonProseForLangDetect(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\bXCODE\d+X\b/gi, " ")
+    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
+    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
+    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
 }
 
-function resolveOpenAiModelsUrl(rawUrl) {
-  const parsed = new URL(assertHttpUrl(rawUrl, "endpointUrl"));
-  const p = parsed.pathname.replace(/\/+$/, "");
-  if (!p || p === "/") {
-    parsed.pathname = "/v1/models";
-  } else if (/\/chat\/completions$/i.test(p)) {
-    parsed.pathname = p.replace(/\/chat\/completions$/i, "/models");
-  } else if (/\/v1$/i.test(p)) {
-    parsed.pathname = `${p}/models`;
-  } else {
-    parsed.pathname = `${p}/models`;
+function countScriptCharacters(text) {
+  const clean = stripNonProseForLangDetect(text);
+  const counts = {
+    latin: 0,
+    hangul: 0,
+    kana: 0,
+    hanzi: 0,
+    cyrillic: 0,
+    arabic: 0,
+    devanagari: 0,
+    bengali: 0,
+    tamil: 0,
+    telugu: 0,
+    thai: 0,
+  };
+  for (let i = 0; i < clean.length; i += 1) {
+    const c = clean.charCodeAt(i);
+    if ((c >= 0xac00 && c <= 0xd7a3) || (c >= 0x3131 && c <= 0x318e)) {
+      counts.hangul += 1;
+    } else if ((c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff)) {
+      counts.kana += 1;
+    } else if (c >= 0x4e00 && c <= 0x9fff) {
+      counts.hanzi += 1;
+    } else if (c >= 0x0400 && c <= 0x04ff) {
+      counts.cyrillic += 1;
+    } else if (c >= 0x0600 && c <= 0x06ff) {
+      counts.arabic += 1;
+    } else if (c >= 0x0900 && c <= 0x097f) {
+      counts.devanagari += 1;
+    } else if (c >= 0x0980 && c <= 0x09ff) {
+      counts.bengali += 1;
+    } else if (c >= 0x0b80 && c <= 0x0bff) {
+      counts.tamil += 1;
+    } else if (c >= 0x0c00 && c <= 0x0c7f) {
+      counts.telugu += 1;
+    } else if (c >= 0x0e00 && c <= 0x0e7f) {
+      counts.thai += 1;
+    } else if (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 0x00c0 && c <= 0x024f && c !== 0x00d7 && c !== 0x00f7)
+    ) {
+      counts.latin += 1;
+    }
   }
-  return parsed.toString();
+  return counts;
 }
 
-function extractOpenAiContent(data) {
-  const content = data?.choices?.[0]?.message?.content;
-  let text = "";
-  if (typeof content === "string") {
-    text = content.trim();
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((part) => (typeof part?.text === "string" ? part.text : ""))
-      .join("")
-      .trim();
-  }
-  return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
-}
-
-const SERVER_LATIN_STOPWORDS = Object.freeze({
+const LATIN_LANG_STOPWORDS = Object.freeze({
   en: new Set([
     "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
     "from", "not", "should", "would", "will", "can", "have", "has", "was",
@@ -240,44 +344,33 @@ const SERVER_LATIN_STOPWORDS = Object.freeze({
   ]),
 });
 
-const SERVER_LATIN_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
-const SERVER_LATIN_LANG_SET = new Set(SERVER_LATIN_LANGS);
+const LATIN_SCRIPT_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
+const LATIN_SCRIPT_LANG_SET = new Set(LATIN_SCRIPT_LANGS);
 
-function stripNonProseServer(text) {
-  return String(text ?? "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/\bXCODE\d+X\b/gi, " ")
-    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
-    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
-    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
-    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
-}
-
-function isLatinStopwordListLineServer(line) {
+function isLatinStopwordListLine(line) {
   const words = String(line ?? "").toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
   if (words.length < 4) return false;
   let hits = 0;
   for (const word of words) {
-    if (SERVER_LATIN_LANGS.some((lang) => SERVER_LATIN_STOPWORDS[lang].has(word))) {
+    if (LATIN_SCRIPT_LANGS.some((lang) => LATIN_LANG_STOPWORDS[lang].has(word))) {
       hits += 1;
     }
   }
   return hits / words.length >= 0.8;
 }
 
-function scoreLatinStopwordsServer(cleaned) {
+function scoreLatinStopwords(cleaned) {
   const lower = cleaned.toLowerCase();
   const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
   const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
   for (const w of words) {
-    for (const lang of SERVER_LATIN_LANGS) {
-      if (SERVER_LATIN_STOPWORDS[lang].has(w)) {
+    for (const lang of LATIN_SCRIPT_LANGS) {
+      if (LATIN_LANG_STOPWORDS[lang].has(w)) {
         pts[lang] += 1;
       }
     }
   }
+
   if (/[ßäöü]/.test(lower)) pts.de += 2;
   if (/[ñ¿¡]/.test(lower)) pts.es += 2;
   if (/[ãõ]/.test(lower)) pts.pt += 2;
@@ -302,10 +395,10 @@ function scoreLatinStopwordsServer(cleaned) {
   };
 }
 
-function detectLatinSubLanguageServer(cleanText) {
-  const cleaned = stripNonProseServer(cleanText);
-  if (isLatinStopwordListLineServer(cleaned)) return "en";
-  const { words, pts, bestLang, bestScore } = scoreLatinStopwordsServer(cleaned);
+function detectLatinSubLanguage(cleanText) {
+  const cleaned = stripNonProseForLangDetect(cleanText);
+  if (isLatinStopwordListLine(cleaned)) return "en";
+  const { words, pts, bestLang, bestScore } = scoreLatinStopwords(cleaned);
   if (words.length < 4) return "en";
   if (bestLang === "en") return "en";
   const density = bestScore / words.length;
@@ -316,72 +409,144 @@ function detectLatinSubLanguageServer(cleanText) {
   return "en";
 }
 
-function classifyLatinLineServer(line) {
-  const lang = detectLatinSubLanguageServer(line);
+function classifyLatinLine(line) {
+  const lang = detectLatinSubLanguage(line);
   if (lang !== "en") return lang;
-  const { pts, foreignScore } = scoreLatinStopwordsServer(stripNonProseServer(line));
+  const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
   if (pts.en < 2 && foreignScore < 4) return "";
   return "en";
 }
 
-function detectLatinDocumentLanguageServer(text) {
-  const cleaned = stripNonProseServer(text);
+function detectLatinDocumentLanguage(text) {
+  const cleaned = stripNonProseForLangDetect(text);
   const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
   const proseLines = [];
   let decided = 0;
   for (const rawLine of cleaned.split(/\r?\n+/)) {
     const line = rawLine.trim();
-    if (line.length < 10 || isLatinStopwordListLineServer(line)) continue;
+    if (line.length < 10 || isLatinStopwordListLine(line)) continue;
     const words = line.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
     if (words.length < 4) continue;
     proseLines.push(line);
-    const vote = classifyLatinLineServer(line);
+    const vote = classifyLatinLine(line);
     if (!vote) continue;
     votes[vote] += 1;
     decided += 1;
   }
   if (proseLines.length === 0) return "en";
-  const wholeWinner = detectLatinSubLanguageServer(proseLines.join(" "));
+  const wholeWinner = detectLatinSubLanguage(proseLines.join(" "));
   if (wholeWinner === "en") return "en";
   return (decided > 0 ? votes[wholeWinner] * 2 > decided : true) ? wholeWinner : "en";
 }
 
-function detectMyMemorySourceLang(text, targetLang) {
-  const clean = stripNonProseServer(text);
-  const count = (pattern) => clean.match(pattern)?.length ?? 0;
-  const latin = count(/[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]/g);
-  const hangul = count(/[\uAC00-\uD7A3\u3131-\u318E]/g);
-  const kana = count(/[\u3040-\u309F\u30A0-\u30FF]/g);
-  const hanzi = count(/[\u4E00-\u9FFF]/g);
-  const isMinorKanaQuoteInHanzi =
-    hanzi > 0 && kana > 0 && kana < 4 && kana / (kana + hanzi) < 0.08;
-  const scores = [
-    ["en", latin],
-    ["ko", hangul],
-    ["ja", kana > 0 ? (isMinorKanaQuoteInHanzi ? kana : kana + hanzi) : 0],
-    ["zh", kana === 0 || isMinorKanaQuoteInHanzi ? hanzi : 0],
-    ["ru", count(/[\u0400-\u04FF]/g)],
-    ["ar", count(/[\u0600-\u06FF]/g)],
-    ["hi", count(/[\u0900-\u097F]/g)],
-    ["bn", count(/[\u0980-\u09FF]/g)],
-    ["ta", count(/[\u0B80-\u0BFF]/g)],
-    ["te", count(/[\u0C00-\u0C7F]/g)],
-    ["th", count(/[\u0E00-\u0E7F]/g)],
-  ];
-  const total = scores.reduce((sum, [, score]) => sum + score, 0);
-  if (total < 8) return "autodetect";
-  scores.sort((a, b) => b[1] - a[1]);
-  const [rawLang, score] = scores[0];
-  if (score / total < 0.3) return "autodetect";
-  const lang = SERVER_LATIN_LANG_SET.has(rawLang)
-    ? detectLatinDocumentLanguageServer(text)
-    : rawLang;
-  if (lang === "zh") {
-    const target = String(targetLang || "").toLowerCase();
-    return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
+function detectTextLanguage(text) {
+  const clean = stripNonProseForLangDetect(text);
+  const counts = countScriptCharacters(clean);
+  const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
+  if (total === 0) {
+    return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
   }
-  return lang;
+  const ratio = (value) => value / total;
+  // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja.
+  const isMinorKanaQuoteInHanzi =
+    counts.hanzi > 0 &&
+    counts.kana > 0 &&
+    counts.kana < 4 &&
+    counts.kana / (counts.kana + counts.hanzi) < 0.08;
+  const scores = {
+    en: ratio(counts.latin),
+    ko: ratio(counts.hangul),
+    ja:
+      counts.kana > 0
+        ? isMinorKanaQuoteInHanzi
+          ? ratio(counts.kana)
+          : ratio(counts.kana + counts.hanzi)
+        : 0,
+    zh: counts.kana === 0 || isMinorKanaQuoteInHanzi ? ratio(counts.hanzi) : 0,
+    ru: ratio(counts.cyrillic),
+    ar: ratio(counts.arabic),
+    hi: ratio(counts.devanagari),
+    bn: ratio(counts.bengali),
+    ta: ratio(counts.tamil),
+    te: ratio(counts.telugu),
+    th: ratio(counts.thai),
+  };
+  const ranked = Object.keys(scores).sort((a, b) => scores[b] - scores[a]);
+  let lang = ranked[0];
+  const confidence = scores[lang];
+  const secondary = ranked[1];
+  const mixed = Boolean(secondary) && scores[secondary] >= 0.15 && confidence < 0.85;
+  if (lang === "en") {
+    lang = detectLatinSubLanguage(clean);
+  }
+  return {
+    lang,
+    total,
+    confidence,
+    mixed,
+    secondaryLang: secondary || "",
+    secondaryRatio: secondary ? scores[secondary] : 0,
+    scores,
+  };
 }
+
+function toMyMemoryLangCode(lang, targetLang) {
+  const code = String(lang || "en").toLowerCase();
+  const target = String(targetLang || "").toLowerCase();
+  if (code === "zh") return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
+  return code;
+}
+
+function detectMyMemorySourceLang(text, targetLang) {
+  const info = detectTextLanguage(text);
+  if (info.total < 8 || info.confidence < 0.3) return "autodetect";
+  const lang = LATIN_SCRIPT_LANG_SET.has(info.lang)
+    ? detectLatinDocumentLanguage(text)
+    : info.lang;
+  return toMyMemoryLangCode(lang, targetLang);
+}
+
+function looksLikeTargetLang(text, targetLang) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const lang = String(targetLang || "").toLowerCase();
+  const baseLang = lang.split("-")[0];
+
+  const counts = countScriptCharacters(text);
+  const total =
+    counts.latin +
+    counts.hangul +
+    counts.kana +
+    counts.hanzi +
+    counts.cyrillic +
+    counts.arabic +
+    counts.devanagari +
+    counts.bengali +
+    counts.tamil +
+    counts.telugu +
+    counts.thai;
+  if (total === 0) return false;
+
+  if (baseLang === "ko") return counts.hangul / total >= 0.35;
+  if (baseLang === "ja") return counts.kana / total >= 0.2;
+  if (baseLang === "zh") return counts.hanzi / total >= 0.35 && counts.hangul / total < 0.05;
+  if (baseLang === "ru" || baseLang === "uk") return counts.cyrillic / total >= 0.35;
+  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return counts.arabic / total >= 0.35;
+  if (baseLang === "hi" || baseLang === "mr") return counts.devanagari / total >= 0.35;
+  if (baseLang === "bn") return counts.bengali / total >= 0.35;
+  if (baseLang === "ta") return counts.tamil / total >= 0.35;
+  if (baseLang === "te") return counts.telugu / total >= 0.35;
+  if (baseLang === "th") return counts.thai / total >= 0.35;
+  if (LATIN_SCRIPT_LANG_SET.has(baseLang) && counts.latin / total >= 0.7) {
+    const clean = stripNonProseForLangDetect(text);
+    const words = clean.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+    if (words.length < 4) return false;
+    return detectLatinDocumentLanguage(text) === baseLang;
+  }
+  return false;
+}
+// @sync-core:end
+
+export { splitTextSegments, splitTextChunks };
 
 async function readBoundedText(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES) {
   if (res.body && typeof res.body.getReader === "function") {
@@ -825,18 +990,10 @@ export function createTranslatorService({
             });
             return null;
           }
-          const list =
-            probe.kind === "ollama"
-              ? (Array.isArray(data?.models) ? data.models : []).map((m) =>
-                  typeof m?.name === "string" ? m.name.trim() : "",
-                )
-              : (Array.isArray(data?.data) ? data.data : [])
-                  .filter((m) => m?.meta?.llamaswap?.type !== "alias")
-                  .map((m) => (typeof m?.id === "string" ? m.id.trim() : ""));
           return {
             engine: probe.engine,
             endpointUrl: probe.endpointUrl,
-            models: list.filter(Boolean),
+            models: parseProbeModels(probe, data),
           };
         } catch (error) {
           const msg = String(error?.message ?? error);
