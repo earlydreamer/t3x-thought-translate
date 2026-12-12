@@ -12,6 +12,17 @@ const CACHE_SAVE_DEBOUNCE_MS = 500;
 // Loaded first inside `new Function("host", ...)` for web entries and synced into server.mjs.
 // Do NOT use ES module import/export syntax here.
 
+// Build a standard Error instance with a stable machine-readable code.
+// UI and CLI presentation layers map error.code to user-facing locale strings.
+function createCodedError(Ctor, code, message, extra = null) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
+  return err;
+}
+
 const VALID_TARGET_LANGS = new Set([
   "ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "it", "pt", "ru", "pl",
   "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
@@ -21,6 +32,7 @@ function isValidTargetLang(targetLang) {
   return typeof targetLang === "string" && VALID_TARGET_LANGS.has(targetLang.trim());
 }
 
+// Security: reject link-local and unspecified hosts to prevent SSRF metadata probes (SSRF·링크로컬 메타데이터 주소 차단)
 function isBlockedAddressHost(hostname) {
   const h = String(hostname || "")
     .trim()
@@ -33,24 +45,29 @@ function isBlockedAddressHost(hostname) {
   return false;
 }
 
+// Security: validate endpoint URL scheme, forbid embedded credentials, and enforce host guardrails (URL 스킴·자격 증명·호스트 검증)
 function assertHttpUrl(rawUrl, label = "endpointUrl") {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    throw new Error(`${label} is required.`);
+    throw createCodedError(TypeError, "ERR_INVALID_ARG_VALUE", `${label} is required.`);
   }
   let parsed;
   try {
     parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error(`${label} is not a valid URL.`);
+  } catch (cause) {
+    throw createCodedError(TypeError, "ERR_INVALID_URL", `${label} is not a valid URL.`, { cause });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${label} must use http or https.`);
+    throw createCodedError(RangeError, "ERR_INVALID_URL_SCHEME", `${label} must use http or https.`);
   }
   if (parsed.username || parsed.password) {
-    throw new Error(`${label} must not contain credentials.`);
+    throw createCodedError(RangeError, "ERR_URL_CREDENTIALS_FORBIDDEN", `${label} must not contain credentials.`);
   }
   if (isBlockedAddressHost(parsed.hostname)) {
-    throw new Error(`${label} cannot target link-local or unspecified addresses.`);
+    throw createCodedError(
+      RangeError,
+      "ERR_URL_HOST_FORBIDDEN",
+      `${label} cannot target link-local or unspecified addresses.`,
+    );
   }
   return parsed.toString();
 }
@@ -409,6 +426,8 @@ function detectLatinSubLanguage(cleanText) {
   return "en";
 }
 
+// Abstain on short neutral lines without English anchors so sparse technical bullets
+// do not outvote authentic foreign paragraphs (짧은 중립 줄 기권으로 라틴 유럽어 오판 방지).
 function classifyLatinLine(line) {
   const lang = detectLatinSubLanguage(line);
   if (lang !== "en") return lang;
@@ -417,6 +436,8 @@ function classifyLatinLine(line) {
   return "en";
 }
 
+// Vote across prose lines rather than averaging raw scores so mixed technical headings
+// do not drag Spanish/Italian/Portuguese reasoning back to English (문단 단위 다수결로 라틴 문서 판정).
 function detectLatinDocumentLanguage(text) {
   const cleaned = stripNonProseForLangDetect(text);
   const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
@@ -447,7 +468,7 @@ function detectTextLanguage(text) {
     return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
   }
   const ratio = (value) => value / total;
-  // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja.
+  // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja (한자 문맥 내 짧은 가나 인용 오판 방지).
   const isMinorKanaQuoteInHanzi =
     counts.hanzi > 0 &&
     counts.kana > 0 &&
@@ -548,6 +569,7 @@ function looksLikeTargetLang(text, targetLang) {
 
 export { splitTextSegments, splitTextChunks };
 
+// Security: bound upstream payload size before buffering into memory (응답 본문 메모리 상한 제한).
 async function readBoundedText(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES) {
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
@@ -562,7 +584,11 @@ async function readBoundedText(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES
           totalBytes += value.byteLength;
           if (totalBytes > maxBytes) {
             await reader.cancel().catch(() => {});
-            throw new Error(`${providerLabel} response exceeded ${maxBytes} bytes.`);
+            throw createCodedError(
+              RangeError,
+              "ERR_RESPONSE_TOO_LARGE",
+              `${providerLabel} response exceeded ${maxBytes} bytes.`,
+            );
           }
           text += decoder.decode(value, { stream: true });
         }
@@ -579,7 +605,11 @@ async function readBoundedText(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES
   }
   const raw = await res.text();
   if (Buffer.byteLength(raw, "utf8") > maxBytes) {
-    throw new Error(`${providerLabel} response exceeded ${maxBytes} bytes.`);
+    throw createCodedError(
+      RangeError,
+      "ERR_RESPONSE_TOO_LARGE",
+      `${providerLabel} response exceeded ${maxBytes} bytes.`,
+    );
   }
   return raw;
 }
@@ -588,8 +618,13 @@ async function parseJsonResponse(res, providerLabel, maxBytes = MAX_RESPONSE_BYT
   const raw = await readBoundedText(res, providerLabel, maxBytes);
   try {
     return JSON.parse(raw);
-  } catch {
-    throw new Error(`${providerLabel} returned an invalid non-JSON response.`);
+  } catch (cause) {
+    throw createCodedError(
+      SyntaxError,
+      "ERR_INVALID_JSON_RESPONSE",
+      `${providerLabel} returned an invalid non-JSON response.`,
+      { cause },
+    );
   }
 }
 
@@ -615,24 +650,38 @@ export const PROVIDERS = {
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
-        throw new Error(`MyMemory returned HTTP ${res.status}`);
+        throw createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `MyMemory returned HTTP ${res.status}`,
+          { status: res.status },
+        );
       }
       const data = await parseJsonResponse(res, "MyMemory");
       if (data?.quotaFinished === true) {
-        throw new Error(
+        throw createCodedError(
+          Error,
+          "ERR_MYMEMORY_QUOTA_EXCEEDED",
           "MyMemory daily free quota finished. Switch engine to OpenAI-compatible (Ollama/OpenAI) in settings.",
         );
       }
       if (Number(data?.responseStatus) !== 200) {
-        throw new Error(
+        throw createCodedError(
+          Error,
+          "ERR_UPSTREAM_STATUS",
           typeof data?.responseDetails === "string" && data.responseDetails.trim()
             ? `MyMemory error: ${data.responseDetails.trim()}`
             : `MyMemory returned status ${data?.responseStatus ?? "unknown"}`,
+          { responseStatus: data?.responseStatus },
         );
       }
       const translatedChunk = data?.responseData?.translatedText;
       if (typeof translatedChunk !== "string" || !translatedChunk.trim()) {
-        throw new Error("MyMemory returned an empty translation.");
+        throw createCodedError(
+          Error,
+          "ERR_EMPTY_RESPONSE",
+          "MyMemory returned an empty translation.",
+        );
       }
       out.push(translatedChunk + seg.sepAfter);
     }
@@ -644,7 +693,11 @@ export const PROVIDERS = {
     const endpointUrl = resolveOpenAiChatUrl(req.endpointUrl, "endpointUrl");
     const model = typeof req.model === "string" ? req.model.trim() : "";
     if (!model) {
-      throw new Error("model is required for openai-compatible engine.");
+      throw createCodedError(
+        TypeError,
+        "ERR_MISSING_MODEL",
+        "model is required for openai-compatible engine.",
+      );
     }
 
     const headers = { "Content-Type": "application/json" };
@@ -666,6 +719,7 @@ export const PROVIDERS = {
       ],
     };
 
+    // Security: disable automatic redirects on private endpoints (내부 엔드포인트 리다이렉트 추적 차단).
     let res = await fetchImpl(endpointUrl, {
       method: "POST",
       headers,
@@ -688,12 +742,21 @@ export const PROVIDERS = {
     }
 
     if (!res.ok) {
-      throw new Error(`OpenAI-compatible endpoint returned HTTP ${res.status}`);
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `OpenAI-compatible endpoint returned HTTP ${res.status}`,
+        { status: res.status },
+      );
     }
     const data = await parseJsonResponse(res, "OpenAI-compatible endpoint");
     const translated = extractOpenAiContent(data);
     if (!translated) {
-      throw new Error("OpenAI-compatible endpoint returned empty content.");
+      throw createCodedError(
+        Error,
+        "ERR_EMPTY_RESPONSE",
+        "OpenAI-compatible endpoint returned empty content.",
+      );
     }
     return translated;
   },
@@ -706,7 +769,11 @@ export function createTranslatorService({
   maxCacheEntries = MAX_CACHE_ENTRIES,
 } = {}) {
   if (typeof fetchImpl !== "function") {
-    throw new Error("fetch implementation is required.");
+    throw createCodedError(
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+      "fetch implementation is required.",
+    );
   }
 
   const cachePath = dataDir ? path.join(dataDir, "cache.json") : null;
@@ -753,6 +820,8 @@ export function createTranslatorService({
     return loadPromise;
   }
 
+  // Serialize cache flushes so concurrent timers and dispose() cannot race atomic temp-file writes
+  // or Windows rmdir cleanup (디스크 캐시 쓰기 직렬화로 Windows rmdir ENOTEMPTY 경합 방지).
   async function flushCacheToDisk() {
     if (!cachePath) return;
     while (flushPromise) {
@@ -850,7 +919,9 @@ export function createTranslatorService({
       return { translatedText: text, usedEngine: "none", cached: true };
     }
     if (text.length > MAX_INPUT_CHARS) {
-      throw new Error(
+      throw createCodedError(
+        RangeError,
+        "ERR_INPUT_TOO_LARGE",
         `Thought text exceeds maximum limit of ${MAX_INPUT_CHARS} characters.`,
       );
     }
@@ -860,7 +931,11 @@ export function createTranslatorService({
         ? req.engine.trim()
         : "mymemory";
     if (!Object.hasOwn(PROVIDERS, engine)) {
-      throw new Error(`Unsupported translation engine: ${engine}`);
+      throw createCodedError(
+        RangeError,
+        "ERR_UNSUPPORTED_ENGINE",
+        `Unsupported translation engine: ${engine}`,
+      );
     }
 
     const targetLang =
@@ -868,7 +943,11 @@ export function createTranslatorService({
         ? req.targetLang.trim()
         : "ko";
     if (!VALID_TARGET_LANGS.has(targetLang)) {
-      throw new Error(`Unsupported target language: ${targetLang}`);
+      throw createCodedError(
+        RangeError,
+        "ERR_UNSUPPORTED_TARGET_LANG",
+        `Unsupported target language: ${targetLang}`,
+      );
     }
 
     await ensureLoaded();
@@ -1058,6 +1137,8 @@ export function createTranslatorService({
     };
   }
 
+  // Await pending flushes on shutdown so cleanup callers (and tests) never race active writes
+  // (종료 시 진행 중 디스크 플러시 완료 대기).
   function dispose() {
     clearTimeout(saveTimer);
     saveTimer = null;

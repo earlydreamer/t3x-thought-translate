@@ -94,6 +94,8 @@ function uiLabel(ko, en, settings) {
   return isKoreanUi(settings) ? ko : en;
 }
 
+// Presentation-layer localization: map machine-readable error codes to UI locale messages
+// (내부 영문/코드 예외를 사용자 UI 로케일 문구로 변환).
 function formatTranslationError(error, settings) {
   if (error?.code === "ALL_ENGINES_FAILED") {
     const primaryName =
@@ -103,6 +105,31 @@ function formatTranslationError(error, settings) {
     return uiLabel(
       `모든 번역 수단이 실패했습니다.\n• 기본 (${primaryName}): ${error.primaryError}\n• 폴백 (${fallbackName}): ${error.fallbackError}`,
       `All configured translation engines failed.\n• Primary (${primaryName}): ${error.primaryError}\n• Fallback (${fallbackName}): ${error.fallbackError}`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_BERGAMOT_UNSUPPORTED_PAIR") {
+    const pair =
+      error.fromLang && error.toLang
+        ? `${error.fromLang}->${error.toLang}`
+        : String(error?.message ?? "").replace(/^Unsupported language pair:\s*/, "");
+    return uiLabel(
+      `오프라인 모델 미지원 언어 쌍입니다. (${pair}) 폴백 엔진이나 로컬 LLM을 설정해 사용해 주세요.`,
+      `Offline Bergamot does not support this language pair. (${pair}) Configure a fallback engine or Local LLM in settings.`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_MYMEMORY_QUOTA_EXCEEDED") {
+    return uiLabel(
+      "MyMemory 일일 무료 번역 한도를 초과했습니다. 설정에서 로컬 LLM 또는 오프라인 Bergamot 엔진으로 전환해 주세요.",
+      "MyMemory daily free quota finished. Switch engine to Local LLM or offline Bergamot in settings.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_TIMEOUT") {
+    return uiLabel(
+      `번역 요청 시간이 초과되었습니다. (${error?.message || "timeout"})`,
+      String(error?.message || "Translation request timed out."),
       settings,
     );
   }

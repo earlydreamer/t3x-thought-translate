@@ -40,7 +40,7 @@ function withTimeout(promise, ms, message, controller = null) {
           // Ignore abort errors
         }
       }
-      reject(new Error(message));
+      reject(createCodedError(Error, "ERR_TIMEOUT", message));
     }, ms);
   });
   return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
@@ -156,7 +156,11 @@ async function translateWithMyMemoryDirect(
   { fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {},
 ) {
   if (typeof fetchImpl !== "function") {
-    throw new Error("fetch is unavailable for direct MyMemory translation.");
+    throw createCodedError(
+      Error,
+      "ERR_FETCH_UNAVAILABLE",
+      "fetch is unavailable for direct MyMemory translation.",
+    );
   }
   const targetLang = settings.targetLang;
   const srcLang = detectMyMemorySourceLang(text, targetLang);
@@ -183,30 +187,46 @@ async function translateWithMyMemoryDirect(
       "Direct MyMemory request timed out.",
     );
     if (!res.ok) {
-      throw new Error(`MyMemory returned HTTP ${res.status}`);
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `MyMemory returned HTTP ${res.status}`,
+        { status: res.status },
+      );
     }
     const data = await res.json();
     if (data?.quotaFinished === true) {
-      throw new Error(
+      throw createCodedError(
+        Error,
+        "ERR_MYMEMORY_QUOTA_EXCEEDED",
         "MyMemory daily free quota finished. Switch engine to OpenAI-compatible (Ollama/OpenAI) in settings.",
       );
     }
     if (Number(data?.responseStatus) !== 200) {
-      throw new Error(
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_STATUS",
         typeof data?.responseDetails === "string" && data.responseDetails.trim()
           ? `MyMemory error: ${data.responseDetails.trim()}`
           : `MyMemory returned status ${data?.responseStatus ?? "unknown"}`,
+        { responseStatus: data?.responseStatus },
       );
     }
     const translatedChunk = data?.responseData?.translatedText;
     if (typeof translatedChunk !== "string" || !translatedChunk.trim()) {
-      throw new Error("MyMemory returned an empty translation.");
+      throw createCodedError(
+        Error,
+        "ERR_EMPTY_RESPONSE",
+        "MyMemory returned an empty translation.",
+      );
     }
     out.push(translatedChunk + seg.sepAfter);
   }
   return out.join("");
 }
 
+// Cancel the underlying stream immediately when AbortController fires so timed-out local LLM
+// generations cannot keep streaming stale deltas (타임아웃 시 SSE 스트림 즉시 중단 및 stale 델타 차단).
 async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -299,12 +319,20 @@ async function translateWithOpenAiDirect(
   { fetchImpl = globalThis.fetch, timeoutMs = 45000, onDelta = null } = {},
 ) {
   if (typeof fetchImpl !== "function") {
-    throw new Error("fetch is unavailable for direct OpenAI-compatible translation.");
+    throw createCodedError(
+      Error,
+      "ERR_FETCH_UNAVAILABLE",
+      "fetch is unavailable for direct OpenAI-compatible translation.",
+    );
   }
   const parsedUrl = new URL(resolveOpenAiChatUrl(settings.endpointUrl, "endpointUrl"));
   const model = typeof settings.model === "string" ? settings.model.trim() : "";
   if (!model) {
-    throw new Error("model is required for openai-compatible engine.");
+    throw createCodedError(
+      TypeError,
+      "ERR_MISSING_MODEL",
+      "model is required for openai-compatible engine.",
+    );
   }
 
   const wantStream = typeof onDelta === "function";
@@ -347,19 +375,28 @@ async function translateWithOpenAiDirect(
     } catch (error) {
       if (error instanceof TypeError || /failed to fetch/i.test(String(error?.message ?? ""))) {
         if (isMixedContentUrl(parsedUrl.toString())) {
-          throw new Error(
+          throw createCodedError(
+            Error,
+            "ERR_MIXED_CONTENT",
             `Blocked by browser Mixed Content policy for plain HTTP (${parsedUrl.origin}). ` +
               `Use an HTTPS URL (e.g. via tailscale serve) or ensure the t3x-server backend is active.`,
+            { cause: error },
           );
         }
         if (isLocalHostname(parsedUrl.hostname)) {
-          throw new Error(
+          throw createCodedError(
+            Error,
+            "ERR_NETWORK_UNREACHABLE",
             `Could not reach ${parsedUrl.origin} (server offline or blocked by CORS). ` +
               `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*).`,
+            { cause: error },
           );
         }
-        throw new Error(
+        throw createCodedError(
+          Error,
+          "ERR_NETWORK_UNREACHABLE",
           `Could not reach ${parsedUrl.origin} (network error or blocked by browser CORS).`,
+          { cause: error },
         );
       }
       throw error;
@@ -377,13 +414,21 @@ async function translateWithOpenAiDirect(
   }
 
   if (res.status === 403 && isLocalHostname(parsedUrl.hostname)) {
-    throw new Error(
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_HTTP",
       `Local server ${parsedUrl.origin} rejected the browser request (HTTP 403). ` +
         `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
+      { status: res.status },
     );
   }
   if (!res.ok) {
-    throw new Error(`OpenAI-compatible endpoint returned HTTP ${res.status}`);
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_HTTP",
+      `OpenAI-compatible endpoint returned HTTP ${res.status}`,
+      { status: res.status },
+    );
   }
 
   const contentType = String(res.headers?.get?.("content-type") || "").toLowerCase();
@@ -402,7 +447,11 @@ async function translateWithOpenAiDirect(
       streamController,
     );
     if (!streamed) {
-      throw new Error("OpenAI-compatible endpoint returned empty stream.");
+      throw createCodedError(
+        Error,
+        "ERR_EMPTY_RESPONSE",
+        "OpenAI-compatible endpoint returned empty stream.",
+      );
     }
     return streamed;
   }
@@ -410,7 +459,11 @@ async function translateWithOpenAiDirect(
   const data = await res.json();
   const translated = extractOpenAiContent(data);
   if (!translated) {
-    throw new Error("OpenAI-compatible endpoint returned empty content.");
+    throw createCodedError(
+      Error,
+      "ERR_EMPTY_RESPONSE",
+      "OpenAI-compatible endpoint returned empty content.",
+    );
   }
   if (wantStream) {
     try {
@@ -494,7 +547,9 @@ function createTranslationClient(
 
     if (adapter.id === "bergamot") {
       if (!bergamot || typeof bergamot.translate !== "function") {
-        throw new Error(
+        throw createCodedError(
+          Error,
+          "ERR_ENGINE_UNAVAILABLE",
           "Offline Firefox Bergamot engine is unavailable in this runtime.",
         );
       }
@@ -543,7 +598,11 @@ function createTranslationClient(
             "Background translation server timed out after 25s.",
           );
           if (!res || typeof res.translatedText !== "string") {
-            throw new Error("Translation server returned an invalid response.");
+            throw createCodedError(
+              Error,
+              "ERR_INVALID_SERVER_RESPONSE",
+              "Translation server returned an invalid response.",
+            );
           }
           return {
             translatedText: res.translatedText,
@@ -598,9 +657,14 @@ function createTranslationClient(
       };
     }
 
-    throw new Error(`Translation engine '${adapter.id}' is unavailable in this runtime.`);
+    throw createCodedError(
+      Error,
+      "ERR_ENGINE_UNAVAILABLE",
+      `Translation engine '${adapter.id}' is unavailable in this runtime.`,
+    );
   }
 
+  // Fallback runs only when fallbackEngine is explicitly configured by the user (사용자 명시 설정 시에만 폴백 엔진 실행).
   async function executeTranslate(
     text,
     settings,
@@ -1021,6 +1085,8 @@ function findStreamCommitBoundary(text) {
   };
 }
 
+// Commit only complete sentences/paragraphs and lock translated prefixes so streaming updates
+// never re-translate already finalized text (완결된 문장·문단 단위 점진 커밋으로 중복 번역 방지).
 function createStreamSession(translationClient) {
   let lockedPrefix = "";
   let chunks = [];

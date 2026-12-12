@@ -1601,7 +1601,7 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
     assert.ok(!initPairs.includes("de->en"));
     assert.deepEqual(await mgr.getInstalledPivotModels(), []);
 
-    // 5. Unsupported source language (Thai -> ko) MUST throw BergamotUnsupportedPair
+    // 5. Unsupported source language (Thai -> ko) MUST throw ERR_BERGAMOT_UNSUPPORTED_PAIR
     //    and NEVER silently fall back to MyMemory when fallbackEngine is "none".
     await assert.rejects(
       () =>
@@ -1610,7 +1610,12 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
           fallbackEngine: "none",
           targetLang: "ko",
         }),
-      /BergamotUnsupportedPair:/,
+      (err) =>
+        err instanceof RangeError &&
+        err.code === "ERR_BERGAMOT_UNSUPPORTED_PAIR" &&
+        err.fromLang === "th" &&
+        err.toLang === "ko" &&
+        /Unsupported language pair: th->ko/.test(err.message),
     );
     assert.equal(unexpectedRemoteCalls, 0);
 
@@ -2555,5 +2560,58 @@ test("concatenated web UI prunes detached reasoning rows and cleans up Settings 
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
     globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("internal exceptions stay English/coded and presentation formatTranslationError localizes cleanly", async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { formatTranslationError } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { formatTranslationError };`,
+  )(createMockHost().host);
+
+  const pairErr = Object.assign(new RangeError("Unsupported language pair: th->ko"), {
+    code: "ERR_BERGAMOT_UNSUPPORTED_PAIR",
+    fromLang: "th",
+    toLang: "ko",
+  });
+  assert.match(formatTranslationError(pairErr, { uiLang: "ko" }), /오프라인 모델 미지원 언어 쌍.*th->ko/);
+  assert.match(formatTranslationError(pairErr, { uiLang: "en" }), /does not support this language pair.*th->ko/);
+
+  const quotaErr = Object.assign(new Error("MyMemory daily free quota finished."), {
+    code: "ERR_MYMEMORY_QUOTA_EXCEEDED",
+  });
+  assert.match(formatTranslationError(quotaErr, { uiLang: "ko" }), /일일 무료 번역 한도/);
+  assert.match(formatTranslationError(quotaErr, { uiLang: "en" }), /daily free quota/i);
+
+  const sourceFiles = [
+    ...manifest.entries.web,
+    manifest.entries.server,
+    "installer/upstream.cjs",
+    "installer/manage.cjs",
+    "installer/bundle-seed.cjs",
+    "scripts/build-dist.mjs",
+    "scripts/sync-core.mjs",
+  ];
+  const throwRe = /(?:throw\s+(?:createCodedError|new\s+(?:Error|TypeError|RangeError|SyntaxError))|reject\(\s*(?:createCodedError|new\s+(?:Error|TypeError|RangeError|SyntaxError)))[\s\S]*?;/g;
+  for (const rel of sourceFiles) {
+    const content = await fs.readFile(path.join(ROOT_DIR, rel), "utf8");
+    const matches = content.match(throwRe) || [];
+    for (const stmt of matches) {
+      assert.equal(
+        /[\uAC00-\uD7A3]/.test(stmt),
+        false,
+        `Non-English internal exception detected in ${rel}: ${stmt.slice(0, 120)}`,
+      );
+    }
   }
 });

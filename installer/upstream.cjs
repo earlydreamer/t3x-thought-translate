@@ -21,6 +21,15 @@ const ALLOWED_ARCHIVE_HOSTS = new Set([
   "objects.githubusercontent.com",
 ]);
 
+function createCodedError(Ctor, code, message, extra = null) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
+  return err;
+}
+
 function getDefaultCacheDir({
   env = process.env,
   homeDir = os.homedir(),
@@ -63,15 +72,20 @@ function assertAllowedArchiveUrl(rawUrl) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl));
-  } catch {
-    throw new Error(`유효하지 않은 다운로드 URL입니다: ${rawUrl}`);
+  } catch (cause) {
+    throw createCodedError(TypeError, "ERR_INVALID_URL", `Invalid download URL: ${rawUrl}`, {
+      cause,
+    });
   }
   if (
     parsed.protocol !== "https:" ||
     !ALLOWED_ARCHIVE_HOSTS.has(parsed.hostname.toLowerCase())
   ) {
-    throw new Error(
-      `허용되지 않은 업스트림 다운로드 호스트입니다: ${parsed.hostname}`,
+    throw createCodedError(
+      RangeError,
+      "ERR_UPSTREAM_DISALLOWED_HOST",
+      `Disallowed upstream archive host or scheme: ${parsed.protocol}//${parsed.hostname}`,
+      { host: parsed.hostname },
     );
   }
 }
@@ -89,8 +103,10 @@ async function readBoundedBuffer(res, maxBytes = MAX_UPSTREAM_ZIP_BYTES) {
           total += value.byteLength;
           if (total > maxBytes) {
             await reader.cancel().catch(() => {});
-            throw new Error(
-              `업스트림 아카이브 크기가 허용 상한(${maxBytes} B)을 초과했습니다.`,
+            throw createCodedError(
+              RangeError,
+              "ERR_UPSTREAM_ARCHIVE_TOO_LARGE",
+              `Upstream archive size exceeded limit (${maxBytes} bytes).`,
             );
           }
           chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
@@ -108,13 +124,17 @@ async function readBoundedBuffer(res, maxBytes = MAX_UPSTREAM_ZIP_BYTES) {
 
   const bytes = Buffer.from(await res.arrayBuffer());
   if (bytes.length > maxBytes) {
-    throw new Error(
-      `업스트림 아카이브 크기가 허용 상한(${maxBytes} B)을 초과했습니다.`,
+    throw createCodedError(
+      RangeError,
+      "ERR_UPSTREAM_ARCHIVE_TOO_LARGE",
+      `Upstream archive size exceeded limit (${maxBytes} bytes).`,
     );
   }
   return bytes;
 }
 
+// Security: inspect ZIP Central Directory before extraction to block Zip Slip traversal,
+// Unix symlinks, and zip-bomb resource exhaustion (압축 해제 전 경로 순회·심볼릭 링크·용량 폭탄 차단).
 function validateZipArchiveBuffer(
   buf,
   {
@@ -123,7 +143,7 @@ function validateZipArchiveBuffer(
   } = {},
 ) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
-    throw new Error("유효한 ZIP 아카이브가 아닙니다.");
+    throw createCodedError(SyntaxError, "ERR_ZIP_INVALID", "Invalid ZIP archive buffer.");
   }
 
   const minOffset = Math.max(0, buf.length - 65_557);
@@ -138,7 +158,11 @@ function validateZipArchiveBuffer(
     }
   }
   if (eocdOffset < 0) {
-    throw new Error("ZIP End-of-Central-Directory 헤더를 찾을 수 없습니다.");
+    throw createCodedError(
+      SyntaxError,
+      "ERR_ZIP_INVALID",
+      "ZIP End-of-Central-Directory header not found.",
+    );
   }
 
   const totalEntries = buf.readUInt16LE(eocdOffset + 10);
@@ -150,15 +174,25 @@ function validateZipArchiveBuffer(
     cdSize === 0xffffffff ||
     cdOffset === 0xffffffff
   ) {
-    throw new Error("ZIP64 확장 아카이브는 지원되지 않습니다.");
+    throw createCodedError(
+      RangeError,
+      "ERR_ZIP_UNSUPPORTED_ZIP64",
+      "ZIP64 extended archives are unsupported.",
+    );
   }
   if (totalEntries > maxEntries) {
-    throw new Error(
-      `ZIP 엔트리 수가 허용 상한(${maxEntries})을 초과했습니다: ${totalEntries}`,
+    throw createCodedError(
+      RangeError,
+      "ERR_ZIP_TOO_MANY_ENTRIES",
+      `ZIP entry count exceeded limit (${maxEntries}): ${totalEntries}`,
     );
   }
   if (cdOffset + cdSize > eocdOffset) {
-    throw new Error("ZIP Central Directory 범위가 손상되었습니다.");
+    throw createCodedError(
+      SyntaxError,
+      "ERR_ZIP_INVALID",
+      "ZIP Central Directory range is corrupted.",
+    );
   }
 
   let ptr = cdOffset;
@@ -168,7 +202,11 @@ function validateZipArchiveBuffer(
 
   while (ptr < cdEnd) {
     if (ptr + 46 > cdEnd || buf.readUInt32LE(ptr) !== 0x02014b50) {
-      throw new Error("ZIP Central Directory 엔트리가 손상되었습니다.");
+      throw createCodedError(
+        SyntaxError,
+        "ERR_ZIP_INVALID",
+        "ZIP Central Directory entry is corrupted.",
+      );
     }
     const versionMadeBy = buf.readUInt16LE(ptr + 4);
     const flags = buf.readUInt16LE(ptr + 8);
@@ -180,7 +218,11 @@ function validateZipArchiveBuffer(
 
     const nextPtr = ptr + 46 + nameLen + extraLen + commentLen;
     if (nextPtr > cdEnd) {
-      throw new Error("ZIP 엔트리 길이가 범위를 벗어났습니다.");
+      throw createCodedError(
+        SyntaxError,
+        "ERR_ZIP_INVALID",
+        "ZIP entry length exceeds Central Directory bounds.",
+      );
     }
 
     const entryName = buf.toString(
@@ -196,36 +238,58 @@ function validateZipArchiveBuffer(
       /^[A-Za-z]:/.test(entryName) ||
       entryName.split(/[\\/]+/).some((seg) => seg === "..")
     ) {
-      throw new Error(`안전하지 않은 ZIP 경로가 감지되었습니다: ${entryName}`);
+      throw createCodedError(
+        RangeError,
+        "ERR_ZIP_PATH_TRAVERSAL",
+        `Unsafe ZIP entry path detected: ${entryName}`,
+        { entryName },
+      );
     }
 
     const hostOs = versionMadeBy >> 8;
     const unixType = (externalAttr >>> 16) & 0o170000;
     if (hostOs === 3 && unixType === 0o120000) {
-      throw new Error(`심볼릭 링크가 포함된 ZIP 엔트리는 허용되지 않습니다: ${entryName}`);
+      throw createCodedError(
+        RangeError,
+        "ERR_ZIP_SYMLINK_FORBIDDEN",
+        `ZIP entry contains forbidden symlink: ${entryName}`,
+        { entryName },
+      );
     }
 
     totalUncompressed += uncompSize;
     if (totalUncompressed > maxUncompressedBytes) {
-      throw new Error(
-        `ZIP 압축 해제 총 크기가 허용 상한(${maxUncompressedBytes} B)을 초과했습니다.`,
+      throw createCodedError(
+        RangeError,
+        "ERR_ZIP_UNCOMPRESSED_TOO_LARGE",
+        `ZIP uncompressed size exceeded limit (${maxUncompressedBytes} bytes).`,
       );
     }
 
     count += 1;
     if (count > maxEntries) {
-      throw new Error(`ZIP 엔트리 수가 허용 상한(${maxEntries})을 초과했습니다.`);
+      throw createCodedError(
+        RangeError,
+        "ERR_ZIP_TOO_MANY_ENTRIES",
+        `ZIP entry count exceeded limit (${maxEntries}).`,
+      );
     }
     ptr = nextPtr;
   }
 
   if (count !== totalEntries) {
-    throw new Error("ZIP 엔트리 수가 헤더 선언과 일치하지 않습니다.");
+    throw createCodedError(
+      SyntaxError,
+      "ERR_ZIP_INVALID",
+      "ZIP entry count does not match header declaration.",
+    );
   }
 
   return { entries: count, totalUncompressedBytes: totalUncompressed };
 }
 
+// Security: fail closed when latest tag lookup fails instead of silently falling back to a mutable branch
+// (최신 태그 조회 실패 시 가변 브랜치로 조용히 폴백하지 않고 명시 오류 반환).
 async function resolveUpstreamRef({
   repo = UPSTREAM_REPO,
   ref = null,
@@ -234,15 +298,22 @@ async function resolveUpstreamRef({
   if (ref) {
     const trimmed = String(ref).trim();
     if (!REF_RE.test(trimmed)) {
-      throw new Error(
-        `유효하지 않은 업스트림 태그/브랜치 이름입니다: ${trimmed}`,
+      throw createCodedError(
+        RangeError,
+        "ERR_UPSTREAM_INVALID_REF",
+        `Invalid upstream tag or branch name: ${trimmed}`,
+        { ref: trimmed },
       );
     }
     return { ref: trimmed, kind: classifyRef(trimmed) };
   }
 
   if (typeof fetchImpl !== "function") {
-    throw new Error("Node.js fetch API가 필요합니다.");
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_FETCH_UNAVAILABLE",
+      "Node.js fetch API is required.",
+    );
   }
 
   // 1. Prefer github.com/releases/latest redirect (does not consume GitHub API rate limit).
@@ -282,8 +353,10 @@ async function resolveUpstreamRef({
     // Throw explicit resolution failure below instead of mutably pulling an arbitrary branch.
   }
 
-  throw new Error(
-    "최신 릴리즈 태그를 확인하지 못했습니다. --upstream-ref <태그> 옵션으로 버전을 지정해 주세요.",
+  throw createCodedError(
+    Error,
+    "ERR_UPSTREAM_TAG_NOT_FOUND",
+    "Failed to resolve latest upstream release tag; specify --upstream-ref <tag> explicitly.",
   );
 }
 
@@ -313,8 +386,11 @@ function validateUpstreamDir(dir) {
   const pkgPath = path.join(dir, "package.json");
   const installPath = path.join(dir, "install.cjs");
   if (!fs.existsSync(pkgPath) || !fs.existsSync(installPath)) {
-    throw new Error(
-      `유효한 t3code-extensions 디렉터리가 아닙니다 (${dir}): package.json 또는 install.cjs가 없습니다.`,
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_INVALID_DIR",
+      `Invalid t3code-extensions directory (${dir}): missing package.json or install.cjs.`,
+      { dir },
     );
   }
   return JSON.parse(fs.readFileSync(pkgPath, "utf8"));
@@ -332,8 +408,10 @@ async function ensureUpstreamRepo({
 } = {}) {
   if (expectedSha256 !== null && expectedSha256 !== undefined) {
     if (!SHA256_RE.test(String(expectedSha256).trim())) {
-      throw new Error(
-        `유효하지 않은 SHA-256 해시 형식입니다: ${expectedSha256}`,
+      throw createCodedError(
+        RangeError,
+        "ERR_INVALID_SHA256",
+        `Invalid SHA-256 hex digest: ${expectedSha256}`,
       );
     }
   }
@@ -379,8 +457,11 @@ async function ensureUpstreamRepo({
     signal: AbortSignal.timeout(60_000),
   });
   if (!res.ok) {
-    throw new Error(
-      `업스트림 ${repo} (${resolvedRef.ref}) 다운로드 실패: HTTP ${res.status}`,
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_HTTP",
+      `Failed to download upstream ${repo} (${resolvedRef.ref}): HTTP ${res.status}`,
+      { status: res.status, repo, ref: resolvedRef.ref },
     );
   }
   assertAllowedArchiveUrl(res.url);
@@ -389,8 +470,11 @@ async function ensureUpstreamRepo({
   if (expectedSha256) {
     const actualSha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     if (actualSha256.toLowerCase() !== String(expectedSha256).trim().toLowerCase()) {
-      throw new Error(
-        `업스트림 ${repo} (${resolvedRef.ref}) SHA-256 무결성 검증에 실패했습니다 (expected ${expectedSha256}, actual ${actualSha256}).`,
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_SHA256_MISMATCH",
+        `Upstream ${repo} (${resolvedRef.ref}) SHA-256 verification failed (expected ${expectedSha256}, actual ${actualSha256}).`,
+        { expectedSha256, actualSha256, repo, ref: resolvedRef.ref },
       );
     }
   }
