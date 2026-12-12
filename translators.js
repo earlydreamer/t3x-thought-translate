@@ -173,11 +173,16 @@ function looksLikeTargetLang(text, targetLang) {
 
 // `bergamot.js`와 `translators.js`는 같은 new Function 스코프에서 합쳐지므로
 // 이 함수들을 양쪽에서 함께 쓸 수 있다.
-function countScriptCharacters(text) {
-  const clean = String(text ?? "")
+function stripNonProseForLangDetect(text) {
+  return String(text ?? "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\bXCODE\d+X\b/gi, " ");
+}
+
+function countScriptCharacters(text) {
+  const clean = stripNonProseForLangDetect(text);
   const counts = {
     latin: 0,
     hangul: 0,
@@ -213,15 +218,89 @@ function countScriptCharacters(text) {
       counts.telugu += 1;
     } else if (c >= 0x0e00 && c <= 0x0e7f) {
       counts.thai += 1;
-    } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+    } else if (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 0x00c0 && c <= 0x024f && c !== 0x00d7 && c !== 0x00f7)
+    ) {
       counts.latin += 1;
     }
   }
   return counts;
 }
 
+const LATIN_LANG_STOPWORDS = Object.freeze({
+  en: new Set([
+    "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
+    "from", "not", "should", "would", "will", "can", "have", "has", "was",
+    "were", "been", "be", "it", "we", "they", "which", "need", "use",
+  ]),
+  de: new Set([
+    "der", "die", "das", "und", "ist", "nicht", "ein", "eine", "mit", "für",
+    "auf", "den", "dem", "des", "sich", "auch", "als", "werden", "wird",
+    "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss", "können",
+  ]),
+  es: new Set([
+    "el", "la", "los", "las", "que", "de", "en", "por", "para", "con", "una",
+    "uno", "como", "pero", "más", "esto", "esta", "son", "está", "del", "al",
+    "muy", "sobre", "entre", "también", "puede", "debe",
+  ]),
+  fr: new Set([
+    "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
+    "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
+    "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
+  ]),
+  it: new Set([
+    "il", "lo", "la", "gli", "che", "non", "per", "con", "una", "sono",
+    "della", "delle", "degli", "anche", "come", "più", "questo", "questa",
+    "essere", "può", "tutto", "nel", "nella", "sul", "tra", "fra", "quindi",
+  ]),
+  pt: new Set([
+    "que", "não", "para", "com", "uma", "por", "mais", "como", "mas", "dos",
+    "das", "isso", "esta", "este", "são", "está", "também", "pode", "entre",
+    "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+  ]),
+});
+
+function detectLatinSubLanguage(cleanText) {
+  const lower = String(cleanText || "").toLowerCase();
+  const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
+  if (words.length < 2) return "en";
+
+  const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  for (const w of words) {
+    for (const lang of Object.keys(pts)) {
+      if (LATIN_LANG_STOPWORDS[lang].has(w)) {
+        pts[lang] += 1;
+      }
+    }
+  }
+
+  // Distinct orthographic markers boost accuracy for European languages.
+  if (/[ßäöü]/.test(lower)) pts.de += 2;
+  if (/[ñ¿¡]/.test(lower)) pts.es += 2;
+  if (/[ãõ]/.test(lower)) pts.pt += 2;
+  if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
+  if (/[ìò]/.test(lower)) pts.it += 1.5;
+
+  let bestLang = "en";
+  let bestScore = pts.en;
+  for (const lang of ["de", "es", "fr", "it", "pt"]) {
+    if (pts[lang] > bestScore) {
+      bestLang = lang;
+      bestScore = pts[lang];
+    }
+  }
+
+  if (bestLang === "en") return "en";
+  if (bestScore >= 3 && bestScore >= pts.en + 2) return bestLang;
+  if (pts.en === 0 && bestScore >= 2) return bestLang;
+  return "en";
+}
+
 function detectTextLanguage(text) {
-  const counts = countScriptCharacters(text);
+  const clean = stripNonProseForLangDetect(text);
+  const counts = countScriptCharacters(clean);
   const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
   if (total === 0) {
     return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
@@ -230,7 +309,7 @@ function detectTextLanguage(text) {
   const scores = {
     en: ratio(counts.latin),
     ko: ratio(counts.hangul),
-    ja: ratio(counts.kana + counts.hanzi * 0.5),
+    ja: counts.kana > 0 ? ratio(counts.kana + counts.hanzi) : 0,
     zh: counts.kana === 0 ? ratio(counts.hanzi) : 0,
     ru: ratio(counts.cyrillic),
     ar: ratio(counts.arabic),
@@ -240,12 +319,14 @@ function detectTextLanguage(text) {
     te: ratio(counts.telugu),
     th: ratio(counts.thai),
   };
-  if (counts.kana >= 2) scores.ja = Math.max(scores.ja, 0.6);
   const ranked = Object.keys(scores).sort((a, b) => scores[b] - scores[a]);
-  const lang = ranked[0];
+  let lang = ranked[0];
   const confidence = scores[lang];
   const secondary = ranked[1];
   const mixed = Boolean(secondary) && scores[secondary] >= 0.15 && confidence < 0.85;
+  if (lang === "en") {
+    lang = detectLatinSubLanguage(clean);
+  }
   return {
     lang,
     total,
@@ -783,35 +864,14 @@ function createTranslationClient(
           "Offline Firefox Bergamot engine is unavailable in this runtime.",
         );
       }
-      try {
-        const translatedText = await bergamot.translate(text, settings, {
-          onStatus,
-        });
-        return {
-          translatedText,
-          usedEngine: adapter.id,
-          cached: false,
-        };
-      } catch (error) {
-        if (!String(error?.message ?? error).startsWith("BergamotUnsupportedPair:")) {
-          throw error;
-        }
-        if (typeof onStatus === "function") {
-          onStatus({
-            phase: "engine-fallback",
-            from: "bergamot",
-            to: "mymemory",
-            reason: String(error?.message ?? error),
-          });
-        }
-        const translatedText = await translateWithMyMemoryDirect(text, settings);
-        return {
-          translatedText,
-          usedEngine: "mymemory",
-          usedFallback: true,
-          cached: false,
-        };
-      }
+      const translatedText = await bergamot.translate(text, settings, {
+        onStatus,
+      });
+      return {
+        translatedText,
+        usedEngine: adapter.id,
+        cached: false,
+      };
     }
 
     const preferDirectStream =

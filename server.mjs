@@ -168,20 +168,82 @@ function extractOpenAiContent(data) {
   return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
 }
 
+const SERVER_LATIN_STOPWORDS = Object.freeze({
+  en: new Set([
+    "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
+    "from", "not", "should", "would", "will", "can", "have", "has", "was",
+    "were", "been", "be", "it", "we", "they", "which", "need", "use",
+  ]),
+  de: new Set([
+    "der", "die", "das", "und", "ist", "nicht", "ein", "eine", "mit", "für",
+    "auf", "den", "dem", "des", "sich", "auch", "als", "werden", "wird",
+    "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss", "können",
+  ]),
+  es: new Set([
+    "el", "la", "los", "las", "que", "de", "en", "por", "para", "con", "una",
+    "uno", "como", "pero", "más", "esto", "esta", "son", "está", "del", "al",
+    "muy", "sobre", "entre", "también", "puede", "debe",
+  ]),
+  fr: new Set([
+    "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
+    "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
+    "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
+  ]),
+  it: new Set([
+    "il", "lo", "la", "gli", "che", "non", "per", "con", "una", "sono",
+    "della", "delle", "degli", "anche", "come", "più", "questo", "questa",
+    "essere", "può", "tutto", "nel", "nella", "sul", "tra", "fra", "quindi",
+  ]),
+  pt: new Set([
+    "que", "não", "para", "com", "uma", "por", "mais", "como", "mas", "dos",
+    "das", "isso", "esta", "este", "são", "está", "também", "pode", "entre",
+    "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+  ]),
+});
+
+function detectLatinSubLanguageServer(cleanText) {
+  const lower = String(cleanText || "").toLowerCase();
+  const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
+  if (words.length < 2) return "en";
+  const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  for (const w of words) {
+    for (const lang of Object.keys(pts)) {
+      if (SERVER_LATIN_STOPWORDS[lang].has(w)) pts[lang] += 1;
+    }
+  }
+  if (/[ßäöü]/.test(lower)) pts.de += 2;
+  if (/[ñ¿¡]/.test(lower)) pts.es += 2;
+  if (/[ãõ]/.test(lower)) pts.pt += 2;
+  if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
+  if (/[ìò]/.test(lower)) pts.it += 1.5;
+  let bestLang = "en";
+  let bestScore = pts.en;
+  for (const lang of ["de", "es", "fr", "it", "pt"]) {
+    if (pts[lang] > bestScore) {
+      bestLang = lang;
+      bestScore = pts[lang];
+    }
+  }
+  if (bestLang === "en") return "en";
+  if (bestScore >= 3 && bestScore >= pts.en + 2) return bestLang;
+  if (pts.en === 0 && bestScore >= 2) return bestLang;
+  return "en";
+}
+
 function detectMyMemorySourceLang(text, targetLang) {
   const clean = String(text || "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
     .replace(/https?:\/\/\S+/g, " ");
   const count = (pattern) => clean.match(pattern)?.length ?? 0;
-  const latin = count(/[A-Za-z]/g);
+  const latin = count(/[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]/g);
   const hangul = count(/[\uAC00-\uD7A3\u3131-\u318E]/g);
   const kana = count(/[\u3040-\u309F\u30A0-\u30FF]/g);
   const hanzi = count(/[\u4E00-\u9FFF]/g);
   const scores = [
     ["en", latin],
     ["ko", hangul],
-    ["ja", kana + hanzi * 0.5],
+    ["ja", kana > 0 ? kana + hanzi : 0],
     ["zh", kana ? 0 : hanzi],
     ["ru", count(/[\u0400-\u04FF]/g)],
     ["ar", count(/[\u0600-\u06FF]/g)],
@@ -194,8 +256,9 @@ function detectMyMemorySourceLang(text, targetLang) {
   const total = scores.reduce((sum, [, score]) => sum + score, 0);
   if (total < 8) return "autodetect";
   scores.sort((a, b) => b[1] - a[1]);
-  const [lang, score] = scores[0];
+  const [rawLang, score] = scores[0];
   if (score / total < 0.3) return "autodetect";
+  const lang = rawLang === "en" ? detectLatinSubLanguageServer(clean) : rawLang;
   if (lang === "zh") {
     const target = String(targetLang || "").toLowerCase();
     return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";

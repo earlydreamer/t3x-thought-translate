@@ -63,7 +63,16 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
-  return String(error?.message ?? error);
+  const msg = String(error?.message ?? error);
+  if (msg.startsWith("BergamotUnsupportedPair:")) {
+    const detail = msg.replace(/^BergamotUnsupportedPair:\s*/, "");
+    return uiLabel(
+      `오프라인 모델 미지원 언어 쌍입니다. (${detail}) 폴백 엔진이나 로컬 LLM을 설정해 사용해 주세요.`,
+      `Offline Bergamot does not support this language pair. (${detail}) Configure a fallback engine or Local LLM in settings.`,
+      settings,
+    );
+  }
+  return msg;
 }
 
 function formatEngineBadge(usedEngine, usedFallback, settings) {
@@ -768,9 +777,12 @@ async function runTranslation(row, { force = false } = {}) {
       onStatus: (status) => {
         if (disposed || !row.isConnected) return;
         if (status?.phase === "downloading") {
+          const pairTag = status.pairKey
+            ? ` (${String(status.pairKey).replace("->", "→")})`
+            : "";
           state.loadingText = uiLabel(
-            `모델 받는 중 ${status.percent ?? 0}%…`,
-            `Downloading ${status.percent ?? 0}%…`,
+            `모델 받는 중${pairTag} ${status.percent ?? 0}%…`,
+            `Downloading${pairTag} ${status.percent ?? 0}%…`,
             getSettings(),
           );
           updateButtonAppearance(row, state, getSettings());
@@ -2531,8 +2543,19 @@ function formatMb(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatBergamotDescription(status, settings) {
+function formatBergamotDescription(status, settings, pivotModels = []) {
   const pairLabel = (status?.pairKey || "en->ko").replace("->", " → ");
+  const extraPivots = (pivotModels || []).filter(
+    (item) => item?.pairKey && item.pairKey !== status?.pairKey,
+  );
+  const pivotSummary =
+    extraPivots.length > 0
+      ? uiLabel(
+          ` · 캐시된 출발어 중역 모델: ${extraPivots.map((m) => m.pairKey.replace("->", "→")).join(", ")}`,
+          ` · Cached source pivot models: ${extraPivots.map((m) => m.pairKey.replace("->", "→")).join(", ")}`,
+          settings,
+        )
+      : "";
   if (status && status.supported === false) {
     return uiLabel(
       `${pairLabel} 오프라인 모델은 아직 제공되지 않습니다. 중국어 간체(zh-CN) 등 지원 언어를 선택하거나 MyMemory · 로컬 LLM을 사용해 주세요.`,
@@ -2563,14 +2586,14 @@ function formatBergamotDescription(status, settings) {
     const verPart = status.version ? `v${status.version}` : "";
     const meta = [verPart, sizePart.replace(/^ · /, "")].filter(Boolean).join(" · ");
     return uiLabel(
-      `${pairLabel} 오프라인 모델 설치됨${meta ? ` (${meta})` : ""}. 원문을 외부로 보내지 않고 로컬에서 번역합니다.`,
-      `${pairLabel} offline model installed${meta ? ` (${meta})` : ""}. Translates locally without sending text externally.`,
+      `${pairLabel} 오프라인 모델 설치됨${meta ? ` (${meta})` : ""}. 비영어 원문(한·일·중·유럽어 등 10개 언어)은 첫 번역 시 출발어→en 모델을 자동 캐시해 영어 중역으로 오프라인 번역합니다.${pivotSummary}`,
+      `${pairLabel} offline model installed${meta ? ` (${meta})` : ""}. Non-English sources (10 languages including ko/ja/zh/EU) auto-cache source→en on first use for offline English-pivot translation.${pivotSummary}`,
       settings,
     );
   }
   return uiLabel(
-    `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 jsDelivr CDN에서 Mozilla Bergamot 오프라인 모델을 내려받으며(약 48~52 MB · MPL-2.0), 이후 완전 오프라인으로 동작합니다.`,
-    `${pairLabel} model is not installed yet. Downloads once from jsDelivr CDN (Mozilla Bergamot · ~48-52 MB · MPL-2.0), then works fully offline.`,
+    `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 jsDelivr CDN에서 Mozilla Bergamot 오프라인 모델을 내려받으며(약 48~52 MB · MPL-2.0), 비영어 원문은 필요 시 출발어→en 모델을 자동 캐시해 중역합니다.${pivotSummary}`,
+    `${pairLabel} model is not installed yet. Downloads once from jsDelivr CDN (Mozilla Bergamot · ~48-52 MB · MPL-2.0); non-English sources auto-cache source→en on demand for offline pivot translation.${pivotSummary}`,
     settings,
   );
 }
@@ -2593,6 +2616,7 @@ function Settings({ ui }) {
     error: "",
   });
   const [bergamotBusy, setBergamotBusy] = React.useState(false);
+  const [bergamotPivotModels, setBergamotPivotModels] = React.useState([]);
   const [localScan, setLocalScan] = React.useState({
     loading: false,
     models: [],
@@ -2644,8 +2668,14 @@ function Settings({ ui }) {
     const mgr = translationClient.getBergamotManager?.();
     if (!mgr) return;
     try {
-      const st = await mgr.getModelStatus(settings.targetLang);
+      const [st, pivots] = await Promise.all([
+        mgr.getModelStatus(settings.targetLang),
+        typeof mgr.getInstalledPivotModels === "function"
+          ? mgr.getInstalledPivotModels()
+          : Promise.resolve([]),
+      ]);
       setBergamotStatus(st);
+      setBergamotPivotModels(pivots || []);
     } catch {
       // Ignore cache probe failure
     }
@@ -2656,26 +2686,40 @@ function Settings({ ui }) {
     const mgr = translationClient.getBergamotManager?.();
     if (!mgr) return;
     let active = true;
-    mgr
-      .getModelStatus(settings.targetLang)
-      .then((st) => {
-        if (active) setBergamotStatus(st);
+    Promise.all([
+      mgr.getModelStatus(settings.targetLang),
+      typeof mgr.getInstalledPivotModels === "function"
+        ? mgr.getInstalledPivotModels()
+        : Promise.resolve([]),
+    ])
+      .then(([st, pivots]) => {
+        if (active) {
+          setBergamotStatus(st);
+          setBergamotPivotModels(pivots || []);
+        }
       })
       .catch(() => {});
     const targetPairKey = resolveBergamotDefaultPair(settings.targetLang).pairKey;
     const unsub = mgr.subscribe((pairKey, st) => {
-      if (!active || pairKey !== targetPairKey) return;
-      setBergamotStatus((prev) => ({
-        pairKey,
-        supported: prev.supported,
-        installed: st.phase === "ready",
-        downloading: st.phase === "downloading",
-        percent: st.percent || 0,
-        downloadedBytes: st.downloadedBytes || 0,
-        totalBytes: st.totalBytes || 0,
-        version: st.version || "",
-        error: st.error || "",
-      }));
+      if (!active) return;
+      if (pairKey === targetPairKey) {
+        setBergamotStatus((prev) => ({
+          pairKey,
+          supported: prev.supported,
+          installed: st.phase === "ready",
+          downloading: st.phase === "downloading",
+          percent: st.percent || 0,
+          downloadedBytes: st.downloadedBytes || 0,
+          totalBytes: st.totalBytes || 0,
+          version: st.version || "",
+          error: st.error || "",
+        }));
+      }
+      if (pairKey.endsWith("->en") && (st.phase === "ready" || st.phase === "idle")) {
+        mgr.getInstalledPivotModels?.().then((pivots) => {
+          if (active) setBergamotPivotModels(pivots || []);
+        }).catch(() => {});
+      }
     });
     return () => {
       active = false;
@@ -2707,6 +2751,23 @@ function Settings({ ui }) {
     setBergamotBusy(true);
     try {
       await mgr.removeModelForTarget(settings.targetLang);
+      await refreshBergamotStatus();
+    } finally {
+      setBergamotBusy(false);
+    }
+  };
+
+  const handleRemovePivotModels = async () => {
+    const mgr = translationClient.getBergamotManager?.();
+    if (!mgr || typeof mgr.removeModelPair !== "function") return;
+    setBergamotBusy(true);
+    try {
+      const targetPairKey = resolveBergamotDefaultPair(settings.targetLang).pairKey;
+      for (const item of bergamotPivotModels) {
+        if (item?.pairKey && item.pairKey !== targetPairKey) {
+          await mgr.removeModelPair(item.pairKey);
+        }
+      }
       await refreshBergamotStatus();
     } finally {
       setBergamotBusy(false);
@@ -3128,10 +3189,28 @@ function Settings({ ui }) {
               "Offline model (Firefox Bergamot)",
               settings,
             ),
-            description: formatBergamotDescription(bergamotStatus, settings),
+            description: formatBergamotDescription(
+              bergamotStatus,
+              settings,
+              bergamotPivotModels,
+            ),
             control: h(
               "div",
               { className: "flex items-center gap-2" },
+              bergamotPivotModels.some(
+                (m) => m?.pairKey && m.pairKey !== bergamotStatus.pairKey,
+              )
+                ? h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: bergamotBusy || bergamotStatus.downloading,
+                      onClick: handleRemovePivotModels,
+                    },
+                    uiLabel("중역 캐시 삭제", "Clear pivot models", settings),
+                  )
+                : null,
               bergamotStatus.installed
                 ? h(
                     ui.Button,

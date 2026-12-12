@@ -65,6 +65,12 @@ const BERGAMOT_MODEL_PACKAGES = Object.freeze({
 });
 
 const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
+const BERGAMOT_MAX_WORKERS = 2;
+const BERGAMOT_PIVOT_SOURCE_LANGS = Object.freeze(
+  Object.keys(BERGAMOT_MODEL_PACKAGES)
+    .filter((k) => k.endsWith("->en"))
+    .map((k) => k.slice(0, -4)),
+);
 
 function normalizeBergamotLang(lang) {
   const raw = String(lang || "").trim();
@@ -123,6 +129,86 @@ function getBergamotModelSpec(fromLang, toLang) {
     pkgRef: `${entry.pkg}@${entry.version}`,
     postProcess: needsTwp ? "cn2twp" : "",
   };
+}
+
+function resolveBergamotRoute(fromLang, toLang) {
+  const from = normalizeBergamotLang(fromLang);
+  const to = normalizeBergamotLang(toLang);
+  if (!from || !to || from === to) {
+    return {
+      mode: "noop",
+      fromLang: from,
+      toLang: to,
+      pairKey: `${from}->${to}`,
+      steps: [],
+    };
+  }
+  const direct = getBergamotModelSpec(from, to);
+  if (direct) {
+    return {
+      mode: "direct",
+      fromLang: from,
+      toLang: to,
+      pairKey: `${from}->${to}`,
+      steps: [direct],
+    };
+  }
+  if (from !== "en" && to !== "en") {
+    const toEn = getBergamotModelSpec(from, "en");
+    const fromEn = getBergamotModelSpec("en", to);
+    if (toEn && fromEn) {
+      return {
+        mode: "pivot",
+        fromLang: from,
+        toLang: to,
+        pairKey: `${from}->en->${to}`,
+        steps: [toEn, fromEn],
+      };
+    }
+  }
+  return {
+    mode: "unsupported",
+    fromLang: from,
+    toLang: to,
+    pairKey: `${from}->${to}`,
+    steps: [],
+  };
+}
+
+function splitMixedBergamotLine(maskedLine) {
+  const line = String(maskedLine ?? "");
+  if (!line) return [];
+  const parts = [];
+  const re = /([.!?]+\s+|[。！？]+\s*)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = re.exec(line)) !== null) {
+    const end = match.index + match[0].length;
+    const raw = line.slice(lastIndex, end);
+    const trailMatch = raw.match(/(\s+)$/);
+    const sep = trailMatch ? trailMatch[1] : "";
+    const text = sep ? raw.slice(0, -sep.length) : raw;
+    if (text || sep) {
+      parts.push({ text, sep });
+    }
+    lastIndex = end;
+  }
+  if (lastIndex < line.length) {
+    parts.push({ text: line.slice(lastIndex), sep: "" });
+  }
+  return parts.length > 1 ? parts : [{ text: line, sep: "" }];
+}
+
+function detectBergamotSegmentLang(maskedText, docLang) {
+  const info = detectTextLanguage(maskedText);
+  if (info.total === 0) return "";
+  if (info.total < 6 && info.confidence < 0.7) {
+    return docLang;
+  }
+  if (info.total < 4 && info.lang === "en" && docLang && docLang !== "en") {
+    return docLang;
+  }
+  return normalizeBergamotLang(info.lang);
 }
 
 function validateBergamotManifest(manifest) {
@@ -474,19 +560,15 @@ function createBergamotManager({
   cachesImpl = typeof caches !== "undefined" ? caches : null,
   WorkerCtor = typeof Worker === "function" ? Worker : null,
   idleUnloadMs = BERGAMOT_IDLE_UNLOAD_MS,
+  maxWorkers = BERGAMOT_MAX_WORKERS,
 } = {}) {
   const memoryStore = new Map();
   const listeners = new Set();
   const activeDownloads = new Map();
   const stateByPair = new Map();
-  let worker = null;
-  let workerUrl = null;
-  let workerHasOpencc = false;
-  let loadedPairKey = "";
-  let workerInitPromise = null;
+  const workerSlots = new Map();
   let idleTimer = null;
   let nextReqId = 1;
-  const pendingReqs = new Map();
 
   function emitState(pairKey, patch) {
     const prev = stateByPair.get(pairKey) || {
@@ -951,105 +1033,164 @@ function createBergamotManager({
     }, idleUnloadMs);
   }
 
-  function unloadWorker() {
+  function unloadWorkerSlot(pairKey) {
+    const slot = workerSlots.get(pairKey);
+    if (!slot) return;
+    workerSlots.delete(pairKey);
+    if (slot.worker) {
+      try {
+        slot.worker.terminate();
+      } catch {
+        // Ignore terminate error
+      }
+      slot.worker = null;
+    }
+    if (
+      slot.workerUrl &&
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
+      try {
+        URL.revokeObjectURL(slot.workerUrl);
+      } catch {
+        // Ignore revoke error
+      }
+      slot.workerUrl = null;
+    }
+    slot.ready = false;
+    slot.initPromise = null;
+    for (const [, pending] of slot.pendingReqs) {
+      pending.reject(new Error("Bergamot worker was unloaded."));
+    }
+    slot.pendingReqs.clear();
+  }
+
+  function unloadWorker(pairKey = null) {
+    if (pairKey) {
+      unloadWorkerSlot(pairKey);
+      if (workerSlots.size === 0 && idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      return;
+    }
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;
     }
-    if (worker) {
-      try {
-        worker.terminate();
-      } catch {
-        // Ignore terminate error
-      }
-      worker = null;
+    for (const key of Array.from(workerSlots.keys())) {
+      unloadWorkerSlot(key);
     }
-    if (workerUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-      try {
-        URL.revokeObjectURL(workerUrl);
-      } catch {
-        // Ignore revoke error
-      }
-      workerUrl = null;
-    }
-    loadedPairKey = "";
-    workerHasOpencc = false;
-    workerInitPromise = null;
-    for (const [, pending] of pendingReqs) {
-      pending.reject(new Error("Bergamot worker was unloaded."));
-    }
-    pendingReqs.clear();
   }
 
-  function postWorkerRequest(msg, transferList = []) {
+  function evictLruWorkerSlot(keepPairKey) {
+    const limit = Math.max(1, Number(maxWorkers) || BERGAMOT_MAX_WORKERS);
+    while (workerSlots.size >= limit) {
+      let victimKey = null;
+      let victimTime = Infinity;
+      for (const [key, slot] of workerSlots.entries()) {
+        if (key === keepPairKey) continue;
+        const busy = Boolean(slot.initPromise) || slot.pendingReqs.size > 0;
+        const score = busy ? slot.lastUsed + 1e12 : slot.lastUsed;
+        if (score < victimTime) {
+          victimTime = score;
+          victimKey = key;
+        }
+      }
+      if (!victimKey) break;
+      unloadWorkerSlot(victimKey);
+    }
+  }
+
+  function postWorkerRequest(slot, msg, transferList = []) {
     return new Promise((resolve, reject) => {
-      if (!worker) {
+      if (!slot || !slot.worker) {
         reject(new Error("Bergamot worker is not running."));
         return;
       }
       const id = nextReqId++;
-      pendingReqs.set(id, { resolve, reject });
+      slot.pendingReqs.set(id, { resolve, reject });
       try {
-        worker.postMessage({ ...msg, id }, transferList);
+        slot.worker.postMessage({ ...msg, id }, transferList);
       } catch (err) {
-        pendingReqs.delete(id);
+        slot.pendingReqs.delete(id);
         reject(err);
       }
     });
   }
 
   async function ensureWorkerReady(bundle) {
+    const pairKey = bundle.pairKey;
     const needOpencc = Boolean(bundle.openccBytes && bundle.openccBytes.byteLength > 0);
-    while (workerInitPromise) {
-      await workerInitPromise;
-      if (worker && loadedPairKey === bundle.pairKey && (!needOpencc || workerHasOpencc)) {
+    let slot = workerSlots.get(pairKey);
+
+    while (slot && slot.initPromise) {
+      await slot.initPromise;
+      slot = workerSlots.get(pairKey);
+      if (slot && slot.ready && (!needOpencc || slot.hasOpencc)) {
+        slot.lastUsed = Date.now();
         scheduleIdleUnload();
-        return;
+        return slot;
       }
     }
-    if (worker && loadedPairKey === bundle.pairKey && (!needOpencc || workerHasOpencc)) {
+    if (slot && slot.ready && (!needOpencc || slot.hasOpencc)) {
+      slot.lastUsed = Date.now();
       scheduleIdleUnload();
-      return;
+      return slot;
+    }
+    if (slot && needOpencc && !slot.hasOpencc) {
+      unloadWorkerSlot(pairKey);
+      slot = null;
     }
 
-    workerInitPromise = (async () => {
-      if (typeof WorkerCtor !== "function") {
-        throw new Error("Web Worker is unavailable in this environment.");
-      }
-      if (worker && needOpencc && !workerHasOpencc) {
-        unloadWorker();
-      }
-      if (!worker) {
-        const glueSource = new TextDecoder().decode(bundle.glueBytes);
-        const openccSource = needOpencc
-          ? new TextDecoder().decode(bundle.openccBytes)
-          : "";
-        const workerSource = buildBergamotWorkerSource(glueSource, openccSource);
-        const blob = new Blob([workerSource], { type: "text/javascript" });
-        workerUrl = URL.createObjectURL(blob);
-        worker = new WorkerCtor(workerUrl);
-        workerHasOpencc = needOpencc;
-        worker.onmessage = (ev) => {
-          const data = ev.data || {};
-          const pending = pendingReqs.get(data.id);
-          if (!pending) return;
-          pendingReqs.delete(data.id);
-          if (data.type === "error") {
-            pending.reject(new Error(data.message || "Bergamot worker error."));
-          } else {
-            pending.resolve(data);
-          }
-        };
-        worker.onerror = (ev) => {
-          const err = new Error(ev?.message || "Bergamot worker crashed.");
-          for (const [, pending] of pendingReqs) {
-            pending.reject(err);
-          }
-          pendingReqs.clear();
-          unloadWorker();
-        };
-      }
+    if (typeof WorkerCtor !== "function") {
+      throw new Error("Web Worker is unavailable in this environment.");
+    }
 
+    evictLruWorkerSlot(pairKey);
+
+    const glueSource = new TextDecoder().decode(bundle.glueBytes);
+    const openccSource = needOpencc
+      ? new TextDecoder().decode(bundle.openccBytes)
+      : "";
+    const workerSource = buildBergamotWorkerSource(glueSource, openccSource);
+    const blob = new Blob([workerSource], { type: "text/javascript" });
+    const workerUrl = URL.createObjectURL(blob);
+    const worker = new WorkerCtor(workerUrl);
+
+    slot = {
+      pairKey,
+      worker,
+      workerUrl,
+      hasOpencc: needOpencc,
+      pendingReqs: new Map(),
+      initPromise: null,
+      ready: false,
+      lastUsed: Date.now(),
+    };
+    workerSlots.set(pairKey, slot);
+
+    worker.onmessage = (ev) => {
+      const data = ev.data || {};
+      const pending = slot.pendingReqs.get(data.id);
+      if (!pending) return;
+      slot.pendingReqs.delete(data.id);
+      if (data.type === "error") {
+        pending.reject(new Error(data.message || "Bergamot worker error."));
+      } else {
+        pending.resolve(data);
+      }
+    };
+    worker.onerror = (ev) => {
+      const err = new Error(ev?.message || "Bergamot worker crashed.");
+      for (const [, pending] of slot.pendingReqs) {
+        pending.reject(err);
+      }
+      slot.pendingReqs.clear();
+      unloadWorkerSlot(pairKey);
+    };
+
+    slot.initPromise = (async () => {
       const transferList = [];
       const wasmCopy = bundle.wasmBytes.slice().buffer;
       transferList.push(wasmCopy);
@@ -1061,6 +1202,7 @@ function createBergamotManager({
       }
 
       await postWorkerRequest(
+        slot,
         {
           type: "init",
           pairKey: bundle.pairKey,
@@ -1072,42 +1214,31 @@ function createBergamotManager({
         },
         transferList,
       );
-      loadedPairKey = bundle.pairKey;
+      slot.ready = true;
+      slot.lastUsed = Date.now();
       scheduleIdleUnload();
     })();
 
     try {
-      await workerInitPromise;
+      await slot.initPromise;
+      return slot;
+    } catch (err) {
+      unloadWorkerSlot(pairKey);
+      throw err;
     } finally {
-      workerInitPromise = null;
+      if (slot) slot.initPromise = null;
     }
   }
 
-  async function translate(text, settings, { onStatus = null } = {}) {
-    const input = String(text ?? "");
-    if (!input.trim()) return "";
-
-    const pair = resolveBergamotPair(input, settings?.targetLang || "ko");
-    if (pair.fromLang === pair.toLang) {
-      return input;
-    }
-    if (!getBergamotModelSpec(pair.fromLang, pair.toLang)) {
-      throw new Error(
-        `BergamotUnsupportedPair: 오프라인 모델은 ${pair.fromLang}->${pair.toLang} 쌍을 지원하지 않습니다.`,
-      );
-    }
-
-    const prepared = prepareBergamotSegments(input);
-    if (prepared.translatableIndices.length === 0) {
-      return input;
-    }
-
-    const bundle = await ensurePairDownloaded(pair.fromLang, pair.toLang, {
+  async function runPairBatch(fromLang, toLang, lines, { onStatus = null, step = "direct" } = {}) {
+    if (!lines || lines.length === 0) return [];
+    const bundle = await ensurePairDownloaded(fromLang, toLang, {
       onProgress: (st) => {
         if (typeof onStatus === "function") {
           onStatus({
             phase: "downloading",
-            pairKey: pair.pairKey,
+            pairKey: `${normalizeBergamotLang(fromLang)}->${normalizeBergamotLang(toLang)}`,
+            step,
             percent: st.percent,
             downloadedBytes: st.downloadedBytes,
             totalBytes: st.totalBytes,
@@ -1115,19 +1246,126 @@ function createBergamotManager({
         }
       },
     });
-
-    await ensureWorkerReady(bundle);
-    const linesToTranslate = prepared.translatableIndices.map(
-      (idx) => prepared.segments[idx].masked,
-    );
-    const res = await postWorkerRequest({
+    const slot = await ensureWorkerReady(bundle);
+    const res = await postWorkerRequest(slot, {
       type: "translate",
-      lines: linesToTranslate,
+      lines,
       postProcess: bundle.postProcess || "",
     });
+    slot.lastUsed = Date.now();
     scheduleIdleUnload();
+    return Array.isArray(res.lines) ? res.lines : [];
+  }
 
-    return reassembleBergamotSegments(prepared, res.lines || []);
+  async function translate(text, settings, { onStatus = null } = {}) {
+    const input = String(text ?? "");
+    if (!input.trim()) return "";
+
+    const toLang = normalizeBergamotLang(settings?.targetLang || "ko");
+    const prepared = prepareBergamotSegments(input);
+    if (prepared.translatableIndices.length === 0) {
+      return input;
+    }
+
+    const docLang = detectBergamotSourceLang(input, toLang);
+    const linePlans = [];
+    const pieces = [];
+
+    for (const segIdx of prepared.translatableIndices) {
+      const maskedLine = prepared.segments[segIdx].masked;
+      const lineInfo = detectTextLanguage(maskedLine);
+      const rawPieces = lineInfo.mixed
+        ? splitMixedBergamotLine(maskedLine)
+        : [{ text: maskedLine, sep: "" }];
+      const startPieceIdx = pieces.length;
+      for (const p of rawPieces) {
+        const fromLang = detectBergamotSegmentLang(p.text, docLang);
+        const route = fromLang
+          ? resolveBergamotRoute(fromLang, toLang)
+          : { mode: "noop", fromLang: "", toLang, pairKey: "", steps: [] };
+        if (route.mode === "unsupported") {
+          throw new Error(
+            `BergamotUnsupportedPair: 오프라인 모델은 ${route.fromLang}->${route.toLang} 쌍을 지원하지 않습니다. (지원 비영어 출발어: ${BERGAMOT_PIVOT_SOURCE_LANGS.join(", ")})`,
+          );
+        }
+        pieces.push({
+          text: p.text,
+          sep: p.sep,
+          route,
+          output: p.text,
+        });
+      }
+      linePlans.push({
+        start: startPieceIdx,
+        count: rawPieces.length,
+      });
+    }
+
+    const pivotBySource = new Map();
+    const directByPair = new Map();
+    const pushDirect = (fromLang, target, pieceIdx, pieceText) => {
+      const key = `${fromLang}->${target}`;
+      let group = directByPair.get(key);
+      if (!group) {
+        group = { fromLang, toLang: target, items: [] };
+        directByPair.set(key, group);
+      }
+      group.items.push({ pieceIdx, text: pieceText });
+    };
+
+    for (let i = 0; i < pieces.length; i += 1) {
+      const piece = pieces[i];
+      if (piece.route.mode === "noop") continue;
+      if (piece.route.mode === "pivot") {
+        let group = pivotBySource.get(piece.route.fromLang);
+        if (!group) {
+          group = [];
+          pivotBySource.set(piece.route.fromLang, group);
+        }
+        group.push({ pieceIdx: i, text: piece.text });
+      } else if (piece.route.mode === "direct") {
+        pushDirect(piece.route.fromLang, toLang, i, piece.text);
+      }
+    }
+
+    // Pass 1: Pivot non-English source segments to English, then merge into en->target batch.
+    for (const [srcLang, items] of pivotBySource.entries()) {
+      const enLines = await runPairBatch(
+        srcLang,
+        "en",
+        items.map((it) => it.text),
+        { onStatus, step: "pivot-source" },
+      );
+      for (let idx = 0; idx < items.length; idx += 1) {
+        const enText = enLines[idx] ?? items[idx].text;
+        pushDirect("en", toLang, items[idx].pieceIdx, enText);
+      }
+    }
+
+    // Pass 2: Execute direct translations (including pivoted English results combined with native English segments).
+    for (const group of directByPair.values()) {
+      const translated = await runPairBatch(
+        group.fromLang,
+        group.toLang,
+        group.items.map((it) => it.text),
+        { onStatus, step: "direct" },
+      );
+      for (let idx = 0; idx < group.items.length; idx += 1) {
+        const item = group.items[idx];
+        pieces[item.pieceIdx].output = translated[idx] ?? item.text;
+      }
+    }
+
+    const translatedLines = linePlans.map((plan) => {
+      let joined = "";
+      for (let k = 0; k < plan.count; k += 1) {
+        const piece = pieces[plan.start + k];
+        joined += `${piece.output}${piece.sep}`;
+      }
+      return joined;
+    });
+
+    return reassembleBergamotSegments(prepared, translatedLines);
   }
 
   async function downloadModelForTarget(targetLang, { onProgress = null } = {}) {
@@ -1135,13 +1373,15 @@ function createBergamotManager({
     return ensurePairDownloaded(pair.fromLang, pair.toLang, { onProgress });
   }
 
-  async function removeModelForTarget(targetLang) {
-    const pair = resolveBergamotDefaultPair(targetLang);
-    const spec = getBergamotModelSpec(pair.fromLang, pair.toLang);
-    const storagePairKey = spec ? spec.pairKey : pair.pairKey;
-    if (loadedPairKey === storagePairKey) {
-      unloadWorker();
-    }
+  async function removeModelPair(pairKey) {
+    const [fromRaw, toRaw] = String(pairKey || "").split("->");
+    if (!fromRaw || !toRaw) return { pairKey: String(pairKey || ""), removed: false };
+    const fromLang = normalizeBergamotLang(fromRaw);
+    const toLang = normalizeBergamotLang(toRaw);
+    const displayPairKey = `${fromLang}->${toLang}`;
+    const spec = getBergamotModelSpec(fromLang, toLang);
+    const storagePairKey = spec ? spec.pairKey : displayPairKey;
+    unloadWorker(storagePairKey);
     await deleteCachePrefix(`models/${storagePairKey}/`);
     const idlePatch = {
       phase: "idle",
@@ -1152,8 +1392,23 @@ function createBergamotManager({
       error: "",
     };
     emitState(storagePairKey, idlePatch);
-    if (pair.pairKey !== storagePairKey) emitState(pair.pairKey, idlePatch);
-    return { pairKey: pair.pairKey, removed: true };
+    if (displayPairKey !== storagePairKey) emitState(displayPairKey, idlePatch);
+    return { pairKey: displayPairKey, removed: true };
+  }
+
+  async function removeModelForTarget(targetLang) {
+    const pair = resolveBergamotDefaultPair(targetLang);
+    return removeModelPair(pair.pairKey);
+  }
+
+  async function getInstalledPivotModels() {
+    const installed = [];
+    for (const srcLang of BERGAMOT_PIVOT_SOURCE_LANGS) {
+      const pairKey = `${srcLang}->en`;
+      const st = await getModelStatus(pairKey);
+      if (st.installed) installed.push(st);
+    }
+    return installed;
   }
 
   function dispose() {
@@ -1164,8 +1419,10 @@ function createBergamotManager({
   return {
     translate,
     getModelStatus,
+    getInstalledPivotModels,
     downloadModelForTarget,
     removeModelForTarget,
+    removeModelPair,
     subscribe,
     unloadWorker,
     dispose,

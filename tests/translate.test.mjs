@@ -108,7 +108,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -1266,6 +1266,251 @@ test("bergamot offline manager assembles split parts, verifies SHA-256, translat
       URL.revokeObjectURL = prevRevokeUrl;
     }
   } finally {
+    crypto.subtle.digest = origDigest;
+  }
+});
+
+test("language detection distinguishes Latin EU languages and avoids short kana quote false positives", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(
+    utils.detectTextLanguage("Das ist ein wichtiger Test für die lokale Übersetzung.").lang,
+    "de",
+  );
+  assert.equal(
+    utils.detectTextLanguage("Esta es una prueba para la traducción local con modelos.").lang,
+    "es",
+  );
+  assert.equal(
+    utils.detectTextLanguage("Ceci est un test pour la traduction locale dans le navigateur.").lang,
+    "fr",
+  );
+  assert.equal(
+    utils.detectTextLanguage("Questo è un test per la traduzione locale con il modello.").lang,
+    "it",
+  );
+  assert.equal(
+    utils.detectTextLanguage("Isto não é apenas um teste para a tradução local.").lang,
+    "pt",
+  );
+  assert.equal(
+    utils.detectTextLanguage("This function checks the config and returns null if missing.").lang,
+    "en",
+  );
+
+  // Short Japanese quote inside Korean + technical English prose must stay Korean
+  assert.equal(
+    utils.detectTextLanguage('한국어 문장에 "本当にすごい"를 인용하고 config 값을 확인한다.').lang,
+    "ko",
+  );
+  // Pure Japanese sentence with kanji + kana stays Japanese
+  assert.equal(
+    utils.detectTextLanguage("日本語のテスト文章を確認しています。").lang,
+    "ja",
+  );
+});
+
+test("bergamot offline English-pivot routing, mixed-language segments, 2-slot worker pool, and strict no-unasked-fallback", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.resolveBergamotRoute("en", "ja").mode, "direct");
+  assert.equal(utils.resolveBergamotRoute("ko", "en").mode, "direct");
+  assert.equal(utils.resolveBergamotRoute("ko", "ja").mode, "pivot");
+  assert.equal(utils.resolveBergamotRoute("ko", "zh-TW").mode, "pivot");
+  assert.equal(utils.resolveBergamotRoute("ko", "zh-TW").steps[1].postProcess, "cn2twp");
+  assert.equal(utils.resolveBergamotRoute("ja", "ja").mode, "noop");
+  assert.equal(utils.resolveBergamotRoute("th", "ko").mode, "unsupported");
+
+  const glueBytes = new TextEncoder().encode("var Module = {};");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3, 4]);
+  const lexBytes = new Uint8Array([5, 6]);
+  const vocabBytes = new Uint8Array([7, 8]);
+
+  const sha256Hex = async (bytes) => {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const modelHash = await sha256Hex(modelBytes);
+  const lexHash = await sha256Hex(lexBytes);
+  const vocabHash = await sha256Hex(vocabBytes);
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/manifest.json")) {
+      const m = u.match(/mt-([a-z]+)-([a-z]+)@/);
+      const from = m ? m[1] : "en";
+      const to = m ? m[2] : "ja";
+      return new Response(
+        JSON.stringify({
+          v: 1,
+          from,
+          to,
+          gemmPrecision: "int8shiftAlphaAll",
+          files: {
+            model: { size: modelBytes.length, sha256: modelHash, parts: [{ path: "model.bin", size: modelBytes.length, sha256: modelHash }] },
+            lex: { size: lexBytes.length, sha256: lexHash, parts: [{ path: "lex.bin", size: lexBytes.length, sha256: lexHash }] },
+            vocab: { size: vocabBytes.length, sha256: vocabHash, parts: [{ path: "vocab.spm", size: vocabBytes.length, sha256: vocabHash }] },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+    if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("model.bin")) return new Response(modelBytes, { status: 200 });
+    if (u.endsWith("lex.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("vocab.spm")) return new Response(vocabBytes, { status: 200 });
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  let workerInits = 0;
+  let workerTerminates = 0;
+  const initPairs = [];
+  class PairAwareWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.pairKey = "";
+    }
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (msg.type === "init") {
+          workerInits += 1;
+          this.pairKey = msg.pairKey;
+          initPairs.push(msg.pairKey);
+          this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
+        } else if (msg.type === "translate") {
+          this.onmessage?.({
+            data: {
+              type: "result",
+              id: msg.id,
+              lines: msg.lines.map((line) => `[${this.pairKey}] ${line}`),
+              elapsedMs: 5,
+            },
+          });
+        }
+      });
+    }
+    terminate() {
+      workerTerminates += 1;
+    }
+  }
+
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const expectedJsBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const expectedWasmBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(
+      data instanceof ArrayBuffer ? data : data.buffer,
+      data.byteOffset || 0,
+      data.byteLength,
+    );
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
+      return expectedJsBytes.buffer;
+    }
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) {
+      return expectedWasmBytes.buffer;
+    }
+    return origDigest(alg, data);
+  };
+
+  const prevCreateUrl = URL.createObjectURL;
+  const prevRevokeUrl = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:fake-bergamot-pivot-worker";
+  URL.revokeObjectURL = () => {};
+
+  const prevGlobalFetch = globalThis.fetch;
+  let unexpectedRemoteCalls = 0;
+  globalThis.fetch = async (url) => {
+    unexpectedRemoteCalls += 1;
+    throw new Error(`Unexpected global fetch: ${url}`);
+  };
+
+  try {
+    const mgr = utils.createBergamotManager({
+      fetchImpl: mockFetch,
+      cachesImpl: null,
+      WorkerCtor: PairAwareWorker,
+      idleUnloadMs: 0,
+      maxWorkers: 2,
+    });
+    const client = utils.createTranslationClient(host, { bergamotManager: mgr });
+
+    // 1. Mixed-language document -> ja:
+    //    - Korean line -> ko->en -> en->ja
+    //    - English line -> en->ja directly
+    //    - Japanese line -> untouched (noop)
+    //    - Mixed single line (English sentence + Korean sentence) -> split and routed per sentence
+    const mixedInput = [
+      "한국어 추론 문장입니다.",
+      "This is an English sentence with `code()`.",
+      "日本語のテキストはそのまま残る。",
+      "Check the config file. 설정 파일을 확인해야 합니다.",
+    ].join("\n");
+
+    const res1 = await client.translate(mixedInput, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    });
+
+    assert.equal(res1.usedEngine, "bergamot");
+    assert.equal(res1.usedFallback, false);
+    assert.deepEqual(res1.translatedText.split("\n"), [
+      "[en->ja] [ko->en] 한국어 추론 문장입니다.",
+      "[en->ja] This is an English sentence with `code()`.",
+      "日本語のテキストはそのまま残る。",
+      "[en->ja] Check the config file. [en->ja] [ko->en] 설정 파일을 확인해야 합니다.",
+    ]);
+    assert.equal(workerInits, 2);
+    assert.deepEqual(initPairs, ["ko->en", "en->ja"]);
+    assert.equal(workerTerminates, 0);
+    assert.equal(unexpectedRemoteCalls, 0);
+
+    // 2. Second ko->ja translation reuses both worker slots with zero re-init!
+    const res2 = await client.translate("두 번째 한국어 테스트 문장입니다.", {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    });
+    assert.equal(res2.translatedText, "[en->ja] [ko->en] 두 번째 한국어 테스트 문장입니다.");
+    assert.equal(workerInits, 2);
+    assert.equal(workerTerminates, 0);
+
+    // 3. Installed pivot models list & selective cleanup
+    const pivots = await mgr.getInstalledPivotModels();
+    assert.deepEqual(
+      pivots.map((p) => p.pairKey),
+      ["ko->en"],
+    );
+    await mgr.removeModelPair("ko->en");
+    const pivotsAfter = await mgr.getInstalledPivotModels();
+    assert.deepEqual(pivotsAfter, []);
+
+    // 4. Unsupported source language (Thai -> ko) MUST throw BergamotUnsupportedPair
+    //    and NEVER silently fall back to MyMemory when fallbackEngine is "none".
+    await assert.rejects(
+      () =>
+        client.translate("สวัสดีครับ นี่คือการทดสอบภาษาไทย", {
+          engine: "bergamot",
+          fallbackEngine: "none",
+          targetLang: "ko",
+        }),
+      /BergamotUnsupportedPair:/,
+    );
+    assert.equal(unexpectedRemoteCalls, 0);
+
+    client.dispose();
+  } finally {
+    globalThis.fetch = prevGlobalFetch;
+    URL.createObjectURL = prevCreateUrl;
+    URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
   }
 });
