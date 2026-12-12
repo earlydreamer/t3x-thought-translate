@@ -221,6 +221,13 @@ function detectBergamotSegmentLang(maskedText, docLang) {
   return lang;
 }
 
+const BERGAMOT_SAFE_PART_PATH_RE = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
+const BERGAMOT_SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const BERGAMOT_GEMM_PRECISION_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const BERGAMOT_MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
+const BERGAMOT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const BERGAMOT_DOWNLOAD_TIMEOUT_MS = 60_000;
+
 function validateBergamotManifest(manifest) {
   if (!manifest || typeof manifest !== "object" || !manifest.files) {
     throw new Error("Invalid Bergamot model manifest.");
@@ -230,18 +237,46 @@ function validateBergamotManifest(manifest) {
   if (!f.model || !f.lex || !hasVocab) {
     throw new Error("Incomplete Bergamot model manifest (missing model/lex/vocab).");
   }
+  let gemmPrecision = "int8shiftAlphaAll";
+  if (manifest.gemmPrecision !== undefined && manifest.gemmPrecision !== null) {
+    const trimmed = String(manifest.gemmPrecision).trim();
+    if (!trimmed || !BERGAMOT_GEMM_PRECISION_RE.test(trimmed)) {
+      throw new Error("Invalid gemmPrecision in Bergamot manifest.");
+    }
+    gemmPrecision = trimmed;
+  }
   const fileEntries = Object.entries(f).filter(
     ([, spec]) => spec && Array.isArray(spec.parts) && spec.parts.length > 0,
   );
+  if (fileEntries.length === 0) {
+    throw new Error("Incomplete Bergamot model manifest (no file entries).");
+  }
+  for (const [fileType, spec] of fileEntries) {
+    if (!BERGAMOT_SHA256_HEX_RE.test(String(spec.sha256 || "").trim())) {
+      throw new Error(`Invalid or missing sha256 for ${fileType} in Bergamot manifest.`);
+    }
+    for (const part of spec.parts) {
+      if (
+        !part ||
+        typeof part.path !== "string" ||
+        !BERGAMOT_SAFE_PART_PATH_RE.test(part.path)
+      ) {
+        throw new Error(`Unsafe part path for ${fileType} in Bergamot manifest.`);
+      }
+      if (!BERGAMOT_SHA256_HEX_RE.test(String(part.sha256 || "").trim())) {
+        throw new Error(`Invalid or missing part sha256 for ${fileType} in Bergamot manifest.`);
+      }
+    }
+  }
   const totalBytes = fileEntries.reduce(
     (sum, [, spec]) => sum + (Number(spec.size) || 0),
     0,
   );
+  if (!Number.isFinite(totalBytes) || totalBytes < 0 || totalBytes > BERGAMOT_MAX_MANIFEST_BYTES) {
+    throw new Error("Bergamot manifest totalBytes exceeds limit.");
+  }
   return {
-    gemmPrecision:
-      typeof manifest.gemmPrecision === "string" && manifest.gemmPrecision.trim()
-        ? manifest.gemmPrecision.trim()
-        : "int8shiftAlphaAll",
+    gemmPrecision,
     fileEntries,
     totalBytes,
   };
@@ -684,49 +719,87 @@ function createBergamotManager({
     }
   }
 
-  async function fetchBytesWithProgress(url, { expectedSha256 = null, onChunk = null } = {}) {
+  async function fetchBytesWithProgress(
+    url,
+    {
+      expectedSha256 = null,
+      onChunk = null,
+      timeoutMs = BERGAMOT_DOWNLOAD_TIMEOUT_MS,
+      maxBytes = BERGAMOT_MAX_DOWNLOAD_BYTES,
+    } = {},
+  ) {
     if (typeof fetchImpl !== "function") {
       throw new Error("fetch is unavailable in this environment.");
     }
-    const res = await fetchImpl(url);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} while downloading ${url}`);
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    if (controller && timeoutMs > 0) {
+      timer = setTimeout(() => controller.abort(), timeoutMs);
     }
     let bytes;
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          chunks.push(value);
-          received += value.byteLength;
-          if (typeof onChunk === "function") {
-            try {
-              onChunk(value.byteLength, received);
-            } catch {
-              // Ignore progress callback error
+    try {
+      const fetchOpts = controller ? { signal: controller.signal } : {};
+      const res = await fetchImpl(url, fetchOpts);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} while downloading ${url}`);
+      }
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              received += value.byteLength;
+              if (received > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+              }
+              chunks.push(value);
+              if (typeof onChunk === "function") {
+                try {
+                  onChunk(value.byteLength, received);
+                } catch {
+                  // Ignore progress callback error
+                }
+              }
             }
+          }
+        } finally {
+          try {
+            reader.releaseLock?.();
+          } catch {
+            // Ignore release error
+          }
+        }
+        bytes = concatUint8Arrays(chunks);
+      } else {
+        bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength > maxBytes) {
+          throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+        }
+        if (typeof onChunk === "function") {
+          try {
+            onChunk(bytes.byteLength, bytes.byteLength);
+          } catch {
+            // Ignore progress callback error
           }
         }
       }
-      bytes = concatUint8Arrays(chunks);
-    } else {
-      bytes = new Uint8Array(await res.arrayBuffer());
-      if (typeof onChunk === "function") {
-        try {
-          onChunk(bytes.byteLength, bytes.byteLength);
-        } catch {
-          // Ignore progress callback error
-        }
-      }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
 
     if (expectedSha256) {
       const actual = await computeSha256Hex(bytes);
-      if (actual && actual.toLowerCase() !== String(expectedSha256).toLowerCase()) {
+      if (!actual) {
+        throw new Error(
+          `SHA-256 verification unavailable for ${url} (Web Crypto crypto.subtle is required).`,
+        );
+      }
+      if (actual.toLowerCase() !== String(expectedSha256).toLowerCase()) {
         throw new Error(`SHA-256 integrity check failed for ${url}`);
       }
     }
@@ -976,11 +1049,14 @@ function createBergamotManager({
           }
           const merged =
             partBuffers.length === 1 ? partBuffers[0] : concatUint8Arrays(partBuffers);
-          if (fileSpec.sha256) {
-            const actual = await computeSha256Hex(merged);
-            if (actual && actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
-              throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
-            }
+          const actual = await computeSha256Hex(merged);
+          if (!actual) {
+            throw new Error(
+              `SHA-256 verification unavailable for assembled ${fileType} (Web Crypto crypto.subtle is required).`,
+            );
+          }
+          if (actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
+            throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
           }
           await writeCacheBytes(`models/${pairKey}/${fileType}`, merged);
           files[fileType] = merged;

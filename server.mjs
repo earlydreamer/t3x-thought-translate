@@ -4,7 +4,25 @@ import path from "node:path";
 
 const MAX_CACHE_ENTRIES = 500;
 const MAX_INPUT_CHARS = 50_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const CACHE_SAVE_DEBOUNCE_MS = 500;
+
+const VALID_TARGET_LANGS = new Set([
+  "ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "it", "pt", "ru", "pl",
+  "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
+]);
+
+function isBlockedAddressHost(hostname) {
+  const h = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "0.0.0.0" || h === "::") return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  return false;
+}
 
 function assertHttpUrl(rawUrl, label = "endpointUrl") {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
@@ -18,6 +36,12 @@ function assertHttpUrl(rawUrl, label = "endpointUrl") {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`${label} must use http or https.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain credentials.`);
+  }
+  if (isBlockedAddressHost(parsed.hostname)) {
+    throw new Error(`${label} cannot target link-local or unspecified addresses.`);
   }
   return parsed.toString();
 }
@@ -297,8 +321,44 @@ function detectMyMemorySourceLang(text, targetLang) {
   return lang;
 }
 
-async function parseJsonResponse(res, providerLabel) {
+async function readBoundedText(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES) {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let text = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`${providerLabel} response exceeded ${maxBytes} bytes.`);
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // Ignore release errors
+      }
+    }
+  }
   const raw = await res.text();
+  if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+    throw new Error(`${providerLabel} response exceeded ${maxBytes} bytes.`);
+  }
+  return raw;
+}
+
+async function parseJsonResponse(res, providerLabel, maxBytes = MAX_RESPONSE_BYTES) {
+  const raw = await readBoundedText(res, providerLabel, maxBytes);
   try {
     return JSON.parse(raw);
   } catch {
@@ -382,6 +442,7 @@ export const PROVIDERS = {
     let res = await fetchImpl(endpointUrl, {
       method: "POST",
       headers,
+      redirect: "error",
       signal: AbortSignal.timeout(45_000),
       body: JSON.stringify({
         ...baseBody,
@@ -393,6 +454,7 @@ export const PROVIDERS = {
       res = await fetchImpl(endpointUrl, {
         method: "POST",
         headers,
+        redirect: "error",
         signal: AbortSignal.timeout(45_000),
         body: JSON.stringify(baseBody),
       });
@@ -434,7 +496,11 @@ export function createTranslatorService({
       try {
         const raw = await fs.readFile(cachePath, "utf8");
         const parsed = JSON.parse(raw);
-        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        const rawEntries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        const entries =
+          rawEntries.length > maxCacheEntries
+            ? rawEntries.slice(-maxCacheEntries)
+            : rawEntries;
         for (const item of entries) {
           if (
             Array.isArray(item) &&
@@ -468,16 +534,16 @@ export function createTranslatorService({
     });
 
     try {
-      await fs.mkdir(dataDir, { recursive: true });
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
       const tmpPath = `${cachePath}.tmp.${process.pid}.${Math.random()
         .toString(16)
         .slice(2, 8)}`;
       try {
-        await fs.writeFile(tmpPath, payload, "utf8");
+        await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
         await fs.rename(tmpPath, cachePath);
       } catch {
         await fs.unlink(tmpPath).catch(() => {});
-        await fs.writeFile(cachePath, payload, "utf8");
+        await fs.writeFile(cachePath, payload, { encoding: "utf8", mode: 0o600 });
       }
     } catch (error) {
       log("Failed to write translation cache:", error?.message ?? error);
@@ -553,6 +619,9 @@ export function createTranslatorService({
       typeof req.targetLang === "string" && req.targetLang.trim()
         ? req.targetLang.trim()
         : "ko";
+    if (!VALID_TARGET_LANGS.has(targetLang)) {
+      throw new Error(`Unsupported target language: ${targetLang}`);
+    }
 
     await ensureLoaded();
 
@@ -660,6 +729,7 @@ export function createTranslatorService({
           const res = await fetchImpl(probe.probeUrl, {
             method: "GET",
             headers: { Accept: "application/json" },
+            redirect: "error",
             signal: AbortSignal.timeout(2500),
           });
           if (!res.ok) {
@@ -675,8 +745,11 @@ export function createTranslatorService({
           }
           let data;
           try {
-            data = await res.json();
-          } catch {
+            data = await parseJsonResponse(res, probe.engine);
+          } catch (jsonErr) {
+            if (/exceeded \d+ bytes/i.test(String(jsonErr?.message ?? ""))) {
+              throw jsonErr;
+            }
             diagnostics.push({
               engine: probe.engine,
               probeUrl: probe.probeUrl,

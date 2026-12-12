@@ -2443,8 +2443,8 @@ function formatSingleDiagnostic(diag, settings) {
     case "http-403":
       if (target === "Ollama") {
         return uiLabel(
-          "Ollama가 브라우저 요청을 거부했습니다 (HTTP 403). OLLAMA_ORIGINS=* 설정 후 Ollama를 재시작하거나 t3x-server 백엔드가 필요합니다.",
-          "Ollama rejected the browser request (HTTP 403). Set OLLAMA_ORIGINS=* and restart Ollama, or run with t3x-server.",
+          "Ollama가 브라우저 요청을 거부했습니다 (HTTP 403). OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* 설정 후 Ollama를 재시작하거나 t3x-server 백엔드가 필요합니다.",
+          "Ollama rejected the browser request (HTTP 403). Set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama, or run with t3x-server.",
           settings,
         );
       }
@@ -2525,8 +2525,8 @@ function formatLocalScanDescription(localScan, settings) {
 
   if (localScan.via === "direct" && localScan.backendUnavailable) {
     return uiLabel(
-      "감지된 모델이 없습니다. Ollama나 LM Studio를 실행한 뒤 다시 감지하거나 아래에 직접 입력하세요. (현재 브라우저 직접 연결 모드라 Ollama는 OLLAMA_ORIGINS=*, LM Studio는 CORS 허용, 원격 서버는 HTTPS가 필요합니다.)",
-      "No models detected. Start Ollama or LM Studio and click Refresh, or enter details manually below. (In direct browser mode, Ollama needs OLLAMA_ORIGINS=*, LM Studio needs CORS enabled, and remote servers need HTTPS.)",
+      "감지된 모델이 없습니다. Ollama나 LM Studio를 실행한 뒤 다시 감지하거나 아래에 직접 입력하세요. (현재 브라우저 직접 연결 모드라 Ollama는 OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*, LM Studio는 CORS 허용, 원격 서버는 HTTPS가 필요합니다.)",
+      "No models detected. Start Ollama or LM Studio and click Refresh, or enter details manually below. (In direct browser mode, Ollama needs OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*, LM Studio needs CORS enabled, and remote servers need HTTPS.)",
       settings,
     );
   }

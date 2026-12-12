@@ -18,12 +18,15 @@ function zipDirectory(stageDir, zipPath, distDir, bundleName) {
   if (process.platform === "win32") {
     const psScript =
       `$ProgressPreference = 'SilentlyContinue'; $env:PSModulePath = "$PSHOME\\Modules"; ` +
-      `Compress-Archive -LiteralPath '${stageDir.replace(/'/g, "''")}' ` +
-      `-DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
+      `Compress-Archive -LiteralPath $env:T3X_SRC -DestinationPath $env:T3X_ZIP -Force`;
     execFileSync(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      { stdio: "inherit", windowsHide: true },
+      {
+        env: { ...process.env, T3X_SRC: stageDir, T3X_ZIP: zipPath },
+        stdio: "inherit",
+        windowsHide: true,
+      },
     );
   } else {
     execFileSync("zip", ["-qr", zipPath, bundleName], {

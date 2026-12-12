@@ -25,6 +25,10 @@ const VALID_FALLBACK_ENGINES = new Set([
   "openai-compatible",
 ]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
+const VALID_TARGET_LANGS = new Set([
+  "ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "it", "pt", "ru", "pl",
+  "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
+]);
 
 function withTimeout(promise, ms, message) {
   let timer = null;
@@ -52,7 +56,8 @@ function normalizeSettings(raw) {
     engine,
     fallbackEngine,
     targetLang:
-      typeof src.targetLang === "string" && src.targetLang.trim()
+      typeof src.targetLang === "string" &&
+      VALID_TARGET_LANGS.has(src.targetLang.trim())
         ? src.targetLang.trim()
         : DEFAULT_SETTINGS.targetLang,
     autoTranslate:
@@ -530,6 +535,18 @@ function detectMyMemorySourceLangClient(text, targetLang) {
   return toMyMemoryLangCode(lang, targetLang);
 }
 
+function isBlockedAddressHostClient(hostname) {
+  const h = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "0.0.0.0" || h === "::") return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  return false;
+}
+
 function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
     throw new Error(`${label} is required.`);
@@ -542,6 +559,12 @@ function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`${label} must use http or https.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain credentials.`);
+  }
+  if (isBlockedAddressHostClient(parsed.hostname)) {
+    throw new Error(`${label} cannot target link-local or unspecified addresses.`);
   }
   return parsed;
 }
@@ -816,7 +839,7 @@ async function translateWithOpenAiDirect(
         if (isLocalHostname(parsedUrl.hostname)) {
           throw new Error(
             `Could not reach ${parsedUrl.origin} (server offline or blocked by CORS). ` +
-              `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=*).`,
+              `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*).`,
           );
         }
         throw new Error(
@@ -840,7 +863,7 @@ async function translateWithOpenAiDirect(
   if (res.status === 403 && isLocalHostname(parsedUrl.hostname)) {
     throw new Error(
       `Local server ${parsedUrl.origin} rejected the browser request (HTTP 403). ` +
-        `For Ollama, set OLLAMA_ORIGINS=* and restart Ollama.`,
+        `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
     );
   }
   if (!res.ok) {

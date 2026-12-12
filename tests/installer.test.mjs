@@ -20,9 +20,13 @@ const {
   patchBuildModule,
 } = require("../installer/bundle-seed.cjs");
 
+const crypto = require("node:crypto");
+
 const {
   buildArchiveUrl,
   parseReleaseTagFromLocation,
+  assertAllowedArchiveUrl,
+  validateZipArchiveBuffer,
   resolveUpstreamRef,
   ensureUpstreamRepo,
 } = require("../installer/upstream.cjs");
@@ -469,8 +473,126 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
       );
       assert.match(electronFallbackOut, /\[dry-run\]/);
       assert.match(electronFallbackOut, /3775/);
+
+      const uninstallDryRunOut = execFileSync(
+        "cmd.exe",
+        ["/c", uninstallCmd, "--yes", "--dry-run"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, LOCALAPPDATA: mock.localAppData },
+        },
+      );
+      assert.match(uninstallDryRunOut, /\[dry-run\]/);
+      assert.match(uninstallDryRunOut, /t3x-thought-translate/);
     } finally {
       await mock.cleanup();
     }
+  }
+});
+
+function buildMinimalTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const dataBuf = Buffer.from(entry.data || "");
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lfh, nameBuf, dataBuf);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(entry.versionMadeBy ?? (3 << 8) | 20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt32LE(entry.uncompSize ?? dataBuf.length, 20);
+    cdh.writeUInt32LE(entry.uncompSize ?? dataBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE(entry.externalAttr ?? 0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    cdParts.push(cdh, nameBuf);
+
+    offset += 30 + nameBuf.length + dataBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test("installer security boundaries: fail-closed tag lookup, archive host/SHA-256 verification, and ZIP traversal/symlink blocking", async () => {
+  // 1. Tag lookup failure must fail closed rather than silently falling back to branch 'main'
+  await assert.rejects(
+    () =>
+      resolveUpstreamRef({
+        fetchImpl: async () => ({ status: 500, ok: false, headers: new Headers() }),
+      }),
+    /최신 릴리즈 태그/,
+  );
+
+  // 2. Archive download host validation
+  assert.doesNotThrow(() => assertAllowedArchiveUrl("https://codeload.github.com/ZiHao256/t3code-extensions/zip/refs/tags/v0.12.1"));
+  assert.throws(() => assertAllowedArchiveUrl("https://evil.example/archive.zip"), /허용되지 않은/);
+  assert.throws(() => assertAllowedArchiveUrl("http://github.com/archive.zip"), /허용되지 않은/);
+
+  // 3. ZIP entry validation blocks Zip Slip and Unix symlinks while accepting safe archives
+  const safeZip = buildMinimalTestZip([{ name: "t3code-extensions/package.json", data: "{}" }]);
+  const safeRes = validateZipArchiveBuffer(safeZip);
+  assert.equal(safeRes.entries, 1);
+
+  const slipZip = buildMinimalTestZip([{ name: "../outside.js", data: "evil" }]);
+  assert.throws(() => validateZipArchiveBuffer(slipZip), /안전하지 않은 ZIP 경로/);
+
+  const symlinkZip = buildMinimalTestZip([
+    {
+      name: "t3code-extensions/link.js",
+      data: "/etc/passwd",
+      versionMadeBy: (3 << 8) | 20,
+      externalAttr: (0o120777 << 16) >>> 0,
+    },
+  ]);
+  assert.throws(() => validateZipArchiveBuffer(symlinkZip), /심볼릭 링크/);
+
+  // 4. ensureUpstreamRepo verifies expectedSha256 and parseArgs validates --upstream-sha256 / --from-temp
+  const fakePayload = Buffer.from("ZIPBYTES");
+  const expectedSha = crypto.createHash("sha256").update(fakePayload).digest("hex");
+  const badSha = "0".repeat(64);
+  const tmpCache = await fsp.mkdtemp(path.join(os.tmpdir(), "t3x-sha-"));
+  try {
+    const fetchMock = async () => new Response(fakePayload, { status: 200 });
+    await assert.rejects(
+      () =>
+        ensureUpstreamRepo({
+          ref: "v0.12.1",
+          expectedSha256: badSha,
+          cacheDir: tmpCache,
+          fetchImpl: fetchMock,
+          extractFn: () => {},
+        }),
+      /SHA-256 무결성 검증/,
+    );
+
+    const parsed = parseArgs(["uninstall", "--from-temp", "--yes"]);
+    assert.equal(parsed.command, "uninstall");
+    assert.equal(parsed.yes, true);
+    const parsedSha = parseArgs(["install", "--upstream-sha256", expectedSha]);
+    assert.equal(parsedSha.upstreamSha256, expectedSha);
+    assert.throws(() => parseArgs(["install", "--upstream-sha256", "not-a-hash"]), /SHA-256/);
+  } finally {
+    await fsp.rm(tmpCache, { recursive: true, force: true });
   }
 });
