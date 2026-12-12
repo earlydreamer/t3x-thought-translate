@@ -2541,8 +2541,8 @@ function formatBergamotDescription(status, settings) {
     );
   }
   return uiLabel(
-    `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 Mozilla Firefox Translations CDN에서 내려받으며(약 50~68 MB · MPL-2.0), 이후 완전 오프라인으로 동작합니다.`,
-    `${pairLabel} model is not installed yet. Downloads once from Mozilla Firefox Translations CDN (~50-68 MB · MPL-2.0), then works fully offline.`,
+    `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 jsDelivr CDN에서 Mozilla Bergamot 오프라인 모델을 내려받으며(약 48~52 MB · MPL-2.0), 이후 완전 오프라인으로 동작합니다.`,
+    `${pairLabel} model is not installed yet. Downloads once from jsDelivr CDN (Mozilla Bergamot · ~48-52 MB · MPL-2.0), then works fully offline.`,
     settings,
   );
 }

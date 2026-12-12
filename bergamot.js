@@ -1,45 +1,39 @@
 // Offline deterministic local NMT engine (Firefox Bergamot WASM) for t3x-thought-translate.
 // Executed inside `new Function("host", code)` before translators.js and web.js — do NOT use import/export.
 
-const BERGAMOT_CACHE_NAME = "t3x-thought-translate-bergamot-v1";
+const BERGAMOT_CACHE_NAME = "t3x-thought-translate-bergamot-v2";
 const BERGAMOT_CACHE_ORIGIN = "https://t3x-bergamot.local";
-const BERGAMOT_GLUE_SHA256 =
-  "972fa0450146fe06f4006a2ba56e8c4834403e27873cfe47fb3ba85aa7b9b082";
-const BERGAMOT_GLUE_URLS = Object.freeze([
-  "https://cdn.jsdelivr.net/gh/mozilla-firefox/firefox@2c8de06acae0/toolkit/components/translations/bergamot-translator/bergamot-translator.js",
-  "https://raw.githubusercontent.com/mozilla-firefox/firefox/2c8de06acae0/toolkit/components/translations/bergamot-translator/bergamot-translator.js",
+const BERGAMOT_CDN_BASES = Object.freeze([
+  "https://cdn.jsdelivr.net/npm/",
+  "https://fastly.jsdelivr.net/npm/",
 ]);
-const MOZILLA_RS_WASM_URL =
-  "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-wasm/records";
-const MOZILLA_RS_MODELS_URL =
-  "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records";
-const MOZILLA_CDN_BASE =
-  "https://firefox-settings-attachments.cdn.mozilla.net/";
-const BERGAMOT_WASM_MAJOR = 3;
-const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 
-function compareSemverDesc(a, b) {
-  const pa = String(a || "0")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i += 1) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return db - da;
-  }
-  return 0;
-}
+const BERGAMOT_RUNTIME = Object.freeze({
+  pkg: "@browsermt/bergamot-translator@0.4.9",
+  jsPath: "worker/bergamot-translator-worker.js",
+  jsSha256: "748b2418418a2ffc6e70721aeb10098d8e6fb589ea156b91f4ae8bc3490d8f7a",
+  wasmPath: "worker/bergamot-translator-worker.wasm",
+  wasmSha256: "95a2b58dd6773bf1b3f345d71f9149928b9f75f4ec9c9064c0b3e42c298671b2",
+  wasmSize: 5_174_294,
+});
+
+// Mozilla Firefox Translations (MPL-2.0) models repackaged in <=8MB parts on npm/jsDelivr
+// so Chromium/Electron fetch() works cleanly with CORS and SHA-256 verification.
+const BERGAMOT_MODEL_PACKAGES = Object.freeze({
+  "en->ko": Object.freeze({ pkg: "@langle/mt-en-ko", version: "2026.1125.0" }),
+  "ko->en": Object.freeze({ pkg: "@langle/mt-ko-en", version: "2026.1210.0" }),
+  "en->ja": Object.freeze({ pkg: "@langle/mt-en-ja", version: "2026.1125.0" }),
+  "ja->en": Object.freeze({ pkg: "@langle/mt-ja-en", version: "2026.1207.0" }),
+  "en->zh": Object.freeze({ pkg: "@langle/mt-en-zh", version: "2026.1125.0" }),
+  "zh->en": Object.freeze({ pkg: "@langle/mt-zh-en", version: "2026.1207.0" }),
+});
+
+const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 
 function normalizeBergamotLang(lang) {
   const raw = String(lang || "").trim();
   const lower = raw.toLowerCase();
-  if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") {
-    return "zh-Hans";
-  }
+  if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "zh";
   if (lower === "ko" || lower.startsWith("ko-")) return "ko";
   if (lower === "ja" || lower.startsWith("ja-")) return "ja";
   if (lower === "en" || lower.startsWith("en-")) return "en";
@@ -49,7 +43,6 @@ function normalizeBergamotLang(lang) {
 function detectBergamotSourceLang(text, targetLang) {
   const target = normalizeBergamotLang(targetLang);
   if (target !== "en") {
-    // T3 Code reasoning output is overwhelmingly English when translating into CJK targets.
     return "en";
   }
   const clean = String(text || "")
@@ -76,7 +69,7 @@ function detectBergamotSourceLang(text, targetLang) {
   if (total === 0) return "en";
   if (hangul >= kana && hangul >= hanzi && hangul / total >= 0.15) return "ko";
   if (kana >= 3 && (kana + hanzi) / total >= 0.15) return "ja";
-  if (hanzi / total >= 0.15) return "zh-Hans";
+  if (hanzi / total >= 0.15) return "zh";
   return "en";
 }
 
@@ -100,79 +93,46 @@ function resolveBergamotDefaultPair(targetLang) {
   };
 }
 
-function isStableBergamotRecord(record) {
-  const ver = String(record?.version || "");
-  if (/[a-z]/i.test(ver)) return false; // Exclude alpha/beta versions like 2.0a1
-  const expr = String(record?.filter_expression || "");
-  if (/nightly|beta|default/i.test(expr)) return false;
-  return true;
-}
-
-function isAndroidOnlyFilter(expr) {
-  return /OS\s*==\s*['"]Android['"]/i.test(String(expr || ""));
-}
-
-function selectBergamotWasmRecord(records, majorVersion = BERGAMOT_WASM_MAJOR) {
-  if (!Array.isArray(records)) return null;
-  const matches = records.filter((rec) => {
-    if (rec?.name !== "bergamot-translator") return false;
-    const major = parseInt(String(rec.version || "").split(".")[0], 10);
-    return major === majorVersion && Boolean(rec?.attachment?.location);
-  });
-  matches.sort((a, b) => compareSemverDesc(a.version, b.version));
-  return matches[0] || null;
-}
-
-function selectBergamotModelRecords(records, fromLang, toLang) {
-  if (!Array.isArray(records)) return null;
+function getBergamotModelSpec(fromLang, toLang) {
   const from = normalizeBergamotLang(fromLang);
   const to = normalizeBergamotLang(toLang);
-  const groups = new Map();
+  const pairKey = `${from}->${to}`;
+  const entry = BERGAMOT_MODEL_PACKAGES[pairKey];
+  if (!entry) return null;
+  return {
+    pairKey,
+    fromLang: from,
+    toLang: to,
+    pkg: entry.pkg,
+    version: entry.version,
+    pkgRef: `${entry.pkg}@${entry.version}`,
+  };
+}
 
-  for (const rec of records) {
-    if (rec?.fromLang !== from || rec?.toLang !== to) continue;
-    if (!isStableBergamotRecord(rec)) continue;
-    if (!rec?.fileType || !rec?.attachment?.location) continue;
-    const version = String(rec.version || "");
-    const androidOnly = isAndroidOnlyFilter(rec.filter_expression);
-    const key = `${version}|${androidOnly ? "android" : "desktop"}`;
-    if (!groups.has(key)) {
-      groups.set(key, {
-        pairKey: `${from}->${to}`,
-        fromLang: from,
-        toLang: to,
-        version,
-        androidOnly,
-        files: {},
-      });
-    }
-    const group = groups.get(key);
-    if (!group.files[rec.fileType]) {
-      group.files[rec.fileType] = rec;
-    }
+function validateBergamotManifest(manifest) {
+  if (!manifest || typeof manifest !== "object" || !manifest.files) {
+    throw new Error("Invalid Bergamot model manifest.");
   }
-
-  const valid = [];
-  for (const group of groups.values()) {
-    const f = group.files;
-    const hasVocab = Boolean(f.vocab || (f.srcvocab && f.trgvocab));
-    if (!f.model || !f.lex || !hasVocab) continue;
-    const fileList = [f.model, f.lex, ...(f.vocab ? [f.vocab] : [f.srcvocab, f.trgvocab])];
-    const totalBytes = fileList.reduce(
-      (sum, r) => sum + (Number(r.attachment?.size) || 0),
-      0,
-    );
-    valid.push({ ...group, totalBytes });
+  const f = manifest.files;
+  const hasVocab = Boolean(f.vocab || (f.srcvocab && f.trgvocab));
+  if (!f.model || !f.lex || !hasVocab) {
+    throw new Error("Incomplete Bergamot model manifest (missing model/lex/vocab).");
   }
-
-  if (valid.length === 0) return null;
-
-  // Prefer desktop/general builds first, then newest SemVer within the tier.
-  valid.sort((a, b) => {
-    if (a.androidOnly !== b.androidOnly) return a.androidOnly ? 1 : -1;
-    return compareSemverDesc(a.version, b.version);
-  });
-  return valid[0];
+  const fileEntries = Object.entries(f).filter(
+    ([, spec]) => spec && Array.isArray(spec.parts) && spec.parts.length > 0,
+  );
+  const totalBytes = fileEntries.reduce(
+    (sum, [, spec]) => sum + (Number(spec.size) || 0),
+    0,
+  );
+  return {
+    gemmPrecision:
+      typeof manifest.gemmPrecision === "string" && manifest.gemmPrecision.trim()
+        ? manifest.gemmPrecision.trim()
+        : "int8shiftAlphaAll",
+    fileEntries,
+    totalBytes,
+  };
 }
 
 function protectBergamotInline(text) {
@@ -201,7 +161,6 @@ function prepareBergamotSegments(text) {
   const input = String(text ?? "");
   if (!input) return { segments: [], translatableIndices: [] };
 
-  // Split out fenced code blocks first so code fences are never translated.
   const fenceParts = input.split(/(```[\s\S]*?```)/g);
   const segments = [];
   const translatableIndices = [];
@@ -212,7 +171,6 @@ function prepareBergamotSegments(text) {
       segments.push({ kind: "raw", text: part });
       continue;
     }
-    // Preserve exact newline boundaries (\n, \n\n, etc.) line by line.
     const lineParts = part.split(/(\r?\n+)/);
     for (const lp of lineParts) {
       if (!lp) continue;
@@ -255,10 +213,22 @@ function reassembleBergamotSegments(prepared, translatedLines) {
 }
 
 function buildBergamotWorkerSource(glueSource) {
-  return [
-    String(glueSource || ""),
-    `
+  return `
 ;(function () {
+  var GEMM_FALLBACK_MAP = {
+    int8_prepare_a: "int8PrepareAFallback",
+    int8_prepare_b: "int8PrepareBFallback",
+    int8_prepare_b_from_transposed: "int8PrepareBFromTransposedFallback",
+    int8_prepare_b_from_quantized_transposed: "int8PrepareBFromQuantizedTransposedFallback",
+    int8_prepare_bias: "int8PrepareBiasFallback",
+    int8_multiply_and_add_bias: "int8MultiplyAndAddBiasFallback",
+    int8_select_columns_of_b: "int8SelectColumnsOfBFallback"
+  };
+
+  function runBergamotGlue(Module) {
+${String(glueSource || "")}
+  }
+
   var bergamot = null;
   var currentModel = null;
   var currentService = null;
@@ -279,25 +249,55 @@ function buildBergamotWorkerSource(glueSource) {
 
   function initWasm(wasmBuffer) {
     if (bergamot) return Promise.resolve(bergamot);
-    if (typeof loadBergamot !== "function") {
-      return Promise.reject(new Error("loadBergamot is not defined in worker."));
-    }
     return new Promise(function (resolve, reject) {
-      var mod = loadBergamot({
-        INITIAL_MEMORY: 41943040,
-        wasmBinary: wasmBuffer,
-        onRuntimeInitialized: function () {
-          Promise.resolve().then(function () {
-            bergamot = mod;
-            resolve(mod);
-          });
-        },
-        onAbort: function (reason) {
-          reject(new Error("Bergamot WASM aborted: " + String(reason)));
-        },
+      var settled = false;
+      var mod = {
         print: function () {},
         printErr: function () {},
-      });
+        instantiateWasm: function (info, receiveInstance) {
+          var fallback = {};
+          var keys = Object.keys(GEMM_FALLBACK_MAP);
+          for (var i = 0; i < keys.length; i += 1) {
+            (function (exportKey, asmName) {
+              fallback[exportKey] = function () {
+                return mod.asm[asmName].apply(null, arguments);
+              };
+            })(keys[i], GEMM_FALLBACK_MAP[keys[i]]);
+          }
+          var imports = Object.assign({}, info, { wasm_gemm: fallback });
+          WebAssembly.instantiate(wasmBuffer, imports)
+            .then(function (result) {
+              receiveInstance(result.instance, result.module);
+            })
+            .catch(function (err) {
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+            });
+          return {};
+        },
+        onRuntimeInitialized: function () {
+          if (settled) return;
+          settled = true;
+          bergamot = mod;
+          resolve(mod);
+        },
+        onAbort: function (reason) {
+          if (settled) return;
+          settled = true;
+          reject(new Error("Bergamot WASM aborted: " + String(reason)));
+        }
+      };
+      self.Module = mod;
+      try {
+        runBergamotGlue(mod);
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
     });
   }
 
@@ -326,10 +326,7 @@ function buildBergamotWorkerSource(glueSource) {
       vocabList.delete();
       throw new Error("Bergamot vocabulary files are missing.");
     }
-    var modelName = String(payload.modelFilename || "");
-    var precision = modelName.endsWith(".intgemm8.bin") || !modelName.endsWith(".intgemm.bin")
-      ? "int8shiftAlphaAll"
-      : "int8shiftAll";
+    var precision = payload.gemmPrecision || "int8shiftAlphaAll";
     var config = [
       "beam-size: 1",
       "normalize: 1.0",
@@ -343,11 +340,9 @@ function buildBergamotWorkerSource(glueSource) {
       "quiet: true",
       "quiet-translation: true",
       "gemm-precision: " + precision,
-      "alignment: soft",
+      "alignment: soft"
     ].join("\\n");
     currentModel = new mod.TranslationModel(
-      payload.fromLang,
-      payload.toLang,
       config,
       alloc.model,
       alloc.lex || null,
@@ -372,7 +367,7 @@ function buildBergamotWorkerSource(glueSource) {
           self.postMessage({
             type: "error",
             id: id,
-            message: String(err && err.message ? err.message : err),
+            message: String(err && err.message ? err.message : err)
           });
         });
       return;
@@ -402,13 +397,13 @@ function buildBergamotWorkerSource(glueSource) {
           type: "result",
           id: id,
           lines: out,
-          elapsedMs: Date.now() - t0,
+          elapsedMs: Date.now() - t0
         });
       } catch (err) {
         self.postMessage({
           type: "error",
           id: id,
-          message: String(err && err.message ? err.message : err),
+          message: String(err && err.message ? err.message : err)
         });
       }
       return;
@@ -419,8 +414,7 @@ function buildBergamotWorkerSource(glueSource) {
     }
   };
 })();
-`,
-  ].join("\n");
+`;
 }
 
 async function computeSha256Hex(buffer) {
@@ -433,16 +427,28 @@ async function computeSha256Hex(buffer) {
   return null;
 }
 
+function concatUint8Arrays(parts) {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
+}
+
 function createBergamotManager({
   fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
   cachesImpl = typeof caches !== "undefined" ? caches : null,
   WorkerCtor = typeof Worker === "function" ? Worker : null,
   idleUnloadMs = BERGAMOT_IDLE_UNLOAD_MS,
 } = {}) {
-  const memoryStore = new Map(); // Fallback when Cache API is unavailable (e.g. unit tests)
+  const memoryStore = new Map();
   const listeners = new Set();
   const activeDownloads = new Map();
-  let stateByPair = new Map(); // pairKey -> { phase, percent, downloadedBytes, totalBytes, version, error }
+  const stateByPair = new Map();
   let worker = null;
   let workerUrl = null;
   let loadedPairKey = "";
@@ -571,12 +577,7 @@ function createBergamotManager({
           }
         }
       }
-      bytes = new Uint8Array(received);
-      let offset = 0;
-      for (const c of chunks) {
-        bytes.set(c, offset);
-        offset += c.byteLength;
-      }
+      bytes = concatUint8Arrays(chunks);
     } else {
       bytes = new Uint8Array(await res.arrayBuffer());
       if (typeof onChunk === "function") {
@@ -597,56 +598,44 @@ function createBergamotManager({
     return bytes;
   }
 
-  async function ensureGlueBytes() {
-    const cached = await readCacheBytes("runtime/bergamot-translator.js");
-    if (cached && cached.byteLength > 0) return cached;
+  async function fetchFromMirrors(relPath, options = {}) {
     let lastError = null;
-    for (const url of BERGAMOT_GLUE_URLS) {
+    for (const base of BERGAMOT_CDN_BASES) {
       try {
-        const bytes = await fetchBytesWithProgress(url, {
-          expectedSha256: BERGAMOT_GLUE_SHA256,
-        });
-        await writeCacheBytes(
-          "runtime/bergamot-translator.js",
-          bytes,
-          "text/javascript; charset=utf-8",
-        );
-        return bytes;
+        return await fetchBytesWithProgress(`${base}${relPath}`, options);
       } catch (err) {
         lastError = err;
       }
     }
-    throw lastError || new Error("Failed to download Bergamot runtime glue.");
+    throw lastError || new Error(`Failed to download ${relPath}`);
   }
 
-  async function ensureWasmBytes(onChunk) {
-    const cached = await readCacheBytes(`runtime/bergamot-v${BERGAMOT_WASM_MAJOR}.wasm`);
-    if (cached && cached.byteLength > 0) {
-      if (typeof onChunk === "function") onChunk(cached.byteLength);
-      return cached;
+  async function ensureRuntimeFiles(onChunk) {
+    const glueKey = "runtime/bergamot-worker-0.4.9.js";
+    const wasmKey = "runtime/bergamot-worker-0.4.9.wasm";
+
+    let glueBytes = await readCacheBytes(glueKey);
+    if (!glueBytes || glueBytes.byteLength === 0) {
+      glueBytes = await fetchFromMirrors(
+        `${BERGAMOT_RUNTIME.pkg}/${BERGAMOT_RUNTIME.jsPath}`,
+        { expectedSha256: BERGAMOT_RUNTIME.jsSha256 },
+      );
+      await writeCacheBytes(glueKey, glueBytes, "text/javascript; charset=utf-8");
     }
-    const res = await fetchImpl(MOZILLA_RS_WASM_URL);
-    if (!res.ok) {
-      throw new Error(`Failed to fetch Mozilla WASM catalog (HTTP ${res.status}).`);
+
+    let wasmBytes = await readCacheBytes(wasmKey);
+    if (!wasmBytes || wasmBytes.byteLength === 0) {
+      wasmBytes = await fetchFromMirrors(
+        `${BERGAMOT_RUNTIME.pkg}/${BERGAMOT_RUNTIME.wasmPath}`,
+        {
+          expectedSha256: BERGAMOT_RUNTIME.wasmSha256,
+          onChunk: (delta) => onChunk?.(delta),
+        },
+      );
+      await writeCacheBytes(wasmKey, wasmBytes, "application/wasm");
     }
-    const payload = await res.json();
-    const rec = selectBergamotWasmRecord(payload?.data, BERGAMOT_WASM_MAJOR);
-    if (!rec) {
-      throw new Error(`Bergamot WASM v${BERGAMOT_WASM_MAJOR} record not found.`);
-    }
-    const bytes = await fetchBytesWithProgress(
-      `${MOZILLA_CDN_BASE}${rec.attachment.location}`,
-      {
-        expectedSha256: rec.attachment.hash || null,
-        onChunk: (delta) => onChunk?.(delta),
-      },
-    );
-    await writeCacheBytes(
-      `runtime/bergamot-v${BERGAMOT_WASM_MAJOR}.wasm`,
-      bytes,
-      "application/wasm",
-    );
-    return bytes;
+
+    return { glueBytes, wasmBytes };
   }
 
   async function getModelStatus(pairOrTargetLang) {
@@ -667,10 +656,8 @@ function createBergamotManager({
       };
     }
     const meta = await readPairMeta(pairKey);
-    const hasGlue = Boolean(await readCacheBytes("runtime/bergamot-translator.js"));
-    const hasWasm = Boolean(
-      await readCacheBytes(`runtime/bergamot-v${BERGAMOT_WASM_MAJOR}.wasm`),
-    );
+    const hasGlue = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.js"));
+    const hasWasm = Boolean(await readCacheBytes("runtime/bergamot-worker-0.4.9.wasm"));
     const installed = Boolean(meta && hasGlue && hasWasm);
     return {
       pairKey,
@@ -685,7 +672,13 @@ function createBergamotManager({
   }
 
   async function ensurePairDownloaded(fromLang, toLang, { onProgress = null } = {}) {
-    const pairKey = `${normalizeBergamotLang(fromLang)}->${normalizeBergamotLang(toLang)}`;
+    const spec = getBergamotModelSpec(fromLang, toLang);
+    if (!spec) {
+      throw new Error(
+        `Firefox Bergamot offline model is not available for ${normalizeBergamotLang(fromLang)}->${normalizeBergamotLang(toLang)}.`,
+      );
+    }
+    const { pairKey } = spec;
     const existing = activeDownloads.get(pairKey);
     if (existing) {
       if (typeof onProgress === "function") {
@@ -701,10 +694,8 @@ function createBergamotManager({
 
     const work = (async () => {
       const existingMeta = await readPairMeta(pairKey);
-      const cachedGlue = await readCacheBytes("runtime/bergamot-translator.js");
-      const cachedWasm = await readCacheBytes(
-        `runtime/bergamot-v${BERGAMOT_WASM_MAJOR}.wasm`,
-      );
+      const cachedGlue = await readCacheBytes("runtime/bergamot-worker-0.4.9.js");
+      const cachedWasm = await readCacheBytes("runtime/bergamot-worker-0.4.9.wasm");
       if (existingMeta && cachedGlue && cachedWasm) {
         const files = {};
         let allPresent = true;
@@ -730,7 +721,7 @@ function createBergamotManager({
             fromLang: existingMeta.fromLang,
             toLang: existingMeta.toLang,
             version: existingMeta.version,
-            modelFilename: existingMeta.modelFilename || "",
+            gemmPrecision: existingMeta.gemmPrecision || "int8shiftAlphaAll",
             totalBytes: existingMeta.totalBytes || 0,
             glueBytes: cachedGlue,
             wasmBytes: cachedWasm,
@@ -748,39 +739,27 @@ function createBergamotManager({
       });
 
       try {
-        if (typeof fetchImpl !== "function") {
-          throw new Error("fetch is unavailable in this environment.");
-        }
-        const catalogRes = await fetchImpl(MOZILLA_RS_MODELS_URL);
-        if (!catalogRes.ok) {
-          throw new Error(
-            `Failed to fetch Mozilla Translations model catalog (HTTP ${catalogRes.status}).`,
-          );
-        }
-        const catalog = await catalogRes.json();
-        const selected = selectBergamotModelRecords(catalog?.data, fromLang, toLang);
-        if (!selected) {
-          throw new Error(
-            `Firefox Bergamot offline model is not available for ${pairKey}.`,
-          );
-        }
+        const manifestBytes = await fetchFromMirrors(`${spec.pkgRef}/manifest.json`);
+        const rawManifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+        const manifest = validateBergamotManifest(rawManifest);
 
-        const fileEntries = Object.entries(selected.files);
-        const estimatedWasmBytes = cachedWasm ? 0 : 4_960_506;
-        const totalBytes = selected.totalBytes + estimatedWasmBytes;
+        const needWasm = !(cachedWasm && cachedWasm.byteLength > 0);
+        const totalBytes =
+          manifest.totalBytes + (needWasm ? BERGAMOT_RUNTIME.wasmSize : 0);
         let downloadedBytes = 0;
 
         const reportProgress = (delta) => {
           downloadedBytes += delta;
-          const pct = totalBytes > 0
-            ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
-            : 0;
+          const pct =
+            totalBytes > 0
+              ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+              : 0;
           const st = emitState(pairKey, {
             phase: "downloading",
             percent: pct,
             downloadedBytes,
             totalBytes,
-            version: selected.version,
+            version: spec.version,
             error: "",
           });
           if (typeof onProgress === "function") {
@@ -792,38 +771,46 @@ function createBergamotManager({
           }
         };
 
-        const glueBytes = await ensureGlueBytes();
-        const wasmBytes = await ensureWasmBytes((delta) => {
-          if (!cachedWasm) reportProgress(delta);
+        const { glueBytes, wasmBytes } = await ensureRuntimeFiles((delta) => {
+          if (needWasm) reportProgress(delta);
         });
 
         const files = {};
-        for (const [fileType, rec] of fileEntries) {
+        for (const [fileType, fileSpec] of manifest.fileEntries) {
           const cachedFile = await readCacheBytes(`models/${pairKey}/${fileType}`);
           if (cachedFile && cachedFile.byteLength > 0) {
             files[fileType] = cachedFile;
             reportProgress(cachedFile.byteLength);
             continue;
           }
-          const bytes = await fetchBytesWithProgress(
-            `${MOZILLA_CDN_BASE}${rec.attachment.location}`,
-            {
-              expectedSha256: rec.attachment.hash || null,
+          const partBuffers = [];
+          for (const part of fileSpec.parts) {
+            const partBytes = await fetchFromMirrors(`${spec.pkgRef}/${part.path}`, {
+              expectedSha256: part.sha256 || null,
               onChunk: (delta) => reportProgress(delta),
-            },
-          );
-          await writeCacheBytes(`models/${pairKey}/${fileType}`, bytes);
-          files[fileType] = bytes;
+            });
+            partBuffers.push(partBytes);
+          }
+          const merged =
+            partBuffers.length === 1 ? partBuffers[0] : concatUint8Arrays(partBuffers);
+          if (fileSpec.sha256) {
+            const actual = await computeSha256Hex(merged);
+            if (actual && actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
+              throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
+            }
+          }
+          await writeCacheBytes(`models/${pairKey}/${fileType}`, merged);
+          files[fileType] = merged;
         }
 
         const meta = {
           pairKey,
-          fromLang: selected.fromLang,
-          toLang: selected.toLang,
-          version: selected.version,
-          modelFilename: selected.files.model?.attachment?.filename || "",
+          fromLang: spec.fromLang,
+          toLang: spec.toLang,
+          version: spec.version,
+          gemmPrecision: manifest.gemmPrecision,
           fileTypes: Object.keys(files),
-          totalBytes: selected.totalBytes,
+          totalBytes: manifest.totalBytes,
           cachedAt: Date.now(),
         };
         await writeCacheBytes(
@@ -836,8 +823,8 @@ function createBergamotManager({
           phase: "ready",
           percent: 100,
           downloadedBytes: totalBytes,
-          totalBytes: selected.totalBytes,
-          version: selected.version,
+          totalBytes: manifest.totalBytes,
+          version: spec.version,
           error: "",
         });
         if (typeof onProgress === "function") {
@@ -850,11 +837,11 @@ function createBergamotManager({
 
         return {
           pairKey,
-          fromLang: selected.fromLang,
-          toLang: selected.toLang,
-          version: selected.version,
-          modelFilename: meta.modelFilename,
-          totalBytes: selected.totalBytes,
+          fromLang: spec.fromLang,
+          toLang: spec.toLang,
+          version: spec.version,
+          gemmPrecision: manifest.gemmPrecision,
+          totalBytes: manifest.totalBytes,
           glueBytes,
           wasmBytes,
           files,
@@ -988,7 +975,7 @@ function createBergamotManager({
           pairKey: bundle.pairKey,
           fromLang: bundle.fromLang,
           toLang: bundle.toLang,
-          modelFilename: bundle.modelFilename,
+          gemmPrecision: bundle.gemmPrecision,
           wasmBuffer: wasmCopy,
           files: filesPayload,
         },

@@ -108,7 +108,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_GLUE_SHA256, normalizeSettings, hashText, looksLikeTargetLang, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, selectBergamotModelRecords, selectBergamotWasmRecord, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, normalizeSettings, hashText, looksLikeTargetLang, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -904,7 +904,7 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
   }
 });
 
-test("bergamot model selector, code/newline protection, and worker script builder work deterministically", async () => {
+test("bergamot model catalog, code/newline protection, and worker script builder work deterministically", async () => {
   const { host } = createMockHost();
   const utils = await loadTranslatorUtils(host);
 
@@ -919,33 +919,28 @@ test("bergamot model selector, code/newline protection, and worker script builde
     "none",
   );
 
-  // Select desktop model over Android-only and ignore alpha/nightly records
-  const sampleRecords = [
-    { fromLang: "en", toLang: "ko", version: "2.0a1", fileType: "model", filter_expression: "env.channel == 'nightly'", attachment: { location: "a", size: 100 } },
-    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "model", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "m21", size: 400 } },
-    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "lex", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "l21", size: 100 } },
-    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "srcvocab", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "sv21", size: 10 } },
-    { fromLang: "en", toLang: "ko", version: "2.1", fileType: "trgvocab", filter_expression: "env.appinfo.OS == 'Android'", attachment: { location: "tv21", size: 10 } },
-    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "model", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "m20", size: 600, filename: "model.enko.intgemm8.bin" } },
-    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "lex", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "l20", size: 120 } },
-    { fromLang: "en", toLang: "ko", version: "2.0", fileType: "vocab", filter_expression: "env.appinfo.OS != 'Android'", attachment: { location: "v20", size: 20 } },
-  ];
-  const picked = utils.selectBergamotModelRecords(sampleRecords, "en", "ko");
-  assert.ok(picked);
-  assert.equal(picked.version, "2.0");
-  assert.equal(picked.androidOnly, false);
-  assert.equal(picked.totalBytes, 740);
-  assert.equal(picked.files.model.attachment.location, "m20");
+  // Model spec lookup for all 6 CJK<->EN pairs
+  const enkoSpec = utils.getBergamotModelSpec("en", "ko");
+  assert.equal(enkoSpec.pkg, "@langle/mt-en-ko");
+  assert.equal(enkoSpec.pairKey, "en->ko");
+  assert.equal(utils.getBergamotModelSpec("en", "zh-CN").pairKey, "en->zh");
+  assert.equal(utils.getBergamotModelSpec("ko", "en").pkg, "@langle/mt-ko-en");
+  assert.equal(utils.getBergamotModelSpec("en", "xx"), null);
 
-  // WASM selector matches major v3
-  const wasmPicked = utils.selectBergamotWasmRecord([
-    { name: "bergamot-translator", version: "2.0", attachment: { location: "w2" } },
-    { name: "bergamot-translator", version: "3.0", attachment: { location: "w3" } },
-    { name: "bergamot-translator", version: "4.0", attachment: { location: "w4" } },
-    { name: "fasttext-wasm", version: "3.0", attachment: { location: "ft" } },
-  ]);
-  assert.equal(wasmPicked.version, "3.0");
-  assert.equal(wasmPicked.attachment.location, "w3");
+  // Manifest validator accepts split parts & rejects incomplete manifests
+  const validated = utils.validateBergamotManifest({
+    v: 1,
+    gemmPrecision: "int8shiftAlphaAll",
+    files: {
+      model: { size: 100, parts: [{ path: "m.1" }, { path: "m.2" }] },
+      lex: { size: 20, parts: [{ path: "l.bin" }] },
+      srcvocab: { size: 5, parts: [{ path: "sv.spm" }] },
+      trgvocab: { size: 5, parts: [{ path: "tv.spm" }] },
+    },
+  });
+  assert.equal(validated.totalBytes, 130);
+  assert.equal(validated.gemmPrecision, "int8shiftAlphaAll");
+  assert.throws(() => utils.validateBergamotManifest({ files: { model: { parts: [] } } }), /Incomplete/);
 
   // Code fences, inline code, URLs, and paragraph breaks survive round-trip untouched
   const srcText = [
@@ -984,25 +979,28 @@ test("bergamot model selector, code/newline protection, and worker script builde
   // Language pair resolution
   assert.deepEqual(utils.resolveBergamotDefaultPair("zh-CN"), {
     fromLang: "en",
-    toLang: "zh-Hans",
-    pairKey: "en->zh-Hans",
+    toLang: "zh",
+    pairKey: "en->zh",
   });
   assert.equal(utils.resolveBergamotPair("안녕하세요 테스트입니다", "en").pairKey, "ko->en");
 
-  // Worker source includes loadBergamot glue and handler
-  const workerSrc = utils.buildBergamotWorkerSource("function loadBergamot(){}");
+  // Worker source includes glue wrapper and handler
+  const workerSrc = utils.buildBergamotWorkerSource("var Module = typeof Module !== 'undefined' ? Module : {};");
   assert.doesNotThrow(() => new Function(workerSrc));
 });
 
-test("bergamot offline manager caches models, reports progress, translates via worker, supports fallback, and removes models", async () => {
+test("bergamot offline manager assembles split parts, verifies SHA-256, translates via worker, supports fallback, and removes models", async () => {
   const { host } = createMockHost();
   const utils = await loadTranslatorUtils(host);
 
-  const glueBytes = new TextEncoder().encode("function loadBergamot() {}");
+  const glueBytes = new TextEncoder().encode("var Module = typeof Module !== 'undefined' ? Module : {};");
   const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-  const modelBytes = new Uint8Array([1, 2, 3, 4]);
-  const lexBytes = new Uint8Array([5, 6]);
-  const vocabBytes = new Uint8Array([7, 8]);
+  const modelPart1 = new Uint8Array([1, 2, 3]);
+  const modelPart2 = new Uint8Array([4, 5]);
+  const modelMerged = new Uint8Array([1, 2, 3, 4, 5]);
+  const lexBytes = new Uint8Array([6, 7]);
+  const srcVocabBytes = new Uint8Array([8, 9]);
+  const trgVocabBytes = new Uint8Array([10, 11]);
 
   const sha256Hex = async (bytes) => {
     const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -1011,56 +1009,66 @@ test("bergamot offline manager caches models, reports progress, translates via w
       .join("");
   };
 
-  // Use mock fetch that returns valid hashes (skip glue sha mismatch by stubbing crypto.subtle? No — test actual hash verification using WASM/model hashes!)
-  const wasmHash = await sha256Hex(wasmBytes);
-  const modelHash = await sha256Hex(modelBytes);
+  const part1Hash = await sha256Hex(modelPart1);
+  const part2Hash = await sha256Hex(modelPart2);
+  const mergedHash = await sha256Hex(modelMerged);
   const lexHash = await sha256Hex(lexBytes);
-  const vocabHash = await sha256Hex(vocabBytes);
+  const svHash = await sha256Hex(srcVocabBytes);
+  const tvHash = await sha256Hex(trgVocabBytes);
 
-  // Stub fetch for Remote Settings + CDN, and verify glue integrity with real matching hash or stubbed Worker
   let downloadCalls = 0;
   const mockFetch = async (url) => {
     const u = String(url);
     downloadCalls += 1;
-    if (u.includes("translations-wasm/records")) {
+    if (u.endsWith("/manifest.json")) {
       return new Response(
         JSON.stringify({
-          data: [
-            {
-              name: "bergamot-translator",
-              version: "3.0",
-              attachment: { location: "wasm/3.0.wasm", size: wasmBytes.length, hash: wasmHash },
+          v: 1,
+          from: "en",
+          to: "ko",
+          gemmPrecision: "int8shiftAlphaAll",
+          files: {
+            model: {
+              size: modelMerged.length,
+              sha256: mergedHash,
+              parts: [
+                { path: "model.bin.1", size: modelPart1.length, sha256: part1Hash },
+                { path: "model.bin.2", size: modelPart2.length, sha256: part2Hash },
+              ],
             },
-          ],
+            lex: {
+              size: lexBytes.length,
+              sha256: lexHash,
+              parts: [{ path: "lex.bin", size: lexBytes.length, sha256: lexHash }],
+            },
+            srcvocab: {
+              size: srcVocabBytes.length,
+              sha256: svHash,
+              parts: [{ path: "srcvocab.spm", size: srcVocabBytes.length, sha256: svHash }],
+            },
+            trgvocab: {
+              size: trgVocabBytes.length,
+              sha256: tvHash,
+              parts: [{ path: "trgvocab.spm", size: trgVocabBytes.length, sha256: tvHash }],
+            },
+          },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
-    if (u.includes("translations-models/records")) {
-      return new Response(
-        JSON.stringify({
-          data: [
-            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "model", attachment: { location: "m.bin", size: modelBytes.length, hash: modelHash, filename: "model.enko.intgemm8.bin" } },
-            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "lex", attachment: { location: "l.bin", size: lexBytes.length, hash: lexHash } },
-            { fromLang: "en", toLang: "ko", version: "2.0", fileType: "vocab", attachment: { location: "v.spm", size: vocabBytes.length, hash: vocabHash } },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (u.endsWith("wasm/3.0.wasm")) return new Response(wasmBytes, { status: 200 });
-    if (u.endsWith("m.bin")) return new Response(modelBytes, { status: 200 });
-    if (u.endsWith("l.bin")) return new Response(lexBytes, { status: 200 });
-    if (u.endsWith("v.spm")) return new Response(vocabBytes, { status: 200 });
-    if (u.includes("bergamot-translator.js")) {
-      // Return empty? No — SHA256 check is enforced on glue; test failure on tamper first!
-      return new Response(glueBytes, { status: 200 });
-    }
+    if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+    if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("model.bin.1")) return new Response(modelPart1, { status: 200 });
+    if (u.endsWith("model.bin.2")) return new Response(modelPart2, { status: 200 });
+    if (u.endsWith("lex.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("srcvocab.spm")) return new Response(srcVocabBytes, { status: 200 });
+    if (u.endsWith("trgvocab.spm")) return new Response(trgVocabBytes, { status: 200 });
     throw new Error(`Unexpected fetch: ${u}`);
   };
 
   let workerInits = 0;
   let workerTranslates = 0;
+  let lastInitModelByteLength = 0;
   class FakeWorker {
     constructor() {
       this.onmessage = null;
@@ -1070,6 +1078,7 @@ test("bergamot offline manager caches models, reports progress, translates via w
       queueMicrotask(() => {
         if (msg.type === "init") {
           workerInits += 1;
+          lastInitModelByteLength = msg.files?.model?.byteLength || 0;
           this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
         } else if (msg.type === "translate") {
           workerTranslates += 1;
@@ -1087,7 +1096,7 @@ test("bergamot offline manager caches models, reports progress, translates via w
     terminate() {}
   }
 
-  // 1. Tampered glue must fail SHA-256 integrity check
+  // 1. Tampered runtime glue must fail SHA-256 integrity check
   const strictMgr = utils.createBergamotManager({
     fetchImpl: mockFetch,
     cachesImpl: null,
@@ -1099,16 +1108,22 @@ test("bergamot offline manager caches models, reports progress, translates via w
     /SHA-256 integrity check failed/,
   );
 
-  // 2. With valid glue hash (stubbed digest only for glueBytes) -> full download, cache hit, translate, fallback, remove
+  // 2. With valid runtime SHA-256 -> split part assembly, cache hit, translate, fallback, remove
   const origDigest = crypto.subtle.digest.bind(crypto.subtle);
-  const expectedGlueHex = utils.BERGAMOT_GLUE_SHA256;
-  const expectedGlueBytes = Uint8Array.from(
-    expectedGlueHex.match(/../g).map((h) => parseInt(h, 16)),
-  );
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const expectedJsBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const expectedWasmBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
   crypto.subtle.digest = async (alg, data) => {
-    const view = new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer, data.byteOffset || 0, data.byteLength);
+    const view = new Uint8Array(
+      data instanceof ArrayBuffer ? data : data.buffer,
+      data.byteOffset || 0,
+      data.byteLength,
+    );
     if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
-      return expectedGlueBytes.buffer;
+      return expectedJsBytes.buffer;
+    }
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) {
+      return expectedWasmBytes.buffer;
     }
     return origDigest(alg, data);
   };
@@ -1132,24 +1147,24 @@ test("bergamot offline manager caches models, reports progress, translates via w
 
       const progressEvents = [];
       const client = utils.createTranslationClient(host, { bergamotManager: mgr });
-      const res1 = await client.translate("Hello `code()` world.", {
-        engine: "bergamot",
-        targetLang: "ko",
-      }, {
-        onStatus: (st) => progressEvents.push(st),
-      });
+      const res1 = await client.translate(
+        "Hello `code()` world.",
+        { engine: "bergamot", targetLang: "ko" },
+        { onStatus: (st) => progressEvents.push(st) },
+      );
       assert.equal(res1.translatedText, "[KO] Hello `code()` world.");
       assert.equal(res1.usedEngine, "bergamot");
       assert.equal(res1.usedFallback, false);
       assert.equal(workerInits, 1);
       assert.equal(workerTranslates, 1);
+      assert.equal(lastInitModelByteLength, modelMerged.length);
       assert.ok(progressEvents.length > 0);
 
       const statusAfter = await mgr.getModelStatus("ko");
       assert.equal(statusAfter.installed, true);
-      assert.equal(statusAfter.version, "2.0");
+      assert.equal(statusAfter.version, "2026.1125.0");
 
-      // Second translation must reuse cached model & worker without re-downloading
+      // Second translation reuses cached model & worker without extra downloads
       const callsBefore = downloadCalls;
       const res2 = await client.translate("Second offline sentence.", {
         engine: "bergamot",
@@ -1160,7 +1175,7 @@ test("bergamot offline manager caches models, reports progress, translates via w
       assert.equal(workerInits, 1);
       assert.equal(workerTranslates, 2);
 
-      // Local LLM failure -> explicit fallback to offline Bergamot works cleanly
+      // Local LLM failure -> explicit fallback to offline Bergamot
       const prevGlobalFetch = globalThis.fetch;
       globalThis.fetch = async () => {
         throw new TypeError("Local LLM offline");
@@ -1180,7 +1195,7 @@ test("bergamot offline manager caches models, reports progress, translates via w
         globalThis.fetch = prevGlobalFetch;
       }
 
-      // Remove cached model -> status flips back to not installed
+      // Remove cached model
       await mgr.removeModelForTarget("ko");
       const statusRemoved = await mgr.getModelStatus("ko");
       assert.equal(statusRemoved.installed, false);
