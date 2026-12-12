@@ -41,32 +41,33 @@ const FALLBACK_ENGINE_LABELS = {
   },
 };
 
+// Keep language selector entries in each language's native endonym (각 언어의 자국어 표기 유지).
 const TARGET_LANGS = [
-  { id: "ko", ko: "한국어 (ko)", en: "Korean (ko)" },
-  { id: "en", ko: "영어 (en)", en: "English (en)" },
-  { id: "ja", ko: "일본어 (ja)", en: "Japanese (ja)" },
-  { id: "zh-CN", ko: "중국어 간체 (zh-CN)", en: "Chinese Simplified (zh-CN)" },
-  { id: "zh-TW", ko: "중국어 번체 (zh-TW)", en: "Chinese Traditional (zh-TW)" },
-  { id: "es", ko: "스페인어 (es)", en: "Spanish (es)" },
-  { id: "fr", ko: "프랑스어 (fr)", en: "French (fr)" },
-  { id: "de", ko: "독일어 (de)", en: "German (de)" },
-  { id: "it", ko: "이탈리아어 (it)", en: "Italian (it)" },
-  { id: "pt", ko: "포르투갈어 (pt)", en: "Portuguese (pt)" },
-  { id: "ru", ko: "러시아어 (ru)", en: "Russian (ru)" },
-  { id: "pl", ko: "폴란드어 (pl)", en: "Polish (pl)" },
-  { id: "uk", ko: "우크라이나어 (uk)", en: "Ukrainian (uk)" },
-  { id: "tr", ko: "튀르키예어 (tr)", en: "Turkish (tr)" },
-  { id: "vi", ko: "베트남어 (vi)", en: "Vietnamese (vi)" },
-  { id: "th", ko: "태국어 (th)", en: "Thai (th)" },
-  { id: "id", ko: "인도네시아어 (id)", en: "Indonesian (id)" },
-  { id: "ar", ko: "아랍어 (ar)", en: "Arabic (ar)" },
-  { id: "fa", ko: "페르시아어 (fa)", en: "Persian (fa)" },
-  { id: "hi", ko: "힌디어 (hi)", en: "Hindi (hi)" },
-  { id: "bn", ko: "벵골어 (bn)", en: "Bengali (bn)" },
-  { id: "mr", ko: "마라티어 (mr)", en: "Marathi (mr)" },
-  { id: "ta", ko: "타밀어 (ta)", en: "Tamil (ta)" },
-  { id: "te", ko: "텔루구어 (te)", en: "Telugu (te)" },
-  { id: "ur", ko: "우르두어 (ur)", en: "Urdu (ur)" },
+  { id: "ko", label: "한국어 (ko)" },
+  { id: "en", label: "English (en)" },
+  { id: "ja", label: "日本語 (ja)" },
+  { id: "zh-CN", label: "简体中文 (zh-CN)" },
+  { id: "zh-TW", label: "繁體中文 (zh-TW)" },
+  { id: "es", label: "Español (es)" },
+  { id: "fr", label: "Français (fr)" },
+  { id: "de", label: "Deutsch (de)" },
+  { id: "it", label: "Italiano (it)" },
+  { id: "pt", label: "Português (pt)" },
+  { id: "ru", label: "Русский (ru)" },
+  { id: "pl", label: "Polski (pl)" },
+  { id: "uk", label: "Українська (uk)" },
+  { id: "tr", label: "Türkçe (tr)" },
+  { id: "vi", label: "Tiếng Việt (vi)" },
+  { id: "th", label: "ไทย (th)" },
+  { id: "id", label: "Bahasa Indonesia (id)" },
+  { id: "ar", label: "العربية (ar)" },
+  { id: "fa", label: "فارسی (fa)" },
+  { id: "hi", label: "हिन्दी (hi)" },
+  { id: "bn", label: "বাংলা (bn)" },
+  { id: "mr", label: "मराठी (mr)" },
+  { id: "ta", label: "தமிழ் (ta)" },
+  { id: "te", label: "తెలుగు (te)" },
+  { id: "ur", label: "اردو (ur)" },
 ];
 
 const DISPLAY_MODES = {
@@ -76,7 +77,7 @@ const DISPLAY_MODES = {
 
 const UI_LANGS = {
   auto: { ko: "자동 (T3 / 브라우저 언어)", en: "Auto (T3 / browser language)" },
-  ko: { ko: "한국어", en: "한국어 (Korean)" },
+  ko: { ko: "한국어", en: "한국어" },
   en: { ko: "English", en: "English" },
 };
 
@@ -94,6 +95,8 @@ function uiLabel(ko, en, settings) {
   return isKoreanUi(settings) ? ko : en;
 }
 
+// Presentation-layer localization: map machine-readable error codes to UI locale messages
+// (내부 영문/코드 예외를 사용자 UI 로케일 문구로 변환).
 function formatTranslationError(error, settings) {
   if (error?.code === "ALL_ENGINES_FAILED") {
     const primaryName =
@@ -103,6 +106,31 @@ function formatTranslationError(error, settings) {
     return uiLabel(
       `모든 번역 수단이 실패했습니다.\n• 기본 (${primaryName}): ${error.primaryError}\n• 폴백 (${fallbackName}): ${error.fallbackError}`,
       `All configured translation engines failed.\n• Primary (${primaryName}): ${error.primaryError}\n• Fallback (${fallbackName}): ${error.fallbackError}`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_BERGAMOT_UNSUPPORTED_PAIR") {
+    const pair =
+      error.fromLang && error.toLang
+        ? `${error.fromLang}->${error.toLang}`
+        : String(error?.message ?? "").replace(/^Unsupported language pair:\s*/, "");
+    return uiLabel(
+      `오프라인 모델 미지원 언어 쌍입니다. (${pair}) 폴백 엔진이나 로컬 LLM을 설정해 사용해 주세요.`,
+      `Offline Bergamot does not support this language pair. (${pair}) Configure a fallback engine or Local LLM in settings.`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_MYMEMORY_QUOTA_EXCEEDED") {
+    return uiLabel(
+      "MyMemory 일일 무료 번역 한도를 초과했습니다. 설정에서 로컬 LLM 또는 오프라인 Bergamot 엔진으로 전환해 주세요.",
+      "MyMemory daily free quota finished. Switch engine to Local LLM or offline Bergamot in settings.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_TIMEOUT") {
+    return uiLabel(
+      `번역 요청 시간이 초과되었습니다. (${error?.message || "timeout"})`,
+      String(error?.message || "Translation request timed out."),
       settings,
     );
   }

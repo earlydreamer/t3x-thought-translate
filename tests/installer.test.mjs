@@ -38,6 +38,7 @@ const {
   buildUninstallRegistryArgs,
   cleanupPluginServerArtifacts,
   removeWindowsInstalledApp,
+  formatCliError,
 } = require("../installer/manage.cjs");
 
 function createFakeHostRuntime() {
@@ -244,7 +245,10 @@ test("manage.cjs parses CLI args, resolves vendor-free layouts, and removes mark
   assert.equal(parsed.dryRun, true);
   assert.equal(parsed.source, "C:\\Apps\\t3code");
 
-  assert.throws(() => parseArgs(["install", "--shared", "--isolated"]), /동시에/);
+  assert.throws(
+    () => parseArgs(["install", "--shared", "--isolated"]),
+    (err) => err instanceof RangeError && err.code === "ERR_CLI_CONFLICTING_FLAGS",
+  );
 
   const devPaths = resolvePaths(ROOT_DIR);
   assert.equal(devPaths.layout, "dev");
@@ -268,7 +272,7 @@ test("manage.cjs parses CLI args, resolves vendor-free layouts, and removes mark
 
     assert.throws(
       () => removeWindowsInstalledApp(fakeAppDir, { shortcutPath: null }),
-      /확인할 수 없습니다/,
+      (err) => err instanceof Error && err.code === "ERR_INSTALLER_UNSAFE_REMOVE_TARGET",
     );
 
     await fsp.writeFile(
@@ -545,13 +549,19 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
       resolveUpstreamRef({
         fetchImpl: async () => ({ status: 500, ok: false, headers: new Headers() }),
       }),
-    /최신 릴리즈 태그/,
+    (err) => err instanceof Error && err.code === "ERR_UPSTREAM_TAG_NOT_FOUND",
   );
 
   // 2. Archive download host validation
   assert.doesNotThrow(() => assertAllowedArchiveUrl("https://codeload.github.com/ZiHao256/t3code-extensions/zip/refs/tags/v0.12.1"));
-  assert.throws(() => assertAllowedArchiveUrl("https://evil.example/archive.zip"), /허용되지 않은/);
-  assert.throws(() => assertAllowedArchiveUrl("http://github.com/archive.zip"), /허용되지 않은/);
+  assert.throws(
+    () => assertAllowedArchiveUrl("https://evil.example/archive.zip"),
+    (err) => err instanceof RangeError && err.code === "ERR_UPSTREAM_DISALLOWED_HOST",
+  );
+  assert.throws(
+    () => assertAllowedArchiveUrl("http://github.com/archive.zip"),
+    (err) => err instanceof RangeError && err.code === "ERR_UPSTREAM_DISALLOWED_HOST",
+  );
 
   // 3. ZIP entry validation blocks Zip Slip and Unix symlinks while accepting safe archives
   const safeZip = buildMinimalTestZip([{ name: "t3code-extensions/package.json", data: "{}" }]);
@@ -559,7 +569,10 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
   assert.equal(safeRes.entries, 1);
 
   const slipZip = buildMinimalTestZip([{ name: "../outside.js", data: "evil" }]);
-  assert.throws(() => validateZipArchiveBuffer(slipZip), /안전하지 않은 ZIP 경로/);
+  assert.throws(
+    () => validateZipArchiveBuffer(slipZip),
+    (err) => err instanceof RangeError && err.code === "ERR_ZIP_PATH_TRAVERSAL",
+  );
 
   const symlinkZip = buildMinimalTestZip([
     {
@@ -569,7 +582,10 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
       externalAttr: (0o120777 << 16) >>> 0,
     },
   ]);
-  assert.throws(() => validateZipArchiveBuffer(symlinkZip), /심볼릭 링크/);
+  assert.throws(
+    () => validateZipArchiveBuffer(symlinkZip),
+    (err) => err instanceof RangeError && err.code === "ERR_ZIP_SYMLINK_FORBIDDEN",
+  );
 
   // 4. ensureUpstreamRepo verifies expectedSha256 and parseArgs validates --upstream-sha256 / --from-temp
   const fakePayload = Buffer.from("ZIPBYTES");
@@ -587,7 +603,7 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
           fetchImpl: fetchMock,
           extractFn: () => {},
         }),
-      /SHA-256 무결성 검증/,
+      (err) => err instanceof Error && err.code === "ERR_UPSTREAM_SHA256_MISMATCH",
     );
 
     const parsed = parseArgs(["uninstall", "--from-temp", "--yes"]);
@@ -595,7 +611,19 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
     assert.equal(parsed.yes, true);
     const parsedSha = parseArgs(["install", "--upstream-sha256", expectedSha]);
     assert.equal(parsedSha.upstreamSha256, expectedSha);
-    assert.throws(() => parseArgs(["install", "--upstream-sha256", "not-a-hash"]), /SHA-256/);
+    assert.throws(
+      () => parseArgs(["install", "--upstream-sha256", "not-a-hash"]),
+      (err) => err instanceof RangeError && err.code === "ERR_INVALID_SHA256",
+    );
+
+    assert.match(
+      formatCliError(Object.assign(new RangeError("conflicting"), { code: "ERR_CLI_CONFLICTING_FLAGS" })),
+      /ERR_CLI_CONFLICTING_FLAGS/,
+    );
+    assert.match(
+      formatCliError(Object.assign(new RangeError("slip"), { code: "ERR_ZIP_PATH_TRAVERSAL" })),
+      /ZIP 아카이브.*ERR_ZIP_PATH_TRAVERSAL/,
+    );
   } finally {
     await fsp.rm(tmpCache, { recursive: true, force: true });
   }

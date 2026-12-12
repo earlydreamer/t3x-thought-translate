@@ -1237,6 +1237,8 @@ async function onStandaloneButtonClick(bodyEl) {
   await runStandaloneTranslate(bodyEl, { force: false });
 }
 
+// Detect standalone s1 reasoning bodies rendered outside div[data-v2-item-type="reasoning"]
+// when a turn emits pure reasoning without tool calls (도구 호출 없는 단독 s1 추론 본문 감지).
 function scanStandaloneReasoningBodies(settings) {
   if (disposed || typeof document === "undefined") return;
   const candidates = new Set();
@@ -1318,6 +1320,8 @@ function scanStandaloneReasoningBodies(settings) {
   }
 }
 
+// Synchronously hydrate from memory cache or streaming snapshot before first paint
+// to prevent raw-text flash across s1 -> reasoning row remounts (마운트 교체 시 원문 깜빡임 방지).
 function hydrateRowFromCacheOrSnapshot(row, state, settings) {
   if (
     !settings.autoTranslate ||
@@ -1370,6 +1374,8 @@ function scanReasoningRows() {
   if (disposed || typeof document === "undefined") return;
   const settings = getSettings();
 
+  // Prune detached rows and cancel any pending timers to avoid timer/reference leaks
+  // across thread switches (스레드 전환 시 분리된 DOM 행의 타이머와 참조 정리).
   for (const prevRow of [...knownRows]) {
     if (!prevRow.isConnected) {
       const prevState = bubbleStates.get(prevRow);

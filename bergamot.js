@@ -230,9 +230,22 @@ function detectBergamotSegmentLang(
   const lang = normalizeBergamotLang(info.lang);
   // Latin-script segments follow the document decision: a quoted German or Spanish
   // example line must not pull its own pivot model for an English bubble.
+  // For non-Latin documents, keep sentences that still contain meaningful doc-script
+  // text on the document's pivot language so English technical terms do not bypass
+  // source->en and leave non-Latin words untranslated (비라틴 문서 내 영문 기술용어 혼용 문장의 피벗 우회 방지).
   if (latinScriptLangSet.has(lang)) {
     const doc = normalizeBergamotLang(docLang);
-    return latinScriptLangSet.has(doc) ? doc : "en";
+    if (latinScriptLangSet.has(doc)) return doc;
+    const docScoreKey = doc === "zh-Hant" ? "zh" : doc;
+    const docScore =
+      docScoreKey && info.scores && typeof info.scores[docScoreKey] === "number"
+        ? info.scores[docScoreKey]
+        : 0;
+    const docChars = Math.round(docScore * info.total);
+    if (doc && (docScore >= 0.15 || docChars >= 4)) {
+      return doc;
+    }
+    return "en";
   }
   return lang;
 }
@@ -244,20 +257,30 @@ const BERGAMOT_MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
 const BERGAMOT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const BERGAMOT_DOWNLOAD_TIMEOUT_MS = 60_000;
 
+// Security: validate model manifest types, SHA-256 hex digests, safe relative paths, and byte caps
+// before caching or instantiating WASM binaries (모델 매니페스트 무결성·경로 순회·용량 상한 검증).
 function validateBergamotManifest(manifest) {
   if (!manifest || typeof manifest !== "object" || !manifest.files) {
-    throw new Error("Invalid Bergamot model manifest.");
+    throw createCodedError(TypeError, "ERR_BERGAMOT_INVALID_MANIFEST", "Invalid Bergamot model manifest.");
   }
   const f = manifest.files;
   const hasVocab = Boolean(f.vocab || (f.srcvocab && f.trgvocab));
   if (!f.model || !f.lex || !hasVocab) {
-    throw new Error("Incomplete Bergamot model manifest (missing model/lex/vocab).");
+    throw createCodedError(
+      RangeError,
+      "ERR_BERGAMOT_INVALID_MANIFEST",
+      "Incomplete Bergamot model manifest (missing model/lex/vocab).",
+    );
   }
   let gemmPrecision = "int8shiftAlphaAll";
   if (manifest.gemmPrecision !== undefined && manifest.gemmPrecision !== null) {
     const trimmed = String(manifest.gemmPrecision).trim();
     if (!trimmed || !BERGAMOT_GEMM_PRECISION_RE.test(trimmed)) {
-      throw new Error("Invalid gemmPrecision in Bergamot manifest.");
+      throw createCodedError(
+        RangeError,
+        "ERR_BERGAMOT_INVALID_MANIFEST",
+        "Invalid gemmPrecision in Bergamot manifest.",
+      );
     }
     gemmPrecision = trimmed;
   }
@@ -265,11 +288,19 @@ function validateBergamotManifest(manifest) {
     ([, spec]) => spec && Array.isArray(spec.parts) && spec.parts.length > 0,
   );
   if (fileEntries.length === 0) {
-    throw new Error("Incomplete Bergamot model manifest (no file entries).");
+    throw createCodedError(
+      RangeError,
+      "ERR_BERGAMOT_INVALID_MANIFEST",
+      "Incomplete Bergamot model manifest (no file entries).",
+    );
   }
   for (const [fileType, spec] of fileEntries) {
     if (!BERGAMOT_SHA256_HEX_RE.test(String(spec.sha256 || "").trim())) {
-      throw new Error(`Invalid or missing sha256 for ${fileType} in Bergamot manifest.`);
+      throw createCodedError(
+        RangeError,
+        "ERR_BERGAMOT_INVALID_MANIFEST",
+        `Invalid or missing sha256 for ${fileType} in Bergamot manifest.`,
+      );
     }
     for (const part of spec.parts) {
       if (
@@ -277,10 +308,18 @@ function validateBergamotManifest(manifest) {
         typeof part.path !== "string" ||
         !BERGAMOT_SAFE_PART_PATH_RE.test(part.path)
       ) {
-        throw new Error(`Unsafe part path for ${fileType} in Bergamot manifest.`);
+        throw createCodedError(
+          RangeError,
+          "ERR_BERGAMOT_UNSAFE_PATH",
+          `Unsafe part path for ${fileType} in Bergamot manifest.`,
+        );
       }
       if (!BERGAMOT_SHA256_HEX_RE.test(String(part.sha256 || "").trim())) {
-        throw new Error(`Invalid or missing part sha256 for ${fileType} in Bergamot manifest.`);
+        throw createCodedError(
+          RangeError,
+          "ERR_BERGAMOT_INVALID_MANIFEST",
+          `Invalid or missing part sha256 for ${fileType} in Bergamot manifest.`,
+        );
       }
     }
   }
@@ -289,7 +328,11 @@ function validateBergamotManifest(manifest) {
     0,
   );
   if (!Number.isFinite(totalBytes) || totalBytes < 0 || totalBytes > BERGAMOT_MAX_MANIFEST_BYTES) {
-    throw new Error("Bergamot manifest totalBytes exceeds limit.");
+    throw createCodedError(
+      RangeError,
+      "ERR_BERGAMOT_MANIFEST_TOO_LARGE",
+      "Bergamot manifest totalBytes exceeds limit.",
+    );
   }
   return {
     gemmPrecision,
@@ -755,7 +798,7 @@ function createBergamotManager({
     } = {},
   ) {
     if (typeof fetchImpl !== "function") {
-      throw new Error("fetch is unavailable in this environment.");
+      throw createCodedError(Error, "ERR_FETCH_UNAVAILABLE", "fetch is unavailable in this environment.");
     }
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let timer = null;
@@ -767,7 +810,12 @@ function createBergamotManager({
       const fetchOpts = controller ? { signal: controller.signal } : {};
       const res = await fetchImpl(url, fetchOpts);
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} while downloading ${url}`);
+        throw createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `HTTP ${res.status} while downloading ${url}`,
+          { status: res.status },
+        );
       }
       if (res.body && typeof res.body.getReader === "function") {
         const reader = res.body.getReader();
@@ -781,7 +829,11 @@ function createBergamotManager({
               received += value.byteLength;
               if (received > maxBytes) {
                 await reader.cancel().catch(() => {});
-                throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+                throw createCodedError(
+                  RangeError,
+                  "ERR_BERGAMOT_PAYLOAD_TOO_LARGE",
+                  `Downloaded payload exceeds limit (${maxBytes} B) for ${url}`,
+                );
               }
               chunks.push(value);
               if (typeof onChunk === "function") {
@@ -804,7 +856,11 @@ function createBergamotManager({
       } else {
         bytes = new Uint8Array(await res.arrayBuffer());
         if (bytes.byteLength > maxBytes) {
-          throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+          throw createCodedError(
+            RangeError,
+            "ERR_BERGAMOT_PAYLOAD_TOO_LARGE",
+            `Downloaded payload exceeds limit (${maxBytes} B) for ${url}`,
+          );
         }
         if (typeof onChunk === "function") {
           try {
@@ -818,15 +874,22 @@ function createBergamotManager({
       if (timer !== null) clearTimeout(timer);
     }
 
+    // Security: fail-closed SHA-256 verification before trusting CDN bytes (SHA-256 미검증 바이너리 허용 금지)
     if (expectedSha256) {
       const actual = await computeSha256Hex(bytes);
       if (!actual) {
-        throw new Error(
+        throw createCodedError(
+          Error,
+          "ERR_SHA256_UNAVAILABLE",
           `SHA-256 verification unavailable for ${url} (Web Crypto crypto.subtle is required).`,
         );
       }
       if (actual.toLowerCase() !== String(expectedSha256).toLowerCase()) {
-        throw new Error(`SHA-256 integrity check failed for ${url}`);
+        throw createCodedError(
+          Error,
+          "ERR_SHA256_MISMATCH",
+          `SHA-256 integrity check failed for ${url}`,
+        );
       }
     }
     return bytes;
@@ -841,7 +904,10 @@ function createBergamotManager({
         lastError = err;
       }
     }
-    throw lastError || new Error(`Failed to download ${relPath}`);
+    throw (
+      lastError ||
+      createCodedError(Error, "ERR_BERGAMOT_DOWNLOAD_FAILED", `Failed to download ${relPath}`)
+    );
   }
 
   async function ensureRuntimeFiles(onChunk) {
@@ -941,7 +1007,9 @@ function createBergamotManager({
   async function ensurePairDownloaded(fromLang, toLang, { onProgress = null } = {}) {
     const spec = getBergamotModelSpec(fromLang, toLang);
     if (!spec) {
-      throw new Error(
+      throw createCodedError(
+        RangeError,
+        "ERR_BERGAMOT_MODEL_UNAVAILABLE",
         `Firefox Bergamot offline model is not available for ${normalizeBergamotLang(fromLang)}->${normalizeBergamotLang(toLang)}.`,
       );
     }
@@ -1095,12 +1163,18 @@ function createBergamotManager({
             partBuffers.length === 1 ? partBuffers[0] : concatUint8Arrays(partBuffers);
           const actual = await computeSha256Hex(merged);
           if (!actual) {
-            throw new Error(
+            throw createCodedError(
+              Error,
+              "ERR_SHA256_UNAVAILABLE",
               `SHA-256 verification unavailable for assembled ${fileType} (Web Crypto crypto.subtle is required).`,
             );
           }
           if (actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
-            throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
+            throw createCodedError(
+              Error,
+              "ERR_SHA256_MISMATCH",
+              `SHA-256 integrity check failed for assembled ${fileType}`,
+            );
           }
           await writeCacheBytes(`models/${pairKey}/${fileType}`, merged);
           files[fileType] = merged;
@@ -1203,7 +1277,13 @@ function createBergamotManager({
     slot.initPromise = null;
     for (const [, pending] of slot.pendingReqs) {
       if (pending.timer) clearTimeout(pending.timer);
-      pending.reject(new Error("Bergamot worker was unloaded."));
+      pending.reject(
+        createCodedError(
+          Error,
+          "ERR_BERGAMOT_WORKER_UNLOADED",
+          "Bergamot worker was unloaded.",
+        ),
+      );
     }
     slot.pendingReqs.clear();
   }
@@ -1226,6 +1306,7 @@ function createBergamotManager({
     }
   }
 
+  // Concurrency guard: skip busy slots (initializing or in-flight requests) during LRU eviction (동시 실행 중인 워커 슬롯 보호).
   function evictLruWorkerSlot(keepPairKey) {
     const limit = Math.max(1, Number(maxWorkers) || BERGAMOT_MAX_WORKERS);
     while (workerSlots.size >= limit) {
@@ -1248,7 +1329,13 @@ function createBergamotManager({
   function postWorkerRequest(slot, msg, transferList = [], { timeoutMs = workerTimeoutMs } = {}) {
     return new Promise((resolve, reject) => {
       if (!slot || !slot.worker) {
-        reject(new Error("Bergamot worker is not running."));
+        reject(
+          createCodedError(
+            Error,
+            "ERR_BERGAMOT_WORKER_NOT_RUNNING",
+            "Bergamot worker is not running.",
+          ),
+        );
         return;
       }
       const id = nextReqId++;
@@ -1258,7 +1345,13 @@ function createBergamotManager({
           const pending = slot.pendingReqs.get(id);
           if (!pending) return;
           slot.pendingReqs.delete(id);
-          reject(new Error(`Bergamot worker request timed out (${msg.type || "request"}).`));
+          reject(
+            createCodedError(
+              Error,
+              "ERR_BERGAMOT_WORKER_TIMEOUT",
+              `Bergamot worker request timed out (${msg.type || "request"}).`,
+            ),
+          );
         }, timeoutMs);
       }
       slot.pendingReqs.set(id, { resolve, reject, timer });
@@ -1297,7 +1390,11 @@ function createBergamotManager({
     }
 
     if (typeof WorkerCtor !== "function") {
-      throw new Error("Web Worker is unavailable in this environment.");
+      throw createCodedError(
+        Error,
+        "ERR_WORKER_UNAVAILABLE",
+        "Web Worker is unavailable in this environment.",
+      );
     }
 
     evictLruWorkerSlot(pairKey);
@@ -1330,13 +1427,23 @@ function createBergamotManager({
       slot.pendingReqs.delete(data.id);
       if (pending.timer) clearTimeout(pending.timer);
       if (data.type === "error") {
-        pending.reject(new Error(data.message || "Bergamot worker error."));
+        pending.reject(
+          createCodedError(
+            Error,
+            "ERR_BERGAMOT_WORKER_ERROR",
+            data.message || "Bergamot worker error.",
+          ),
+        );
       } else {
         pending.resolve(data);
       }
     };
     worker.onerror = (ev) => {
-      const err = new Error(ev?.message || "Bergamot worker crashed.");
+      const err = createCodedError(
+        Error,
+        "ERR_BERGAMOT_WORKER_CRASHED",
+        ev?.message || "Bergamot worker crashed.",
+      );
       for (const [, pending] of slot.pendingReqs) {
         if (pending.timer) clearTimeout(pending.timer);
         pending.reject(err);
@@ -1459,7 +1566,9 @@ function createBergamotManager({
     }
 
     // Avoid pulling a ~20MB extra pivot model (e.g. ko->en) for an English bubble
-    // just because of a few quoted words or a short header/footer in another script.
+    // just because of a few quoted words or a short header/footer in another script
+    // (영어 문서 내 소수 비영어 인용 때문에 피벗 모델 추가 다운로드 방지).
+    // Unsupported pairs must fail explicitly without unasked external fallback (미지원 쌍은 임의 폴백 없이 명시 오류 반환).
     for (const piece of pieces) {
       let fromLang = piece.fromLang;
       if (
@@ -1478,8 +1587,11 @@ function createBergamotManager({
         ? resolveBergamotRoute(fromLang, toLang)
         : { mode: "noop", fromLang: "", toLang, pairKey: "", steps: [] };
       if (route.mode === "unsupported") {
-        throw new Error(
-          `BergamotUnsupportedPair: 오프라인 모델은 ${route.fromLang}->${route.toLang} 쌍을 지원하지 않습니다. (지원 비영어 출발어: ${BERGAMOT_PIVOT_SOURCE_LANGS.join(", ")})`,
+        throw createCodedError(
+          RangeError,
+          "ERR_BERGAMOT_UNSUPPORTED_PAIR",
+          `Unsupported language pair: ${route.fromLang}->${route.toLang} (supported non-English sources: ${BERGAMOT_PIVOT_SOURCE_LANGS.join(", ")})`,
+          { fromLang: route.fromLang, toLang: route.toLang },
         );
       }
       piece.fromLang = fromLang;

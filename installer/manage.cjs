@@ -18,6 +18,15 @@ const BUNDLE_ID = "local.t3-extensions.app";
 const PROFILE_NAME = "t3-extensions-profile";
 const UNINSTALLER_SUBDIR = "uninstaller";
 
+function createCodedError(Ctor, code, message, extra = null) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
+  return err;
+}
+
 function parseArgs(argv) {
   const args = Array.isArray(argv) ? argv : [];
   let command = null;
@@ -54,28 +63,48 @@ function parseArgs(argv) {
     } else if (token === "--source") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error("--source 옵션에는 공식 T3 Code 경로가 필요합니다.");
+        throw createCodedError(
+          TypeError,
+          "ERR_CLI_MISSING_ARG",
+          "--source requires an official T3 Code path.",
+          { flag: "--source" },
+        );
       }
       source = next;
       i += 1;
     } else if (token === "--upstream-ref") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error("--upstream-ref 옵션에는 태그 또는 브랜치 이름이 필요합니다.");
+        throw createCodedError(
+          TypeError,
+          "ERR_CLI_MISSING_ARG",
+          "--upstream-ref requires a tag or branch name.",
+          { flag: "--upstream-ref" },
+        );
       }
       upstreamRef = next;
       i += 1;
     } else if (token === "--upstream-dir") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error("--upstream-dir 옵션에는 로컬 t3code-extensions 경로가 필요합니다.");
+        throw createCodedError(
+          TypeError,
+          "ERR_CLI_MISSING_ARG",
+          "--upstream-dir requires a local t3code-extensions path.",
+          { flag: "--upstream-dir" },
+        );
       }
       upstreamDir = next;
       i += 1;
     } else if (token === "--upstream-sha256") {
       const next = args[i + 1];
       if (!next || !/^[a-f0-9]{64}$/i.test(next.trim())) {
-        throw new Error("--upstream-sha256 옵션에는 64자리 SHA-256 해시가 필요합니다.");
+        throw createCodedError(
+          RangeError,
+          "ERR_INVALID_SHA256",
+          "--upstream-sha256 requires a 64-character SHA-256 hex digest.",
+          { flag: "--upstream-sha256" },
+        );
       }
       upstreamSha256 = next.trim().toLowerCase();
       i += 1;
@@ -84,12 +113,21 @@ function parseArgs(argv) {
     } else if (!token.startsWith("-") && !command) {
       command = token;
     } else {
-      throw new Error(`알 수 없는 인자입니다: ${token}`);
+      throw createCodedError(
+        RangeError,
+        "ERR_CLI_UNKNOWN_ARG",
+        `Unknown CLI argument: ${token}`,
+        { token },
+      );
     }
   }
 
   if (isolated && sharedExplicit) {
-    throw new Error("--shared와 --isolated는 동시에 사용할 수 없습니다.");
+    throw createCodedError(
+      RangeError,
+      "ERR_CLI_CONFLICTING_FLAGS",
+      "--shared and --isolated cannot be used together.",
+    );
   }
 
   return {
@@ -151,8 +189,11 @@ function resolvePaths(baseDir = path.resolve(__dirname, "..")) {
     };
   }
 
-  throw new Error(
-    `유효한 패키지 구조를 찾을 수 없습니다 (${root}). plugin.json 또는 installer/manage.cjs가 필요합니다.`,
+  throw createCodedError(
+    Error,
+    "ERR_INSTALLER_INVALID_LAYOUT",
+    `Unsupported bundle layout at ${root}: expected plugin.json or installer/manage.cjs.`,
+    { root },
   );
 }
 
@@ -213,7 +254,12 @@ function findOfficialT3Dir(
   if (explicitSource) {
     const resolved = path.resolve(explicitSource);
     if (!existsSync(resolved)) {
-      throw new Error(`지정한 공식 T3 Code 경로가 존재하지 않습니다: ${resolved}`);
+      throw createCodedError(
+        Error,
+        "ERR_INSTALLER_OFFICIAL_T3_NOT_FOUND",
+        `Explicit official T3 Code path does not exist: ${resolved}`,
+        { targetPath: resolved },
+      );
     }
     return resolved;
   }
@@ -221,7 +267,12 @@ function findOfficialT3Dir(
   if (platform === "darwin") {
     const macApp = "/Applications/T3 Code (Beta).app";
     if (!existsSync(macApp)) {
-      throw new Error(`공식 T3 Code를 찾을 수 없습니다: ${macApp}`);
+      throw createCodedError(
+        Error,
+        "ERR_INSTALLER_OFFICIAL_T3_NOT_FOUND",
+        `Official T3 Code installation not found: ${macApp}`,
+        { targetPath: macApp },
+      );
     }
     return macApp;
   }
@@ -229,8 +280,11 @@ function findOfficialT3Dir(
   if (platform === "linux") {
     const linuxApp = "/opt/T3 Code (Beta)";
     if (!existsSync(linuxApp)) {
-      throw new Error(
-        `공식 T3 Code를 찾을 수 없습니다 (${linuxApp}). --source 옵션으로 경로를 지정해 주세요.`,
+      throw createCodedError(
+        Error,
+        "ERR_INSTALLER_OFFICIAL_T3_NOT_FOUND",
+        `Official T3 Code installation not found (${linuxApp}); specify --source <path>.`,
+        { targetPath: linuxApp },
       );
     }
     return linuxApp;
@@ -264,8 +318,10 @@ function findOfficialT3Dir(
     // Registry probe is best-effort
   }
 
-  throw new Error(
-    "공식 T3 Code (Beta) 설치를 찾을 수 없습니다. 공식 T3 Code를 먼저 설치하거나 --source <경로>를 지정해 주세요.",
+  throw createCodedError(
+    Error,
+    "ERR_INSTALLER_OFFICIAL_T3_NOT_FOUND",
+    "Official T3 Code (Beta) installation not found; install official T3 Code first or pass --source <path>.",
   );
 }
 
@@ -309,10 +365,15 @@ function removeWindowsInstalledApp(
     return { removedDir: false, removedShortcut: false };
   }
 
+  // Safety: verify bundle marker JSON before renaming or deleting an existing install folder
+  // (제거 전 t3-extensions.json 마크 검증으로 무관한 폴더 오삭제 방지).
   const mark = readInstalledMark(installDir);
   if (!mark || mark.id !== BUNDLE_ID) {
-    throw new Error(
-      `t3code-extensions로 설치된 폴더인지 확인할 수 없습니다: ${installDir}`,
+    throw createCodedError(
+      Error,
+      "ERR_INSTALLER_UNSAFE_REMOVE_TARGET",
+      `Refusing to remove unverified directory (missing ${BUNDLE_ID} marker): ${installDir}`,
+      { targetPath: installDir },
     );
   }
 
@@ -324,8 +385,11 @@ function removeWindowsInstalledApp(
     fs.renameSync(installDir, movedDir);
   } catch (error) {
     fs.rmSync(trash, { recursive: true, force: true });
-    throw new Error(
-      `앱 폴더를 제거할 수 없습니다 (${error.code ?? error.message}). 실행 중인 '${APP_NAME}'을 먼저 종료해 주세요.`,
+    throw createCodedError(
+      Error,
+      "ERR_INSTALLER_APP_LOCKED",
+      `Failed to remove installation directory (${error.code ?? error.message}); close '${APP_NAME}' and retry.`,
+      { cause: error, fsCode: error.code },
     );
   }
 
@@ -363,7 +427,7 @@ function removeWindowsInstalledApp(
     fs.rmSync(trash, { recursive: true, force: true });
   } catch (error) {
     console.warn(
-      `일부 임시 파일을 삭제하지 못했습니다 (${error.code ?? error.message}): ${trash}`,
+      `[t3x-installer] Failed to remove temporary staging folder (${error.code ?? error.message}): ${trash}`,
     );
   }
 
@@ -555,8 +619,10 @@ function cleanupPluginServerArtifacts({
 
 async function runInstall(opts, paths, meta) {
   if (!paths.pluginDir) {
-    throw new Error(
-      "설치 패키지 안에 plugin/ 폴더가 없어 설치를 진행할 수 없습니다.",
+    throw createCodedError(
+      Error,
+      "ERR_INSTALLER_MISSING_PLUGIN_DIR",
+      "Installer payload is missing required plugin/ directory.",
     );
   }
 
@@ -772,6 +838,58 @@ function printHelp() {
 `);
 }
 
+// CLI presentation layer: translate coded English/standard exceptions into user-friendly Korean CLI messages
+// (CLI 표현 계층에서 표준 영문·코드 예외를 한국어 사용자 안내로 변환).
+function formatCliError(error) {
+  const code = error?.code;
+  const msg = String(error?.message ?? error);
+  switch (code) {
+    case "ERR_CLI_MISSING_ARG":
+      return `${error.flag || "옵션"} 인자 값이 누락되었습니다. (${msg}) [${code}]`;
+    case "ERR_INVALID_SHA256":
+      return `유효하지 않은 SHA-256 해시 형식입니다. 64자리 16진수로 지정해 주세요. [${code}]`;
+    case "ERR_CLI_UNKNOWN_ARG":
+      return `알 수 없는 옵션입니다: ${error.token ?? msg} [${code}]`;
+    case "ERR_CLI_CONFLICTING_FLAGS":
+      return `--shared와 --isolated 옵션은 동시에 사용할 수 없습니다. [${code}]`;
+    case "ERR_CLI_UNKNOWN_COMMAND":
+      return `알 수 없는 명령입니다: ${error.command ?? msg} (--help 참고) [${code}]`;
+    case "ERR_INSTALLER_INVALID_LAYOUT":
+      return `유효한 패키지 구조를 찾을 수 없습니다. plugin.json 또는 installer/manage.cjs가 필요합니다. [${code}]`;
+    case "ERR_INSTALLER_OFFICIAL_T3_NOT_FOUND":
+      return `공식 T3 Code (Beta) 설치를 찾을 수 없습니다. 공식 앱을 먼저 설치하거나 --source <경로>를 지정해 주세요. (${msg}) [${code}]`;
+    case "ERR_INSTALLER_UNSAFE_REMOVE_TARGET":
+      return `t3code-extensions로 설치된 폴더인지 확인할 수 없어 제거를 중단했습니다. (${error.targetPath || msg}) [${code}]`;
+    case "ERR_INSTALLER_APP_LOCKED":
+      return `앱 폴더를 제거할 수 없습니다. 실행 중인 '${APP_NAME}'을 먼저 종료해 주세요. (${error.fsCode || msg}) [${code}]`;
+    case "ERR_INSTALLER_MISSING_PLUGIN_DIR":
+      return `설치 패키지 안에 plugin/ 폴더가 없어 설치를 진행할 수 없습니다. [${code}]`;
+    case "ERR_UPSTREAM_INVALID_REF":
+      return `유효하지 않은 업스트림 태그/브랜치 이름입니다: ${error.ref ?? msg} [${code}]`;
+    case "ERR_UPSTREAM_TAG_NOT_FOUND":
+      return `최신 업스트림 릴리즈 태그를 확인하지 못했습니다. --upstream-ref <태그> 옵션으로 지정해 주세요. [${code}]`;
+    case "ERR_UPSTREAM_DISALLOWED_HOST":
+      return `허용되지 않은 업스트림 다운로드 호스트입니다: ${error.host ?? msg} [${code}]`;
+    case "ERR_UPSTREAM_ARCHIVE_TOO_LARGE":
+      return `업스트림 아카이브 크기가 허용 상한을 초과했습니다. [${code}]`;
+    case "ERR_UPSTREAM_SHA256_MISMATCH":
+      return `업스트림 아카이브 SHA-256 무결성 검증에 실패했습니다. [${code}]`;
+    case "ERR_UPSTREAM_HTTP":
+      return `업스트림 다운로드에 실패했습니다 (HTTP ${error.status ?? "error"}). [${code}]`;
+    case "ERR_UPSTREAM_INVALID_DIR":
+      return `유효한 t3code-extensions 디렉터리가 아닙니다 (${error.dir ?? msg}). [${code}]`;
+    case "ERR_ZIP_INVALID":
+    case "ERR_ZIP_UNSUPPORTED_ZIP64":
+    case "ERR_ZIP_TOO_MANY_ENTRIES":
+    case "ERR_ZIP_UNCOMPRESSED_TOO_LARGE":
+    case "ERR_ZIP_PATH_TRAVERSAL":
+    case "ERR_ZIP_SYMLINK_FORBIDDEN":
+      return `업스트림 ZIP 아카이브 보안/무결성 검사에 실패했습니다 (${msg}). [${code}]`;
+    default:
+      return code ? `${msg} [${code}]` : msg;
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.command === "help") {
@@ -789,13 +907,18 @@ async function main() {
   } else if (opts.command === "status") {
     runStatus(meta);
   } else {
-    throw new Error(`알 수 없는 명령입니다: ${opts.command}`);
+    throw createCodedError(
+      RangeError,
+      "ERR_CLI_UNKNOWN_COMMAND",
+      `Unknown command: ${opts.command}`,
+      { command: opts.command },
+    );
   }
 }
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(`[오류] ${error?.message ?? error}`);
+    console.error(`[오류] ${formatCliError(error)}`);
     process.exit(1);
   });
 }
@@ -818,6 +941,7 @@ module.exports = {
   buildUninstallRegistryArgs,
   stageUninstallerPayload,
   cleanupPluginServerArtifacts,
+  formatCliError,
   runInstall,
   runUninstall,
   runStatus,

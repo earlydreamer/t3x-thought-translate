@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -1601,7 +1601,7 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
     assert.ok(!initPairs.includes("de->en"));
     assert.deepEqual(await mgr.getInstalledPivotModels(), []);
 
-    // 5. Unsupported source language (Thai -> ko) MUST throw BergamotUnsupportedPair
+    // 5. Unsupported source language (Thai -> ko) MUST throw ERR_BERGAMOT_UNSUPPORTED_PAIR
     //    and NEVER silently fall back to MyMemory when fallbackEngine is "none".
     await assert.rejects(
       () =>
@@ -1610,7 +1610,12 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
           fallbackEngine: "none",
           targetLang: "ko",
         }),
-      /BergamotUnsupportedPair:/,
+      (err) =>
+        err instanceof RangeError &&
+        err.code === "ERR_BERGAMOT_UNSUPPORTED_PAIR" &&
+        err.fromLang === "th" &&
+        err.toLang === "ko" &&
+        /Unsupported language pair: th->ko/.test(err.message),
     );
     assert.equal(unexpectedRemoteCalls, 0);
 
@@ -2555,5 +2560,306 @@ test("concatenated web UI prunes detached reasoning rows and cleans up Settings 
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
     globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("internal exceptions stay English/coded and presentation formatTranslationError localizes cleanly", async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { formatTranslationError } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { formatTranslationError };`,
+  )(createMockHost().host);
+
+  const pairErr = Object.assign(new RangeError("Unsupported language pair: th->ko"), {
+    code: "ERR_BERGAMOT_UNSUPPORTED_PAIR",
+    fromLang: "th",
+    toLang: "ko",
+  });
+  assert.match(formatTranslationError(pairErr, { uiLang: "ko" }), /오프라인 모델 미지원 언어 쌍.*th->ko/);
+  assert.match(formatTranslationError(pairErr, { uiLang: "en" }), /does not support this language pair.*th->ko/);
+
+  const quotaErr = Object.assign(new Error("MyMemory daily free quota finished."), {
+    code: "ERR_MYMEMORY_QUOTA_EXCEEDED",
+  });
+  assert.match(formatTranslationError(quotaErr, { uiLang: "ko" }), /일일 무료 번역 한도/);
+  assert.match(formatTranslationError(quotaErr, { uiLang: "en" }), /daily free quota/i);
+
+  const sourceFiles = [
+    ...manifest.entries.web,
+    manifest.entries.server,
+    "installer/upstream.cjs",
+    "installer/manage.cjs",
+    "installer/bundle-seed.cjs",
+    "scripts/build-dist.mjs",
+    "scripts/sync-core.mjs",
+  ];
+  const throwRe = /(?:throw\s+(?:createCodedError|new\s+(?:Error|TypeError|RangeError|SyntaxError))|reject\(\s*(?:createCodedError|new\s+(?:Error|TypeError|RangeError|SyntaxError)))[\s\S]*?;/g;
+  for (const rel of sourceFiles) {
+    const content = await fs.readFile(path.join(ROOT_DIR, rel), "utf8");
+    const matches = content.match(throwRe) || [];
+    for (const stmt of matches) {
+      assert.equal(
+        /[\uAC00-\uD7A3]/.test(stmt),
+        false,
+        `Non-English internal exception detected in ${rel}: ${stmt.slice(0, 120)}`,
+      );
+    }
+  }
+});
+
+test("language options use native endonyms across all 25 target languages and UI languages", async () => {
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { VALID_TARGET_LANGS, TARGET_LANGS, UI_LANGS } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { VALID_TARGET_LANGS, TARGET_LANGS, UI_LANGS };`,
+  )(createMockHost().host);
+
+  assert.deepEqual(
+    TARGET_LANGS.map((item) => item.id),
+    [...VALID_TARGET_LANGS],
+  );
+  for (const item of TARGET_LANGS) {
+    assert.equal(typeof item.label, "string");
+    assert.ok(item.label.trim().length > 0);
+    assert.ok(item.label.includes(`(${item.id})`), `Missing id tag in ${item.label}`);
+  }
+  const byId = Object.fromEntries(TARGET_LANGS.map((item) => [item.id, item.label]));
+  assert.equal(byId.ko, "한국어 (ko)");
+  assert.equal(byId.en, "English (en)");
+  assert.equal(byId.ja, "日本語 (ja)");
+  assert.equal(byId["zh-CN"], "简体中文 (zh-CN)");
+  assert.equal(byId["zh-TW"], "繁體中文 (zh-TW)");
+  assert.equal(byId.es, "Español (es)");
+  assert.equal(byId.th, "ไทย (th)");
+
+  assert.equal(UI_LANGS.ko.ko, "한국어");
+  assert.equal(UI_LANGS.ko.en, "한국어");
+  assert.equal(UI_LANGS.en.ko, "English");
+  assert.equal(UI_LANGS.en.en, "English");
+});
+
+test("long Portuguese technical document with embedded English terms routes to pt->ko pivot", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const longPortugueseDoc = `Analisaremos primeiramente como funciona o controle de taxa distribuído para serviços que recebem rajadas de tráfego intenso em gateways HTTP modernos.
+
+O artigo técnico compara rate limiting com token bucket, balde furado (leaky bucket), janela fixa, janela deslizante ponderada e sincronização via Redis sem chamadas externas.
+
+**(a) Balde de fichas versus balde furado diante de rajadas**
+No mecanismo clássico de fichas, créditos acumulam conforme taxa periódica até uma capacidade máxima estipulada para cada cliente. Quando não está ocioso, o consumidor gasta uma ficha disponível; mas se ficou parado por algum tempo, há saldo guardado que pode liberar uma rajada curta até o limite configurado antes que o fluxo volte para a taxa sustentada.
+Em contraste, o balde furado modela uma fila drenada sempre em velocidade constante para proteger serviços internos compartilhados. Requisições excedentes permanecem aguardando em buffer limitado, aumentando a latência observada, ou sofrem rejeição imediata com código HTTP apropriado. Enquanto o primeiro modelo tolera oscilações curtas legítimas sem penalizar clientes ociosos, o segundo impõe vazão uniforme entre serviços, protegendo conexões TCP, locks transacionais e discos IOPS nos bancos relacionais downstream durante picos sazonais inesperados.
+
+**(b) Contadores em janela fixa permitindo dobro na fronteira**
+Contadores baseados em janela fixa dividem o tempo em blocos discretos alinhados ao minuto exato (por exemplo sessenta segundos consecutivos), reiniciando totalmente o registro numérico quando cada novo bloco começa sem memória histórica recente.
+Considere uma regra estipulada em cem chamadas válidas por minuto: determinado consumidor transmite exatamente cem solicitações válidas nos últimos instantes do intervalo corrente (entre cinquenta e cinquenta e nove segundos). Logo após a virada exata do relógio, o contador retorna para zero, permitindo mais cem solicitações válidas imediatas nos primeiros instantes seguintes. Totalizam-se duzentas operações processadas em apenas dois segundos reais na fronteira temporal — precisamente o dobro da cota nominal autorizada, causando gargalos artificiais localizados e timeouts intermitentes. Mitigações incluem logs ordenados de timestamps ou estimativa ponderada interpolando a fração decorrida entre duas janelas consecutivas.
+
+**(c) Condições de corrida em cotas compartilhadas distribuídas**
+Quando múltiplas réplicas independentes consultam um mesmo servidor Redis e executam o padrão ingênuo check-then-act (GET, comparação lógica e DECR/INCR separado), duas instâncias podem ler simultaneamente o mesmo saldo positivo restante e aprovar chamadas concorrentes acima do teto permitido, produzindo atualizações perdidas.
+Uma solução mais robusta consolida leitura, verificação condicional e atualização dentro de uma única operação atômica executada diretamente pelo servidor centralizado dos dados. Scripts Lua executados via EVALSHA avaliam a cota disponível, decrementam o saldo e ajustam expiração TTL sem intercalação concorrente em cluster usando hash tags consistentes. Opcionalmente empregam-se algoritmos GCRA nativos, blocos pré-alocados por réplica ativa, relógio autoritativo central e chaves idempotentes que também previnem consumo duplicado durante retries automáticos ou falhas transitórias entre zonas.`;
+
+  assert.equal(utils.detectTextLanguage(longPortugueseDoc).lang, "pt");
+  assert.equal(utils.detectLatinDocumentLanguage(longPortugueseDoc), "pt");
+  assert.equal(utils.resolveBergamotPair(longPortugueseDoc, "ko").pairKey, "pt->ko");
+  assert.equal(utils.detectMyMemorySourceLangClient(longPortugueseDoc, "ko"), "pt");
+
+  const englishTechnicalDoc =
+    "The service enforces distributed rate limiting using token bucket and leaky bucket algorithms backed by Redis Lua scripts and strict TTL windows.";
+  assert.equal(utils.detectTextLanguage(englishTechnicalDoc).lang, "en");
+  assert.equal(utils.resolveBergamotPair(englishTechnicalDoc, "ko").pairKey, "en->ko");
+});
+
+test("non-Latin segments with English technical terms stay on document pivot instead of bypassing to en->target", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(
+    utils.detectBergamotSegmentLang("Redlock 논쟁( Kleppmann vs antirez) 언급 가능.", "ko"),
+    "ko",
+  );
+  assert.equal(
+    utils.detectBergamotSegmentLang(
+      "Составлю 5 предложений: (а) round-robin vs least connections, (б) circuit breaker, (в) прогрев.",
+      "ru",
+    ),
+    "ru",
+  );
+  assert.equal(
+    utils.detectBergamotSegmentLang("This is an English sentence with `code()`.", "ko"),
+    "en",
+  );
+  assert.equal(
+    utils.detectBergamotSegmentLang(
+      'The user wrote "안녕" in the test prompt to verify greeting handling.',
+      "ko",
+    ),
+    "en",
+  );
+
+  const glueBytes = new TextEncoder().encode("var Module = {};");
+  const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const modelBytes = new Uint8Array([1, 2, 3, 4]);
+  const lexBytes = new Uint8Array([5, 6]);
+  const vocabBytes = new Uint8Array([7, 8]);
+
+  const sha256Hex = async (bytes) => {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const modelHash = await sha256Hex(modelBytes);
+  const lexHash = await sha256Hex(lexBytes);
+  const vocabHash = await sha256Hex(vocabBytes);
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/manifest.json")) {
+      const m = u.match(/mt-([a-z]+)-([a-z]+)@/);
+      const from = m ? m[1] : "en";
+      const to = m ? m[2] : "ja";
+      return new Response(
+        JSON.stringify({
+          v: 1,
+          from,
+          to,
+          gemmPrecision: "int8shiftAlphaAll",
+          files: {
+            model: { size: modelBytes.length, sha256: modelHash, parts: [{ path: "model.bin", size: modelBytes.length, sha256: modelHash }] },
+            lex: { size: lexBytes.length, sha256: lexHash, parts: [{ path: "lex.bin", size: lexBytes.length, sha256: lexHash }] },
+            vocab: { size: vocabBytes.length, sha256: vocabHash, parts: [{ path: "vocab.spm", size: vocabBytes.length, sha256: vocabHash }] },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("bergamot-translator-worker.js")) return new Response(glueBytes, { status: 200 });
+    if (u.endsWith("bergamot-translator-worker.wasm")) return new Response(wasmBytes, { status: 200 });
+    if (u.endsWith("model.bin")) return new Response(modelBytes, { status: 200 });
+    if (u.endsWith("lex.bin")) return new Response(lexBytes, { status: 200 });
+    if (u.endsWith("vocab.spm")) return new Response(vocabBytes, { status: 200 });
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  let workerTranslateCalls = 0;
+  class PairAwareWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.pairKey = "";
+    }
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (msg.type === "init") {
+          this.pairKey = msg.pairKey;
+          this.onmessage?.({ data: { type: "ready", id: msg.id, pairKey: msg.pairKey } });
+        } else if (msg.type === "translate") {
+          workerTranslateCalls += 1;
+          this.onmessage?.({
+            data: {
+              type: "result",
+              id: msg.id,
+              lines: msg.lines.map((line) => `[${this.pairKey}] ${line}`),
+              elapsedMs: 2,
+            },
+          });
+        }
+      });
+    }
+    terminate() {}
+  }
+
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g).map((h) => parseInt(h, 16)));
+  const expectedJsBytes = hexToBytes(utils.BERGAMOT_RUNTIME.jsSha256);
+  const expectedWasmBytes = hexToBytes(utils.BERGAMOT_RUNTIME.wasmSha256);
+  crypto.subtle.digest = async (alg, data) => {
+    const view = new Uint8Array(
+      data instanceof ArrayBuffer ? data : data.buffer,
+      data.byteOffset || 0,
+      data.byteLength,
+    );
+    if (view.byteLength === glueBytes.byteLength && view[0] === glueBytes[0]) {
+      return expectedJsBytes.buffer;
+    }
+    if (view.byteLength === wasmBytes.byteLength && view[0] === 0 && view[1] === 97) {
+      return expectedWasmBytes.buffer;
+    }
+    return origDigest(alg, data);
+  };
+
+  const prevCreateUrl = URL.createObjectURL;
+  const prevRevokeUrl = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:fake-bergamot-mixed-segment-worker";
+  URL.revokeObjectURL = () => {};
+
+  const prevGlobalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    throw new Error(`Unexpected global fetch: ${url}`);
+  };
+
+  try {
+    const mgr = utils.createBergamotManager({
+      fetchImpl: mockFetch,
+      cachesImpl: null,
+      WorkerCtor: PairAwareWorker,
+      idleUnloadMs: 0,
+      maxWorkers: 4,
+    });
+    const client = utils.createTranslationClient(host, { bergamotManager: mgr });
+
+    const koMixed =
+      "사용자가 추론 번역 테스트를 요청했다. 도구 호출 없이 한국어로만 분석하고 바로 답변을 작성한다. Redlock 논쟁( Kleppmann vs antirez) 언급 가능.";
+    const koToKo = await client.translate(koMixed, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ko",
+    });
+    assert.equal(koToKo.translatedText, koMixed);
+    assert.equal(workerTranslateCalls, 0);
+
+    const koToJa = await client.translate(koMixed, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    });
+    assert.equal(
+      koToJa.translatedText,
+      "[en->ja] [ko->en] 사용자가 추론 번역 테스트를 요청했다. [en->ja] [ko->en] 도구 호출 없이 한국어로만 분석하고 바로 답변을 작성한다. [en->ja] [ko->en] Redlock 논쟁( Kleppmann vs antirez) 언급 가능.",
+    );
+
+    const ruMixed =
+      "Пользователь требует отвечать только на русском.\n\nСоставлю 5 предложений: (а) round-robin vs least connections, (б) circuit breaker, (в) прогрев.";
+    const ruToKo = await client.translate(ruMixed, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ko",
+    });
+    assert.equal(
+      ruToKo.translatedText,
+      "[en->ko] [ru->en] Пользователь требует отвечать только на русском.\n\n[en->ko] [ru->en] Составлю 5 предложений: (а) round-robin vs least connections, (б) circuit breaker, (в) прогрев.",
+    );
+
+    client.dispose();
+  } finally {
+    globalThis.fetch = prevGlobalFetch;
+    URL.createObjectURL = prevCreateUrl;
+    URL.revokeObjectURL = prevRevokeUrl;
+    crypto.subtle.digest = origDigest;
   }
 });

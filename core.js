@@ -2,6 +2,17 @@
 // Loaded first inside `new Function("host", ...)` for web entries and synced into server.mjs.
 // Do NOT use ES module import/export syntax here.
 
+// Build a standard Error instance with a stable machine-readable code.
+// UI and CLI presentation layers map error.code to user-facing locale strings.
+function createCodedError(Ctor, code, message, extra = null) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (extra && typeof extra === "object") {
+    Object.assign(err, extra);
+  }
+  return err;
+}
+
 const VALID_TARGET_LANGS = new Set([
   "ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "it", "pt", "ru", "pl",
   "uk", "tr", "vi", "th", "id", "ar", "fa", "hi", "bn", "mr", "ta", "te", "ur",
@@ -11,6 +22,7 @@ function isValidTargetLang(targetLang) {
   return typeof targetLang === "string" && VALID_TARGET_LANGS.has(targetLang.trim());
 }
 
+// Security: reject link-local and unspecified hosts to prevent SSRF metadata probes (SSRF·링크로컬 메타데이터 주소 차단)
 function isBlockedAddressHost(hostname) {
   const h = String(hostname || "")
     .trim()
@@ -23,24 +35,29 @@ function isBlockedAddressHost(hostname) {
   return false;
 }
 
+// Security: validate endpoint URL scheme, forbid embedded credentials, and enforce host guardrails (URL 스킴·자격 증명·호스트 검증)
 function assertHttpUrl(rawUrl, label = "endpointUrl") {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    throw new Error(`${label} is required.`);
+    throw createCodedError(TypeError, "ERR_INVALID_ARG_VALUE", `${label} is required.`);
   }
   let parsed;
   try {
     parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error(`${label} is not a valid URL.`);
+  } catch (cause) {
+    throw createCodedError(TypeError, "ERR_INVALID_URL", `${label} is not a valid URL.`, { cause });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${label} must use http or https.`);
+    throw createCodedError(RangeError, "ERR_INVALID_URL_SCHEME", `${label} must use http or https.`);
   }
   if (parsed.username || parsed.password) {
-    throw new Error(`${label} must not contain credentials.`);
+    throw createCodedError(RangeError, "ERR_URL_CREDENTIALS_FORBIDDEN", `${label} must not contain credentials.`);
   }
   if (isBlockedAddressHost(parsed.hostname)) {
-    throw new Error(`${label} cannot target link-local or unspecified addresses.`);
+    throw createCodedError(
+      RangeError,
+      "ERR_URL_HOST_FORBIDDEN",
+      `${label} cannot target link-local or unspecified addresses.`,
+    );
   }
   return parsed.toString();
 }
@@ -392,21 +409,33 @@ function detectLatinSubLanguage(cleanText) {
   if (words.length < 4) return "en";
   if (bestLang === "en") return "en";
   const density = bestScore / words.length;
-  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
+  const enDensity = pts.en / words.length;
+  // Scale English tolerance with document length so long European-language technical
+  // prose with a few English terms does not fall back to "en" (장문 유럽어 기술 문서 오판 방지).
+  const minDensity =
+    (pts.en <= 1 || (enDensity <= 0.02 && bestScore >= pts.en * 4)) &&
+    bestScore >= 6
+      ? 0.08
+      : 0.12;
   if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
     return bestLang;
   }
   return "en";
 }
 
+// Abstain on short neutral lines without English anchors so sparse technical bullets
+// do not outvote authentic foreign paragraphs (짧은 중립 줄 기권으로 라틴 유럽어 오판 방지).
 function classifyLatinLine(line) {
   const lang = detectLatinSubLanguage(line);
   if (lang !== "en") return lang;
   const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
-  if (pts.en < 2 && foreignScore < 4) return "";
+  // A line with zero English stopwords must never vote "en" (영어 불용어 0개 줄의 영어 투표 차단).
+  if (pts.en < 2 && (foreignScore < 4 || pts.en === 0)) return "";
   return "en";
 }
 
+// Vote across prose lines rather than averaging raw scores so mixed technical headings
+// do not drag Spanish/Italian/Portuguese reasoning back to English (문단 단위 다수결로 라틴 문서 판정).
 function detectLatinDocumentLanguage(text) {
   const cleaned = stripNonProseForLangDetect(text);
   const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
@@ -437,7 +466,7 @@ function detectTextLanguage(text) {
     return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
   }
   const ratio = (value) => value / total;
-  // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja.
+  // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja (한자 문맥 내 짧은 가나 인용 오판 방지).
   const isMinorKanaQuoteInHanzi =
     counts.hanzi > 0 &&
     counts.kana > 0 &&

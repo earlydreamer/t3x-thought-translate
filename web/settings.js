@@ -479,7 +479,7 @@ function Settings({ ui }) {
             h(
               ui.SelectValue,
               null,
-              uiLabel(currentLangItem.ko, currentLangItem.en, settings),
+              currentLangItem.label,
             ),
           ),
           h(
@@ -489,7 +489,7 @@ function Settings({ ui }) {
               h(
                 ui.SelectItem,
                 { key: item.id, value: item.id },
-                uiLabel(item.ko, item.en, settings),
+                item.label,
               ),
             ),
           ),

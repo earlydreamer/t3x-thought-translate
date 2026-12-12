@@ -79,9 +79,11 @@ function buildSeedSnippet(bundledExtensions) {
 function replaceOnceStrict(source, anchor, replacement, label) {
   const parts = source.split(anchor);
   if (parts.length !== 2) {
-    throw new Error(
+    const err = new Error(
       `Expected unique anchor for ${label} (found ${parts.length - 1} occurrences).`,
     );
+    err.code = "ERR_SEED_ANCHOR_MISMATCH";
+    throw err;
   }
   return parts[0] + replacement + parts[1];
 }
@@ -133,9 +135,10 @@ function patchBuildModule(hostBuildPath, pluginDirs, { strict = false } = {}) {
         state.injected = false;
         state.reason = String(error?.message ?? error);
         if (strict) throw error;
+        // Graceful fallback: skip bundle seeding when upstream runtime anchors drift (호스트 구조 불일치 시 순정 설치로 폴백).
         console.warn(
-          `[t3x-thought-translate] 업스트림 호스트 구조가 달라 플러그인 자동 등록을 건너뜁니다 (${state.reason}). ` +
-            "설치 후 T3 Code Extensions의 확장 마켓 또는 ZIP 파일로 플러그인을 설치해 주세요.",
+          `[t3x-thought-translate] Skipping bundled plugin seed due to upstream host structure drift (${state.reason}). ` +
+            "Install Thought Translate via the in-app Extensions marketplace or ZIP file after setup.",
         );
         return code;
       }

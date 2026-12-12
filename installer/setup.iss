@@ -2,9 +2,9 @@
 ; Build with: iscc installer\setup.iss
 
 #define MyAppName "T3 Code Extensions (Thought Translate)"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.2.2"
 #define MyAppPublisher "earlydreamer"
-#define BundleSourceDir "..\dist\t3-thought-translate-installer-win-x64-v0.2.1"
+#define BundleSourceDir "..\dist\t3-thought-translate-installer-win-x64-v0.2.2"
 
 [Setup]
 AppId={{7B6F5C4E-8F19-4C8B-B19A-3A5F8F4F2101}
