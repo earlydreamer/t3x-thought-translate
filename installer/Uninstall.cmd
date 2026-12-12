@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
 set "SCRIPT_DIR=%~dp0"
@@ -26,14 +26,8 @@ set "INSTALLED_APP_DIR=%LOCALAPPDATA%\Programs\T3 Code Extensions"
 if "%FROM_TEMP%"=="0" (
   echo "%BUNDLE_ROOT%" | findstr /I /C:"T3 Code Extensions\uninstaller" >nul
   if not errorlevel 1 (
-    set "TMP_UNINST=%TEMP%\t3x-tt-uninst-%RANDOM%-%RANDOM%"
-    mkdir "%TMP_UNINST%" >nul 2>&1
-    xcopy "%BUNDLE_ROOT%\*" "%TMP_UNINST%\" /E /I /Q /Y >nul
-    cd /d "%TEMP%"
-    call "%TMP_UNINST%\Uninstall.cmd" --from-temp %*
-    call set "ERR=%%ERRORLEVEL%%"
-    rd /s /q "%TMP_UNINST%" >nul 2>&1
-    call exit /b %%ERR%%
+    call :run_from_temp %*
+    exit /b
   )
 )
 
@@ -51,17 +45,12 @@ if errorlevel 1 (
   exit /b 1
 )
 
-set "FORWARD_ARGS="
-for %%A in (%*) do (
-  if /I not "%%~A"=="--from-temp" call set "FORWARD_ARGS=%%FORWARD_ARGS%% %%A"
-)
-
 if "%USE_ELECTRON%"=="1" (
   set "ELECTRON_RUN_AS_NODE=1"
   set "ELECTRON_NO_ASAR=1"
-  start "" /wait /b "%RUNTIME_BIN%" "%MANAGE_JS%" uninstall %FORWARD_ARGS%
+  start "" /wait /b "%RUNTIME_BIN%" "%MANAGE_JS%" uninstall %*
 ) else (
-  "%RUNTIME_BIN%" "%MANAGE_JS%" uninstall %FORWARD_ARGS%
+  "%RUNTIME_BIN%" "%MANAGE_JS%" uninstall %*
 )
 set "ERR=%ERRORLEVEL%"
 
@@ -89,3 +78,18 @@ if exist "%OFFICIAL_EXE%" (
   exit /b 0
 )
 exit /b 1
+
+:run_from_temp
+set "TMP_UNINST=%TEMP%\t3x-tt-uninst-%RANDOM%-%RANDOM%"
+mkdir "%TMP_UNINST%" >nul 2>&1
+if errorlevel 1 (
+  echo [ERROR] Could not create temporary uninstaller directory "%TMP_UNINST%".
+  if "%INTERACTIVE%"=="1" pause
+  exit /b 1
+)
+xcopy "%BUNDLE_ROOT%\*" "%TMP_UNINST%\" /E /I /Q /Y >nul
+cd /d "%TEMP%"
+call "%TMP_UNINST%\Uninstall.cmd" --from-temp %*
+set "TEMP_ERR=%ERRORLEVEL%"
+rd /s /q "%TMP_UNINST%" >nul 2>&1
+exit /b %TEMP_ERR%

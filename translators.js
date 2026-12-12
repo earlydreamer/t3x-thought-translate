@@ -26,16 +26,32 @@ const VALID_FALLBACK_ENGINES = new Set([
 ]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
 
-function withTimeout(promise, ms, message) {
+// Legacy alias kept for tests and callers expecting the client function name.
+const detectMyMemorySourceLangClient = detectMyMemorySourceLang;
+
+function withTimeout(promise, ms, message, controller = null) {
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      if (controller) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }
       reject(new Error(message));
     }, ms);
   });
   return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
     if (timer !== null) clearTimeout(timer);
   });
+}
+
+async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = 15000, message = "Request timed out.") {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const reqInit = controller ? { ...init, signal: controller.signal } : init;
+  return withTimeout(fetchImpl(url, reqInit), timeoutMs, message, controller);
 }
 
 function normalizeSettings(raw) {
@@ -52,7 +68,8 @@ function normalizeSettings(raw) {
     engine,
     fallbackEngine,
     targetLang:
-      typeof src.targetLang === "string" && src.targetLang.trim()
+      typeof src.targetLang === "string" &&
+      VALID_TARGET_LANGS.has(src.targetLang.trim())
         ? src.targetLang.trim()
         : DEFAULT_SETTINGS.targetLang,
     autoTranslate:
@@ -99,493 +116,6 @@ function hashText(text) {
   return `${str.length}:${(h >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-function looksLikeTargetLang(text, targetLang) {
-  if (typeof text !== "string" || !text.trim()) return false;
-  const lang = String(targetLang || "").toLowerCase();
-  const baseLang = lang.split("-")[0];
-
-  // Strip inline code, fenced code blocks, and URLs so technical tokens don't skew ratios.
-  const clean = text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
-
-  const letters = clean.match(
-    /[A-Za-z\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0E00-\u0E7F\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-  );
-  if (!letters || letters.length === 0) return false;
-
-  const total = letters.length;
-  let hangulCount = 0;
-  let kanaCount = 0;
-  let hanziCount = 0;
-  let cyrillicCount = 0;
-  let arabicCount = 0;
-  let devanagariCount = 0;
-  let bengaliCount = 0;
-  let tamilCount = 0;
-  let teluguCount = 0;
-  let thaiCount = 0;
-
-  for (let i = 0; i < total; i += 1) {
-    const code = letters[i].charCodeAt(0);
-    if (
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0x3131 && code <= 0x318e)
-    ) {
-      hangulCount += 1;
-    } else if (
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff)
-    ) {
-      kanaCount += 1;
-    } else if (code >= 0x4e00 && code <= 0x9fff) {
-      hanziCount += 1;
-    } else if (code >= 0x0400 && code <= 0x04ff) {
-      cyrillicCount += 1;
-    } else if (code >= 0x0600 && code <= 0x06ff) {
-      arabicCount += 1;
-    } else if (code >= 0x0900 && code <= 0x097f) {
-      devanagariCount += 1;
-    } else if (code >= 0x0980 && code <= 0x09ff) {
-      bengaliCount += 1;
-    } else if (code >= 0x0b80 && code <= 0x0bff) {
-      tamilCount += 1;
-    } else if (code >= 0x0c00 && code <= 0x0c7f) {
-      teluguCount += 1;
-    } else if (code >= 0x0e00 && code <= 0x0e7f) {
-      thaiCount += 1;
-    }
-  }
-
-  if (baseLang === "ko") return hangulCount / total >= 0.35;
-  if (baseLang === "ja") return kanaCount / total >= 0.2;
-  if (baseLang === "zh") return hanziCount / total >= 0.35 && hangulCount / total < 0.05;
-  if (baseLang === "ru" || baseLang === "uk") return cyrillicCount / total >= 0.35;
-  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return arabicCount / total >= 0.35;
-  if (baseLang === "hi" || baseLang === "mr") return devanagariCount / total >= 0.35;
-  if (baseLang === "bn") return bengaliCount / total >= 0.35;
-  if (baseLang === "ta") return tamilCount / total >= 0.35;
-  if (baseLang === "te") return teluguCount / total >= 0.35;
-  if (baseLang === "th") return thaiCount / total >= 0.35;
-  return false;
-}
-
-// `bergamot.js`와 `translators.js`는 같은 new Function 스코프에서 합쳐지므로
-// 이 함수들을 양쪽에서 함께 쓸 수 있다.
-function stripNonProseForLangDetect(text) {
-  return String(text ?? "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/\bXCODE\d+X\b/gi, " ")
-    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
-    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
-    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
-    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
-}
-
-function countScriptCharacters(text) {
-  const clean = stripNonProseForLangDetect(text);
-  const counts = {
-    latin: 0,
-    hangul: 0,
-    kana: 0,
-    hanzi: 0,
-    cyrillic: 0,
-    arabic: 0,
-    devanagari: 0,
-    bengali: 0,
-    tamil: 0,
-    telugu: 0,
-    thai: 0,
-  };
-  for (let i = 0; i < clean.length; i += 1) {
-    const c = clean.charCodeAt(i);
-    if ((c >= 0xac00 && c <= 0xd7a3) || (c >= 0x3131 && c <= 0x318e)) {
-      counts.hangul += 1;
-    } else if ((c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff)) {
-      counts.kana += 1;
-    } else if (c >= 0x4e00 && c <= 0x9fff) {
-      counts.hanzi += 1;
-    } else if (c >= 0x0400 && c <= 0x04ff) {
-      counts.cyrillic += 1;
-    } else if (c >= 0x0600 && c <= 0x06ff) {
-      counts.arabic += 1;
-    } else if (c >= 0x0900 && c <= 0x097f) {
-      counts.devanagari += 1;
-    } else if (c >= 0x0980 && c <= 0x09ff) {
-      counts.bengali += 1;
-    } else if (c >= 0x0b80 && c <= 0x0bff) {
-      counts.tamil += 1;
-    } else if (c >= 0x0c00 && c <= 0x0c7f) {
-      counts.telugu += 1;
-    } else if (c >= 0x0e00 && c <= 0x0e7f) {
-      counts.thai += 1;
-    } else if (
-      (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 0x00c0 && c <= 0x024f && c !== 0x00d7 && c !== 0x00f7)
-    ) {
-      counts.latin += 1;
-    }
-  }
-  return counts;
-}
-
-const LATIN_LANG_STOPWORDS = Object.freeze({
-  en: new Set([
-    "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
-    "from", "not", "should", "would", "will", "can", "have", "has", "was",
-    "were", "been", "be", "it", "we", "they", "which", "need", "use",
-    "but", "or", "if", "then", "just", "now", "when", "what", "how", "why",
-    "because", "about", "into", "only", "some", "more", "here", "there",
-    "their", "your", "our", "its", "let", "make", "check", "file", "line",
-  ]),
-  de: new Set([
-    "der", "das", "und", "ist", "nicht", "ein", "eine", "einem", "einen",
-    "einer", "mit", "für", "auf", "dem", "des", "sich", "auch", "werden",
-    "wird", "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss",
-    "können", "diese", "dieser", "haben", "nach", "über",
-  ]),
-  es: new Set([
-    "el", "la", "los", "las", "que", "es", "por", "para", "una", "uno",
-    "como", "pero", "más", "esto", "esta", "está", "muy", "sobre", "entre",
-    "también", "puede", "debe", "porque", "cuando", "donde", "hacer",
-    "tiene", "están", "desde", "todo", "todos",
-  ]),
-  fr: new Set([
-    "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
-    "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
-    "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
-    "très", "alors", "entre", "sans", "ceci",
-  ]),
-  it: new Set([
-    "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
-    "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
-    "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
-    "sempre", "molto", "dopo", "è", "dei", "dalla", "dalle", "dal", "alla",
-    "alle", "nei", "nelle", "sulla", "sulle", "ogni", "così", "senza",
-    "tutti", "tutte", "questi", "queste", "devo", "posso", "oppure",
-    "inoltre", "prima", "poi", "mentre", "ancora",
-  ]),
-  pt: new Set([
-    "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
-    "isso", "isto", "esta", "este", "são", "está", "também", "pode",
-    "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
-    "porque", "ainda", "depois", "agora", "você", "apenas", "sem", "já",
-    "após", "então", "pois", "até", "estão", "foram", "será", "deve", "devo",
-    "preciso", "aqui", "onde", "cada", "mesmo", "mesma", "outro", "outra",
-    "tudo", "todos", "todas", "numa", "pelos", "pelas", "deste", "desta",
-    "nesse", "nessa", "disso", "nisso", "há", "só", "vou",
-  ]),
-});
-
-const LATIN_SCRIPT_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
-const LATIN_SCRIPT_LANG_SET = new Set(LATIN_SCRIPT_LANGS);
-
-function isLatinStopwordListLine(line) {
-  const words = String(line ?? "").toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
-  if (words.length < 4) return false;
-  let hits = 0;
-  for (const word of words) {
-    if (LATIN_SCRIPT_LANGS.some((lang) => LATIN_LANG_STOPWORDS[lang].has(word))) {
-      hits += 1;
-    }
-  }
-  return hits / words.length >= 0.8;
-}
-
-// Score one already-cleaned text against every Latin-script stopword list. bestLang is
-// the strongest candidate (non-English only when it beats English); foreignScore is the
-// strongest non-English score regardless of English.
-function scoreLatinStopwords(cleaned) {
-  const lower = cleaned.toLowerCase();
-  const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
-  const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
-  for (const w of words) {
-    for (const lang of LATIN_SCRIPT_LANGS) {
-      if (LATIN_LANG_STOPWORDS[lang].has(w)) {
-        pts[lang] += 1;
-      }
-    }
-  }
-
-  // Distinct orthographic markers boost accuracy for European languages.
-  if (/[ßäöü]/.test(lower)) pts.de += 2;
-  if (/[ñ¿¡]/.test(lower)) pts.es += 2;
-  if (/[ãõ]/.test(lower)) pts.pt += 2;
-  if (/[œæêîôù]/.test(lower)) pts.fr += 1.5;
-  if (/[ìò]/.test(lower)) pts.it += 1.5;
-
-  let foreignLang = "de";
-  let foreignScore = pts.de;
-  for (const lang of ["es", "fr", "it", "pt"]) {
-    if (pts[lang] > foreignScore) {
-      foreignLang = lang;
-      foreignScore = pts[lang];
-    }
-  }
-  const foreignWins = foreignScore > pts.en;
-  return {
-    words,
-    pts,
-    foreignScore,
-    bestLang: foreignWins ? foreignLang : "en",
-    bestScore: foreignWins ? foreignScore : pts.en,
-  };
-}
-
-function detectLatinSubLanguage(cleanText) {
-  const cleaned = stripNonProseForLangDetect(cleanText);
-  if (isLatinStopwordListLine(cleaned)) return "en";
-  const { words, pts, bestLang, bestScore } = scoreLatinStopwords(cleaned);
-  if (words.length < 4) return "en";
-  if (bestLang === "en") return "en";
-  const density = bestScore / words.length;
-  // Technical prose carries many identifiers that match no stopword list, so a text with
-  // almost no English evidence may be less dense than ordinary prose.
-  const minDensity = pts.en <= 1 && bestScore >= 6 ? 0.08 : 0.12;
-  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= minDensity) {
-    return bestLang;
-  }
-  return "en";
-}
-
-// Vote of one prose line: its language, or "" when the line is too short or neutral to say
-// anything. Such a line abstains instead of counting as English.
-function classifyLatinLine(line) {
-  const lang = detectLatinSubLanguage(line);
-  if (lang !== "en") return lang;
-  const { pts, foreignScore } = scoreLatinStopwords(stripNonProseForLangDetect(line));
-  if (pts.en < 2 && foreignScore < 4) return "";
-  return "en";
-}
-
-// Latin-script languages are close enough that a stray quoted phrase or language code
-// can win a single line. Decide them per document instead: a non-English Latin language
-// must win both whole-document scoring and a majority of the lines that voted.
-function detectLatinDocumentLanguage(text) {
-  const cleaned = stripNonProseForLangDetect(text);
-  const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
-  const proseLines = [];
-  let decided = 0;
-  for (const rawLine of cleaned.split(/\r?\n+/)) {
-    const line = rawLine.trim();
-    if (line.length < 10 || isLatinStopwordListLine(line)) continue;
-    const words = line.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
-    if (words.length < 4) continue;
-    proseLines.push(line);
-    const vote = classifyLatinLine(line);
-    if (!vote) continue;
-    votes[vote] += 1;
-    decided += 1;
-  }
-  if (proseLines.length === 0) return "en";
-  const wholeWinner = detectLatinSubLanguage(proseLines.join(" "));
-  if (wholeWinner === "en") return "en";
-  return (decided > 0 ? votes[wholeWinner] * 2 > decided : true) ? wholeWinner : "en";
-}
-
-function detectTextLanguage(text) {
-  const clean = stripNonProseForLangDetect(text);
-  const counts = countScriptCharacters(clean);
-  const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
-  if (total === 0) {
-    return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
-  }
-  const ratio = (value) => value / total;
-  const scores = {
-    en: ratio(counts.latin),
-    ko: ratio(counts.hangul),
-    ja: counts.kana > 0 ? ratio(counts.kana + counts.hanzi) : 0,
-    zh: counts.kana === 0 ? ratio(counts.hanzi) : 0,
-    ru: ratio(counts.cyrillic),
-    ar: ratio(counts.arabic),
-    hi: ratio(counts.devanagari),
-    bn: ratio(counts.bengali),
-    ta: ratio(counts.tamil),
-    te: ratio(counts.telugu),
-    th: ratio(counts.thai),
-  };
-  const ranked = Object.keys(scores).sort((a, b) => scores[b] - scores[a]);
-  let lang = ranked[0];
-  const confidence = scores[lang];
-  const secondary = ranked[1];
-  const mixed = Boolean(secondary) && scores[secondary] >= 0.15 && confidence < 0.85;
-  if (lang === "en") {
-    lang = detectLatinSubLanguage(clean);
-  }
-  return {
-    lang,
-    total,
-    confidence,
-    mixed,
-    secondaryLang: secondary || "",
-    secondaryRatio: secondary ? scores[secondary] : 0,
-    scores,
-  };
-}
-
-function toMyMemoryLangCode(lang, targetLang) {
-  const code = String(lang || "en").toLowerCase();
-  const target = String(targetLang || "").toLowerCase();
-  if (code === "zh") return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
-  return code;
-}
-
-function splitLongPieceClient(piece, maxChars) {
-  if (piece.length <= maxChars) return [{ chunk: piece, sepAfter: "" }];
-  const segments = [];
-  let cursor = 0;
-  while (cursor < piece.length) {
-    if (piece.length - cursor <= maxChars) {
-      segments.push({ chunk: piece.slice(cursor), sepAfter: "" });
-      break;
-    }
-    const slice = piece.slice(cursor, cursor + maxChars);
-    let splitAt = -1;
-    const lastNewline = slice.lastIndexOf("\n");
-    if (lastNewline >= Math.floor(maxChars * 0.4)) {
-      splitAt = lastNewline;
-    } else {
-      const sentenceMatches = [...slice.matchAll(/[.!?]\s+/g)];
-      const lastSentence = sentenceMatches.at(-1);
-      if (lastSentence && lastSentence.index >= Math.floor(maxChars * 0.4)) {
-        splitAt = lastSentence.index + 1;
-      } else {
-        const lastSpace = slice.lastIndexOf(" ");
-        if (lastSpace >= Math.floor(maxChars * 0.4)) {
-          splitAt = lastSpace;
-        }
-      }
-    }
-    if (splitAt <= 0) {
-      segments.push({ chunk: slice, sepAfter: "" });
-      cursor += maxChars;
-    } else {
-      const sepStart = cursor + splitAt;
-      const sepMatch = piece.slice(sepStart).match(/^(\s+)/);
-      const sep = sepMatch ? sepMatch[1] : "";
-      segments.push({
-        chunk: piece.slice(cursor, sepStart),
-        sepAfter: sep,
-      });
-      cursor = sepStart + sep.length;
-    }
-  }
-  return segments;
-}
-
-function splitTextSegmentsClient(text, maxChars = 420) {
-  const input = typeof text === "string" ? text : String(text ?? "");
-  if (!input) return [];
-  if (input.length <= maxChars) return [{ chunk: input, sepAfter: "" }];
-
-  const parts = input.split(/(\n{2,})/);
-  const tokens = [];
-  for (let i = 0; i < parts.length; i += 2) {
-    tokens.push({ text: parts[i] ?? "", sep: parts[i + 1] ?? "" });
-  }
-
-  const out = [];
-  let current = "";
-  for (const token of tokens) {
-    if (!token.text && !token.sep) continue;
-    if (token.text.length > maxChars) {
-      if (current) {
-        out.push({ chunk: current, sepAfter: "\n\n" });
-        current = "";
-      }
-      const sub = splitLongPieceClient(token.text, maxChars);
-      for (let j = 0; j < sub.length; j += 1) {
-        const isLast = j === sub.length - 1;
-        out.push({
-          chunk: sub[j].chunk,
-          sepAfter: isLast ? token.sep : sub[j].sepAfter,
-        });
-      }
-      continue;
-    }
-    const candidate = current ? `${current}\n\n${token.text}` : token.text;
-    if (candidate.length > maxChars && current) {
-      out.push({ chunk: current, sepAfter: "\n\n" });
-      current = token.text;
-    } else {
-      current = candidate;
-    }
-  }
-  if (current) {
-    out.push({ chunk: current, sepAfter: "" });
-  }
-  return out;
-}
-
-function detectMyMemorySourceLangClient(text, targetLang) {
-  const info = detectTextLanguage(text);
-  if (info.total < 8 || info.confidence < 0.3) return "autodetect";
-  const lang = LATIN_SCRIPT_LANG_SET.has(info.lang)
-    ? detectLatinDocumentLanguage(text)
-    : info.lang;
-  return toMyMemoryLangCode(lang, targetLang);
-}
-
-function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    throw new Error(`${label} is required.`);
-  }
-  let parsed;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error(`${label} is not a valid URL.`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${label} must use http or https.`);
-  }
-  return parsed;
-}
-
-function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
-  const parsed = assertHttpUrlClient(rawUrl, label);
-  const p = parsed.pathname.replace(/\/+$/, "");
-  if (!p || p === "/") {
-    parsed.pathname = "/v1/chat/completions";
-  } else if (/\/v1$/i.test(p)) {
-    parsed.pathname = `${p}/chat/completions`;
-  }
-  return parsed;
-}
-
-function resolveOpenAiModelsUrl(rawUrl) {
-  const parsed = assertHttpUrlClient(rawUrl, "endpointUrl");
-  const p = parsed.pathname.replace(/\/+$/, "");
-  if (!p || p === "/") {
-    parsed.pathname = "/v1/models";
-  } else if (/\/chat\/completions$/i.test(p)) {
-    parsed.pathname = p.replace(/\/chat\/completions$/i, "/models");
-  } else if (/\/v1$/i.test(p)) {
-    parsed.pathname = `${p}/models`;
-  } else {
-    parsed.pathname = `${p}/models`;
-  }
-  return parsed.toString();
-}
-
-function extractOpenAiContentClient(data) {
-  const content = data?.choices?.[0]?.message?.content;
-  let text = "";
-  if (typeof content === "string") {
-    text = content.trim();
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((part) => (typeof part?.text === "string" ? part.text : ""))
-      .join("")
-      .trim();
-  }
-  return text.replace(/^<think>[\s\S]*?<\/think>\s*/i, "").trim();
-}
-
 function isLocalHostname(hostname) {
   const h = String(hostname || "").toLowerCase();
   return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
@@ -629,23 +159,26 @@ async function translateWithMyMemoryDirect(
     throw new Error("fetch is unavailable for direct MyMemory translation.");
   }
   const targetLang = settings.targetLang;
-  const segments = splitTextSegmentsClient(text, 420);
+  const srcLang = detectMyMemorySourceLang(text, targetLang);
+  const langpair = `${srcLang}|${targetLang}`;
+  const segments = splitTextSegments(text, 420);
   const out = [];
   for (const seg of segments) {
     if (!seg.chunk.trim()) {
       out.push(seg.chunk + seg.sepAfter);
       continue;
     }
-    const srcLang = detectMyMemorySourceLangClient(seg.chunk, targetLang);
     const url =
       `https://api.mymemory.translated.net/get` +
       `?q=${encodeURIComponent(seg.chunk)}` +
-      `&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`;
-    const res = await withTimeout(
-      fetchImpl(url, {
+      `&langpair=${encodeURIComponent(langpair)}`;
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
         method: "GET",
         headers: { Accept: "application/json" },
-      }),
+      },
       timeoutMs,
       "Direct MyMemory request timed out.",
     );
@@ -674,35 +207,30 @@ async function translateWithMyMemoryDirect(
   return out.join("");
 }
 
-function stripThinkPrefix(raw) {
-  const str = typeof raw === "string" ? raw : "";
-  if (/^\s*<think>/i.test(str)) {
-    const endMatch = str.match(/<\/think>\s*/i);
-    if (!endMatch) return "";
-    return str.slice(endMatch.index + endMatch[0].length).trimStart();
-  }
-  return str.replace(/^<think>[\s\S]*?<\/think>\s*/i, "");
-}
-
-function extractOpenAiDeltaText(chunk) {
-  const delta = chunk?.choices?.[0]?.delta?.content;
-  if (typeof delta === "string") return delta;
-  if (Array.isArray(delta)) {
-    return delta
-      .map((part) => (typeof part?.text === "string" ? part.text : ""))
-      .join("");
-  }
-  return "";
-}
-
-async function readOpenAiSseStream(res, onDelta) {
+async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let rawAccum = "";
   let lastEmitted = "";
 
+  const onAbort = () => {
+    try {
+      reader.cancel(signal?.reason).catch(() => {});
+    } catch {
+      // Ignore cancel error
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   const processLine = (line) => {
+    if (signal?.aborted) return;
     const trimmed = line.trim();
     if (!trimmed || !trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
@@ -717,7 +245,7 @@ async function readOpenAiSseStream(res, onDelta) {
     if (!piece) return;
     rawAccum += piece;
     const clean = stripThinkPrefix(rawAccum);
-    if (clean && clean !== lastEmitted) {
+    if (clean && clean !== lastEmitted && !signal?.aborted) {
       lastEmitted = clean;
       try {
         onDelta(clean);
@@ -729,8 +257,9 @@ async function readOpenAiSseStream(res, onDelta) {
 
   try {
     while (true) {
+      if (signal?.aborted) break;
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       let nlIdx;
       while ((nlIdx = buffer.indexOf("\n")) >= 0) {
@@ -739,13 +268,21 @@ async function readOpenAiSseStream(res, onDelta) {
         processLine(line);
       }
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split(/\r?\n/)) {
-        processLine(line);
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
       }
     }
   } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock?.();
     } catch {
@@ -764,7 +301,7 @@ async function translateWithOpenAiDirect(
   if (typeof fetchImpl !== "function") {
     throw new Error("fetch is unavailable for direct OpenAI-compatible translation.");
   }
-  const parsedUrl = resolveOpenAiChatUrl(settings.endpointUrl, "endpointUrl");
+  const parsedUrl = new URL(resolveOpenAiChatUrl(settings.endpointUrl, "endpointUrl"));
   const model = typeof settings.model === "string" ? settings.model.trim() : "";
   if (!model) {
     throw new Error("model is required for openai-compatible engine.");
@@ -796,12 +333,14 @@ async function translateWithOpenAiDirect(
 
   const sendPost = async (bodyObj) => {
     try {
-      return await withTimeout(
-        fetchImpl(parsedUrl.toString(), {
+      return await fetchWithTimeout(
+        fetchImpl,
+        parsedUrl.toString(),
+        {
           method: "POST",
           headers,
           body: JSON.stringify(bodyObj),
-        }),
+        },
         timeoutMs,
         "Local/private LLM endpoint timed out.",
       );
@@ -816,7 +355,7 @@ async function translateWithOpenAiDirect(
         if (isLocalHostname(parsedUrl.hostname)) {
           throw new Error(
             `Could not reach ${parsedUrl.origin} (server offline or blocked by CORS). ` +
-              `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=*).`,
+              `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*).`,
           );
         }
         throw new Error(
@@ -840,7 +379,7 @@ async function translateWithOpenAiDirect(
   if (res.status === 403 && isLocalHostname(parsedUrl.hostname)) {
     throw new Error(
       `Local server ${parsedUrl.origin} rejected the browser request (HTTP 403). ` +
-        `For Ollama, set OLLAMA_ORIGINS=* and restart Ollama.`,
+        `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
     );
   }
   if (!res.ok) {
@@ -854,10 +393,13 @@ async function translateWithOpenAiDirect(
     res.body &&
     typeof res.body.getReader === "function"
   ) {
+    const streamController =
+      typeof AbortController === "function" ? new AbortController() : null;
     const streamed = await withTimeout(
-      readOpenAiSseStream(res, onDelta),
+      readOpenAiSseStream(res, onDelta, { signal: streamController?.signal }),
       timeoutMs,
       "Local/private LLM stream timed out.",
+      streamController,
     );
     if (!streamed) {
       throw new Error("OpenAI-compatible endpoint returned empty stream.");
@@ -866,7 +408,7 @@ async function translateWithOpenAiDirect(
   }
 
   const data = await res.json();
-  const translated = extractOpenAiContentClient(data);
+  const translated = extractOpenAiContent(data);
   if (!translated) {
     throw new Error("OpenAI-compatible endpoint returned empty content.");
   }
@@ -1229,20 +771,6 @@ const LOCAL_MODEL_PROBES = Object.freeze([
   }),
 ]);
 
-function parseProbeModels(probe, data) {
-  if (probe.kind === "ollama") {
-    const list = Array.isArray(data?.models) ? data.models : [];
-    return list
-      .map((item) => (typeof item?.name === "string" ? item.name.trim() : ""))
-      .filter(Boolean);
-  }
-  const list = Array.isArray(data?.data) ? data.data : [];
-  return list
-    .filter((item) => item?.meta?.llamaswap?.type !== "alias")
-    .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
-    .filter(Boolean);
-}
-
 async function detectLocalModelsDirect(
   customEndpointUrl = "",
   {
@@ -1274,16 +802,17 @@ async function detectLocalModelsDirect(
 
   if (trimmedCustom) {
     try {
-      const chatUrl = resolveOpenAiChatUrl(trimmedCustom, "endpointUrl");
+      const chatUrlStr = resolveOpenAiChatUrl(trimmedCustom, "endpointUrl");
+      const chatUrl = new URL(chatUrlStr);
       const modelsUrl = resolveOpenAiModelsUrl(trimmedCustom);
       const exists = LOCAL_MODEL_PROBES.some(
-        (p) => p.endpointUrl.toLowerCase() === chatUrl.toString().toLowerCase(),
+        (p) => p.endpointUrl.toLowerCase() === chatUrlStr.toLowerCase(),
       );
       if (!exists) {
         probes.push({
           engine: chatUrl.host,
           probeUrl: modelsUrl,
-          endpointUrl: chatUrl.toString(),
+          endpointUrl: chatUrlStr,
           kind: "openai",
           custom: true,
         });
@@ -1306,11 +835,13 @@ async function detectLocalModelsDirect(
   const results = await Promise.all(
     probes.map(async (probe) => {
       try {
-        const res = await withTimeout(
-          fetchImpl(probe.probeUrl, {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          probe.probeUrl,
+          {
             method: "GET",
             headers: { Accept: "application/json" },
-          }),
+          },
           timeoutMs,
           `${probe.engine} probe timed out`,
         );

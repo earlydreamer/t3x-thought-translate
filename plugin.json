@@ -2,7 +2,7 @@
   "id": "t3x-thought-translate",
   "apiVersion": 6,
   "name": "Thought Translate",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Translate T3 Code Thought bubbles on demand, automatically, or incrementally while streaming using MyMemory, offline Firefox Bergamot WASM, or local LLM servers (Ollama / LM Studio).",
   "author": "earlydreamer",
   "repository": "https://github.com/earlydreamer/t3x-thought-translate",
@@ -22,7 +22,16 @@
   },
   "permissions": ["ui", "server"],
   "entries": {
-    "web": ["bergamot.js", "translators.js", "web.js"],
+    "web": [
+      "core.js",
+      "bergamot.js",
+      "translators.js",
+      "web/labels.js",
+      "web/dom.js",
+      "web/result-ui.js",
+      "web/settings.js",
+      "web.js"
+    ],
     "styles": ["styles.css"],
     "server": "server.mjs"
   }

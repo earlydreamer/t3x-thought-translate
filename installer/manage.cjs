@@ -27,11 +27,11 @@ function parseArgs(argv) {
   let purgeProfile = false;
   let keepCache = false;
   let yes = false;
-  let noLaunch = false;
   let noSeed = false;
   let source = null;
   let upstreamRef = null;
   let upstreamDir = null;
+  let upstreamSha256 = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
@@ -47,8 +47,8 @@ function parseArgs(argv) {
       keepCache = true;
     } else if (token === "--yes" || token === "-y") {
       yes = true;
-    } else if (token === "--no-launch") {
-      noLaunch = true;
+    } else if (token === "--from-temp") {
+      // Internal flag passed by Uninstall.cmd after copying itself to %TEMP%
     } else if (token === "--no-seed") {
       noSeed = true;
     } else if (token === "--source") {
@@ -72,6 +72,13 @@ function parseArgs(argv) {
       }
       upstreamDir = next;
       i += 1;
+    } else if (token === "--upstream-sha256") {
+      const next = args[i + 1];
+      if (!next || !/^[a-f0-9]{64}$/i.test(next.trim())) {
+        throw new Error("--upstream-sha256 옵션에는 64자리 SHA-256 해시가 필요합니다.");
+      }
+      upstreamSha256 = next.trim().toLowerCase();
+      i += 1;
     } else if (token === "--help" || token === "-h") {
       command = "help";
     } else if (!token.startsWith("-") && !command) {
@@ -92,11 +99,11 @@ function parseArgs(argv) {
     purgeProfile,
     keepCache,
     yes,
-    noLaunch,
     noSeed,
     source,
     upstreamRef,
     upstreamDir,
+    upstreamSha256,
   };
 }
 
@@ -149,6 +156,26 @@ function resolvePaths(baseDir = path.resolve(__dirname, "..")) {
   );
 }
 
+function readFallbackPluginVersion() {
+  for (const rel of [
+    ["..", "plugin", "plugin.json"],
+    ["..", "plugin.json"],
+    ["..", "package.json"],
+  ]) {
+    try {
+      const candidate = path.join(__dirname, ...rel);
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (typeof parsed?.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Ignore malformed candidate and fall through to next file
+    }
+  }
+  return "0.0.0";
+}
+
 function readBundleMetadata(paths) {
   if (paths.pluginDir) {
     const manifestPath = path.join(paths.pluginDir, "plugin.json");
@@ -168,7 +195,7 @@ function readBundleMetadata(paths) {
 
   return {
     pluginId: PLUGIN_ID,
-    pluginVersion: "0.2.0",
+    pluginVersion: readFallbackPluginVersion(),
     pluginName: "Thought Translate",
     upstreamRepo: UPSTREAM_REPO,
   };
@@ -353,7 +380,7 @@ function buildUninstallRegistryArgs({
 }) {
   const entries = [
     ["DisplayName", "REG_SZ", displayName],
-    ["DisplayVersion", "REG_SZ", String(version || "0.2.0")],
+    ["DisplayVersion", "REG_SZ", String(version || readFallbackPluginVersion())],
     ["Publisher", "REG_SZ", PLUGIN_ID],
     ["InstallLocation", "REG_SZ", installDir],
     [
@@ -564,6 +591,7 @@ async function runInstall(opts, paths, meta) {
   const upstream = await ensureUpstreamRepo({
     ref: opts.upstreamRef,
     localDir: opts.upstreamDir,
+    expectedSha256: opts.upstreamSha256,
   });
   console.log(
     `- 업스트림 호스트 v${upstream.pkg.version} (대상 T3 Code ${upstream.pkg.t3Version ?? "unknown"}) ${upstream.cached ? "캐시 사용" : "다운로드 완료"}`,
@@ -731,6 +759,7 @@ function printHelp() {
   --isolated                독립 프로필 및 포트 3775로 분리 설치
   --source <경로>            공식 T3 Code 경로 직접 지정
   --upstream-ref <태그|브랜치> 특정 t3code-extensions 버전 지정 (기본: 최신 릴리즈)
+  --upstream-sha256 <해시>   업스트림 아카이브의 64자리 SHA-256 해시 검증
   --upstream-dir <경로>      로컬 t3code-extensions 폴더 직접 사용
   --no-seed                 플러그인 자동 등록 없이 순정 업스트림만 설치
   --dry-run                 실제 변경 없이 계획만 출력

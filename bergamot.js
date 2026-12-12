@@ -65,6 +65,7 @@ const BERGAMOT_MODEL_PACKAGES = Object.freeze({
 });
 
 const BERGAMOT_IDLE_UNLOAD_MS = 10 * 60 * 1000;
+const BERGAMOT_WORKER_REQUEST_TIMEOUT_MS = 120_000;
 const BERGAMOT_MAX_WORKERS = 2;
 const BERGAMOT_PIVOT_SOURCE_LANGS = Object.freeze(
   Object.keys(BERGAMOT_MODEL_PACKAGES)
@@ -83,11 +84,19 @@ function normalizeBergamotLang(lang) {
   return base || raw;
 }
 
-function detectBergamotSourceLang(text, targetLang) {
-  const info = detectTextLanguage(text);
+function detectBergamotSourceLang(
+  text,
+  _targetLang,
+  {
+    detectTextLanguageFn = detectTextLanguage,
+    detectLatinDocumentLanguageFn = detectLatinDocumentLanguage,
+    latinScriptLangSet = LATIN_SCRIPT_LANG_SET,
+  } = {},
+) {
+  const info = detectTextLanguageFn(text);
   if (info.total === 0) return "en";
-  if (LATIN_SCRIPT_LANG_SET.has(info.lang)) {
-    return detectLatinDocumentLanguage(text);
+  if (latinScriptLangSet.has(info.lang)) {
+    return detectLatinDocumentLanguageFn(text);
   }
   return normalizeBergamotLang(info.lang);
 }
@@ -202,8 +211,15 @@ function splitMixedBergamotLine(maskedLine) {
   return parts.length > 1 ? parts : [{ text: line, sep: "" }];
 }
 
-function detectBergamotSegmentLang(maskedText, docLang) {
-  const info = detectTextLanguage(maskedText);
+function detectBergamotSegmentLang(
+  maskedText,
+  docLang,
+  {
+    detectTextLanguageFn = detectTextLanguage,
+    latinScriptLangSet = LATIN_SCRIPT_LANG_SET,
+  } = {},
+) {
+  const info = detectTextLanguageFn(maskedText);
   if (info.total === 0) return "";
   if (info.total < 6 && info.confidence < 0.7) {
     return normalizeBergamotLang(docLang);
@@ -214,12 +230,19 @@ function detectBergamotSegmentLang(maskedText, docLang) {
   const lang = normalizeBergamotLang(info.lang);
   // Latin-script segments follow the document decision: a quoted German or Spanish
   // example line must not pull its own pivot model for an English bubble.
-  if (LATIN_SCRIPT_LANG_SET.has(lang)) {
+  if (latinScriptLangSet.has(lang)) {
     const doc = normalizeBergamotLang(docLang);
-    return LATIN_SCRIPT_LANG_SET.has(doc) ? doc : "en";
+    return latinScriptLangSet.has(doc) ? doc : "en";
   }
   return lang;
 }
+
+const BERGAMOT_SAFE_PART_PATH_RE = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
+const BERGAMOT_SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const BERGAMOT_GEMM_PRECISION_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const BERGAMOT_MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
+const BERGAMOT_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const BERGAMOT_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 function validateBergamotManifest(manifest) {
   if (!manifest || typeof manifest !== "object" || !manifest.files) {
@@ -230,18 +253,46 @@ function validateBergamotManifest(manifest) {
   if (!f.model || !f.lex || !hasVocab) {
     throw new Error("Incomplete Bergamot model manifest (missing model/lex/vocab).");
   }
+  let gemmPrecision = "int8shiftAlphaAll";
+  if (manifest.gemmPrecision !== undefined && manifest.gemmPrecision !== null) {
+    const trimmed = String(manifest.gemmPrecision).trim();
+    if (!trimmed || !BERGAMOT_GEMM_PRECISION_RE.test(trimmed)) {
+      throw new Error("Invalid gemmPrecision in Bergamot manifest.");
+    }
+    gemmPrecision = trimmed;
+  }
   const fileEntries = Object.entries(f).filter(
     ([, spec]) => spec && Array.isArray(spec.parts) && spec.parts.length > 0,
   );
+  if (fileEntries.length === 0) {
+    throw new Error("Incomplete Bergamot model manifest (no file entries).");
+  }
+  for (const [fileType, spec] of fileEntries) {
+    if (!BERGAMOT_SHA256_HEX_RE.test(String(spec.sha256 || "").trim())) {
+      throw new Error(`Invalid or missing sha256 for ${fileType} in Bergamot manifest.`);
+    }
+    for (const part of spec.parts) {
+      if (
+        !part ||
+        typeof part.path !== "string" ||
+        !BERGAMOT_SAFE_PART_PATH_RE.test(part.path)
+      ) {
+        throw new Error(`Unsafe part path for ${fileType} in Bergamot manifest.`);
+      }
+      if (!BERGAMOT_SHA256_HEX_RE.test(String(part.sha256 || "").trim())) {
+        throw new Error(`Invalid or missing part sha256 for ${fileType} in Bergamot manifest.`);
+      }
+    }
+  }
   const totalBytes = fileEntries.reduce(
     (sum, [, spec]) => sum + (Number(spec.size) || 0),
     0,
   );
+  if (!Number.isFinite(totalBytes) || totalBytes < 0 || totalBytes > BERGAMOT_MAX_MANIFEST_BYTES) {
+    throw new Error("Bergamot manifest totalBytes exceeds limit.");
+  }
   return {
-    gemmPrecision:
-      typeof manifest.gemmPrecision === "string" && manifest.gemmPrecision.trim()
-        ? manifest.gemmPrecision.trim()
-        : "int8shiftAlphaAll",
+    gemmPrecision,
     fileEntries,
     totalBytes,
   };
@@ -570,13 +621,23 @@ function createBergamotManager({
   cachesImpl = typeof caches !== "undefined" ? caches : null,
   WorkerCtor = typeof Worker === "function" ? Worker : null,
   idleUnloadMs = BERGAMOT_IDLE_UNLOAD_MS,
+  workerTimeoutMs = BERGAMOT_WORKER_REQUEST_TIMEOUT_MS,
   maxWorkers = BERGAMOT_MAX_WORKERS,
+  detectTextLanguageFn = typeof detectTextLanguage === "function" ? detectTextLanguage : null,
+  detectLatinDocumentLanguageFn = typeof detectLatinDocumentLanguage === "function" ? detectLatinDocumentLanguage : null,
+  latinScriptLangSet = typeof LATIN_SCRIPT_LANG_SET !== "undefined" ? LATIN_SCRIPT_LANG_SET : null,
 } = {}) {
+  const langDeps = {
+    ...(detectTextLanguageFn ? { detectTextLanguageFn } : {}),
+    ...(detectLatinDocumentLanguageFn ? { detectLatinDocumentLanguageFn } : {}),
+    ...(latinScriptLangSet ? { latinScriptLangSet } : {}),
+  };
   const memoryStore = new Map();
   const listeners = new Set();
   const activeDownloads = new Map();
   const stateByPair = new Map();
   const workerSlots = new Map();
+  let openccDownloadPromise = null;
   let idleTimer = null;
   let nextReqId = 1;
 
@@ -684,49 +745,87 @@ function createBergamotManager({
     }
   }
 
-  async function fetchBytesWithProgress(url, { expectedSha256 = null, onChunk = null } = {}) {
+  async function fetchBytesWithProgress(
+    url,
+    {
+      expectedSha256 = null,
+      onChunk = null,
+      timeoutMs = BERGAMOT_DOWNLOAD_TIMEOUT_MS,
+      maxBytes = BERGAMOT_MAX_DOWNLOAD_BYTES,
+    } = {},
+  ) {
     if (typeof fetchImpl !== "function") {
       throw new Error("fetch is unavailable in this environment.");
     }
-    const res = await fetchImpl(url);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} while downloading ${url}`);
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    if (controller && timeoutMs > 0) {
+      timer = setTimeout(() => controller.abort(), timeoutMs);
     }
     let bytes;
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          chunks.push(value);
-          received += value.byteLength;
-          if (typeof onChunk === "function") {
-            try {
-              onChunk(value.byteLength, received);
-            } catch {
-              // Ignore progress callback error
+    try {
+      const fetchOpts = controller ? { signal: controller.signal } : {};
+      const res = await fetchImpl(url, fetchOpts);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} while downloading ${url}`);
+      }
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              received += value.byteLength;
+              if (received > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+              }
+              chunks.push(value);
+              if (typeof onChunk === "function") {
+                try {
+                  onChunk(value.byteLength, received);
+                } catch {
+                  // Ignore progress callback error
+                }
+              }
             }
+          }
+        } finally {
+          try {
+            reader.releaseLock?.();
+          } catch {
+            // Ignore release error
+          }
+        }
+        bytes = concatUint8Arrays(chunks);
+      } else {
+        bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength > maxBytes) {
+          throw new Error(`Downloaded payload exceeds limit (${maxBytes} B) for ${url}`);
+        }
+        if (typeof onChunk === "function") {
+          try {
+            onChunk(bytes.byteLength, bytes.byteLength);
+          } catch {
+            // Ignore progress callback error
           }
         }
       }
-      bytes = concatUint8Arrays(chunks);
-    } else {
-      bytes = new Uint8Array(await res.arrayBuffer());
-      if (typeof onChunk === "function") {
-        try {
-          onChunk(bytes.byteLength, bytes.byteLength);
-        } catch {
-          // Ignore progress callback error
-        }
-      }
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
 
     if (expectedSha256) {
       const actual = await computeSha256Hex(bytes);
-      if (actual && actual.toLowerCase() !== String(expectedSha256).toLowerCase()) {
+      if (!actual) {
+        throw new Error(
+          `SHA-256 verification unavailable for ${url} (Web Crypto crypto.subtle is required).`,
+        );
+      }
+      if (actual.toLowerCase() !== String(expectedSha256).toLowerCase()) {
         throw new Error(`SHA-256 integrity check failed for ${url}`);
       }
     }
@@ -777,14 +876,23 @@ function createBergamotManager({
     const key = "runtime/opencc-cn2t-1.0.5.js";
     let bytes = await readCacheBytes(key);
     if (!bytes || bytes.byteLength === 0) {
-      bytes = await fetchFromMirrors(
-        `${BERGAMOT_OPENCC.pkg}/${BERGAMOT_OPENCC.jsPath}`,
-        {
-          expectedSha256: BERGAMOT_OPENCC.jsSha256,
-          onChunk: (delta) => onChunk?.(delta),
-        },
-      );
-      await writeCacheBytes(key, bytes, "text/javascript; charset=utf-8");
+      if (!openccDownloadPromise) {
+        openccDownloadPromise = fetchFromMirrors(
+          `${BERGAMOT_OPENCC.pkg}/${BERGAMOT_OPENCC.jsPath}`,
+          {
+            expectedSha256: BERGAMOT_OPENCC.jsSha256,
+            onChunk: (delta) => onChunk?.(delta),
+          },
+        )
+          .then(async (downloaded) => {
+            await writeCacheBytes(key, downloaded, "text/javascript; charset=utf-8");
+            return downloaded;
+          })
+          .finally(() => {
+            openccDownloadPromise = null;
+          });
+      }
+      bytes = await openccDownloadPromise;
     }
     return bytes;
   }
@@ -839,18 +947,27 @@ function createBergamotManager({
     }
     const { pairKey, displayPairKey, postProcess } = spec;
     const needsOpencc = postProcess === "cn2twp";
-    const downloadKey = needsOpencc ? displayPairKey : pairKey;
+    const downloadKey = pairKey;
     const existing = activeDownloads.get(downloadKey);
     if (existing) {
+      let unsub = null;
       if (typeof onProgress === "function") {
-        const unsub = subscribe((k, st) => {
-          if ((k === downloadKey || k === pairKey) && st.phase === "downloading") {
+        unsub = subscribe((k, st) => {
+          if ((k === displayPairKey || k === pairKey) && st.phase === "downloading") {
             onProgress(st);
           }
         });
-        return existing.finally(unsub);
       }
-      return existing;
+      try {
+        const res = await existing;
+        if (needsOpencc && !res.openccBytes) {
+          const openccBytes = await ensureOpenccBytes();
+          return { ...res, displayPairKey, postProcess, openccBytes };
+        }
+        return { ...res, displayPairKey, postProcess };
+      } finally {
+        if (unsub) unsub();
+      }
     }
 
     const work = (async () => {
@@ -976,11 +1093,14 @@ function createBergamotManager({
           }
           const merged =
             partBuffers.length === 1 ? partBuffers[0] : concatUint8Arrays(partBuffers);
-          if (fileSpec.sha256) {
-            const actual = await computeSha256Hex(merged);
-            if (actual && actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
-              throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
-            }
+          const actual = await computeSha256Hex(merged);
+          if (!actual) {
+            throw new Error(
+              `SHA-256 verification unavailable for assembled ${fileType} (Web Crypto crypto.subtle is required).`,
+            );
+          }
+          if (actual.toLowerCase() !== String(fileSpec.sha256).toLowerCase()) {
+            throw new Error(`SHA-256 integrity check failed for assembled ${fileType}`);
           }
           await writeCacheBytes(`models/${pairKey}/${fileType}`, merged);
           files[fileType] = merged;
@@ -1082,6 +1202,7 @@ function createBergamotManager({
     slot.ready = false;
     slot.initPromise = null;
     for (const [, pending] of slot.pendingReqs) {
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error("Bergamot worker was unloaded."));
     }
     slot.pendingReqs.clear();
@@ -1113,9 +1234,9 @@ function createBergamotManager({
       for (const [key, slot] of workerSlots.entries()) {
         if (key === keepPairKey) continue;
         const busy = Boolean(slot.initPromise) || slot.pendingReqs.size > 0;
-        const score = busy ? slot.lastUsed + 1e12 : slot.lastUsed;
-        if (score < victimTime) {
-          victimTime = score;
+        if (busy) continue;
+        if (slot.lastUsed < victimTime) {
+          victimTime = slot.lastUsed;
           victimKey = key;
         }
       }
@@ -1124,17 +1245,27 @@ function createBergamotManager({
     }
   }
 
-  function postWorkerRequest(slot, msg, transferList = []) {
+  function postWorkerRequest(slot, msg, transferList = [], { timeoutMs = workerTimeoutMs } = {}) {
     return new Promise((resolve, reject) => {
       if (!slot || !slot.worker) {
         reject(new Error("Bergamot worker is not running."));
         return;
       }
       const id = nextReqId++;
-      slot.pendingReqs.set(id, { resolve, reject });
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const pending = slot.pendingReqs.get(id);
+          if (!pending) return;
+          slot.pendingReqs.delete(id);
+          reject(new Error(`Bergamot worker request timed out (${msg.type || "request"}).`));
+        }, timeoutMs);
+      }
+      slot.pendingReqs.set(id, { resolve, reject, timer });
       try {
         slot.worker.postMessage({ ...msg, id }, transferList);
       } catch (err) {
+        if (timer !== null) clearTimeout(timer);
         slot.pendingReqs.delete(id);
         reject(err);
       }
@@ -1197,6 +1328,7 @@ function createBergamotManager({
       const pending = slot.pendingReqs.get(data.id);
       if (!pending) return;
       slot.pendingReqs.delete(data.id);
+      if (pending.timer) clearTimeout(pending.timer);
       if (data.type === "error") {
         pending.reject(new Error(data.message || "Bergamot worker error."));
       } else {
@@ -1206,6 +1338,7 @@ function createBergamotManager({
     worker.onerror = (ev) => {
       const err = new Error(ev?.message || "Bergamot worker crashed.");
       for (const [, pending] of slot.pendingReqs) {
+        if (pending.timer) clearTimeout(pending.timer);
         pending.reject(err);
       }
       slot.pendingReqs.clear();
@@ -1289,22 +1422,23 @@ function createBergamotManager({
       return input;
     }
 
-    const docLang = detectBergamotSourceLang(input, toLang);
+    const docLang = detectBergamotSourceLang(input, toLang, langDeps);
     const linePlans = [];
     const pieces = [];
     const charsByLang = new Map();
     let totalDocChars = 0;
 
+    const textLangFn = langDeps.detectTextLanguageFn || detectTextLanguage;
     for (const segIdx of prepared.translatableIndices) {
       const maskedLine = prepared.segments[segIdx].masked;
-      const lineInfo = detectTextLanguage(maskedLine);
+      const lineInfo = textLangFn(maskedLine);
       const rawPieces = lineInfo.mixed
         ? splitMixedBergamotLine(maskedLine)
         : [{ text: maskedLine, sep: "" }];
       const startPieceIdx = pieces.length;
       for (const p of rawPieces) {
-        const pieceInfo = detectTextLanguage(p.text);
-        const fromLang = detectBergamotSegmentLang(p.text, docLang);
+        const pieceInfo = textLangFn(p.text);
+        const fromLang = detectBergamotSegmentLang(p.text, docLang, langDeps);
         const charCount = pieceInfo.total || 0;
         if (fromLang && charCount > 0) {
           totalDocChars += charCount;
