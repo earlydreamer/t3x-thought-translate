@@ -85,7 +85,10 @@ function normalizeBergamotLang(lang) {
 
 function detectBergamotSourceLang(text, targetLang) {
   const info = detectTextLanguage(text);
-  if (info.lang === "en" || info.total === 0) return "en";
+  if (info.total === 0) return "en";
+  if (LATIN_SCRIPT_LANG_SET.has(info.lang)) {
+    return detectLatinDocumentLanguage(text);
+  }
   return normalizeBergamotLang(info.lang);
 }
 
@@ -203,12 +206,19 @@ function detectBergamotSegmentLang(maskedText, docLang) {
   const info = detectTextLanguage(maskedText);
   if (info.total === 0) return "";
   if (info.total < 6 && info.confidence < 0.7) {
-    return docLang;
+    return normalizeBergamotLang(docLang);
   }
   if (info.total < 4 && info.lang === "en" && docLang && docLang !== "en") {
-    return docLang;
+    return normalizeBergamotLang(docLang);
   }
-  return normalizeBergamotLang(info.lang);
+  const lang = normalizeBergamotLang(info.lang);
+  // Latin-script segments follow the document decision: a quoted German or Spanish
+  // example line must not pull its own pivot model for an English bubble.
+  if (LATIN_SCRIPT_LANG_SET.has(lang)) {
+    const doc = normalizeBergamotLang(docLang);
+    return LATIN_SCRIPT_LANG_SET.has(doc) ? doc : "en";
+  }
+  return lang;
 }
 
 function validateBergamotManifest(manifest) {
@@ -1270,6 +1280,8 @@ function createBergamotManager({
     const docLang = detectBergamotSourceLang(input, toLang);
     const linePlans = [];
     const pieces = [];
+    const charsByLang = new Map();
+    let totalDocChars = 0;
 
     for (const segIdx of prepared.translatableIndices) {
       const maskedLine = prepared.segments[segIdx].masked;
@@ -1279,19 +1291,18 @@ function createBergamotManager({
         : [{ text: maskedLine, sep: "" }];
       const startPieceIdx = pieces.length;
       for (const p of rawPieces) {
+        const pieceInfo = detectTextLanguage(p.text);
         const fromLang = detectBergamotSegmentLang(p.text, docLang);
-        const route = fromLang
-          ? resolveBergamotRoute(fromLang, toLang)
-          : { mode: "noop", fromLang: "", toLang, pairKey: "", steps: [] };
-        if (route.mode === "unsupported") {
-          throw new Error(
-            `BergamotUnsupportedPair: 오프라인 모델은 ${route.fromLang}->${route.toLang} 쌍을 지원하지 않습니다. (지원 비영어 출발어: ${BERGAMOT_PIVOT_SOURCE_LANGS.join(", ")})`,
-          );
+        const charCount = pieceInfo.total || 0;
+        if (fromLang && charCount > 0) {
+          totalDocChars += charCount;
+          charsByLang.set(fromLang, (charsByLang.get(fromLang) || 0) + charCount);
         }
         pieces.push({
           text: p.text,
           sep: p.sep,
-          route,
+          fromLang,
+          route: null,
           output: p.text,
         });
       }
@@ -1299,6 +1310,34 @@ function createBergamotManager({
         start: startPieceIdx,
         count: rawPieces.length,
       });
+    }
+
+    // Avoid pulling a ~20MB extra pivot model (e.g. ko->en) for an English bubble
+    // just because of a few quoted words or a short header/footer in another script.
+    for (const piece of pieces) {
+      let fromLang = piece.fromLang;
+      if (
+        fromLang &&
+        fromLang !== docLang &&
+        fromLang !== toLang &&
+        fromLang !== "en"
+      ) {
+        const langChars = charsByLang.get(fromLang) || 0;
+        const share = totalDocChars > 0 ? langChars / totalDocChars : 0;
+        if (langChars < 15 || share < 0.12) {
+          fromLang = docLang;
+        }
+      }
+      const route = fromLang
+        ? resolveBergamotRoute(fromLang, toLang)
+        : { mode: "noop", fromLang: "", toLang, pairKey: "", steps: [] };
+      if (route.mode === "unsupported") {
+        throw new Error(
+          `BergamotUnsupportedPair: 오프라인 모델은 ${route.fromLang}->${route.toLang} 쌍을 지원하지 않습니다. (지원 비영어 출발어: ${BERGAMOT_PIVOT_SOURCE_LANGS.join(", ")})`,
+        );
+      }
+      piece.fromLang = fromLang;
+      piece.route = route;
     }
 
     const pivotBySource = new Map();

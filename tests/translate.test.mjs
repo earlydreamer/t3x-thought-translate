@@ -1050,6 +1050,28 @@ test("translation routes detect non-English source independently of target", asy
   );
 });
 
+test("quoted stopword lists do not pull a foreign pivot model for an English bubble", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const quotedLists = `German stopwords: der die das und ist nicht ein eine mit für auf den dem des sich auch als werden wird sind aber oder wenn dass wir ich muss können.
+
+Spanish stopwords: el la los las que de en por para con una uno como pero más esto esta son está del al muy sobre entre también puede debe.
+
+The detector counts every one of these quoted words as if the prose itself were German or Spanish.`;
+
+  assert.equal(utils.resolveBergamotPair(quotedLists, "ja").pairKey, "en->ja");
+
+  // Real German/Spanish prose must still be routed to its own source model.
+  const germanProse =
+    "Der Plan ist einfach: wir müssen die Datei lesen und dann die Tests laufen lassen. Das ist nicht schwer, aber es dauert.";
+  assert.equal(utils.resolveBergamotPair(germanProse, "ja").pairKey, "de->ja");
+
+  const spanishProse =
+    "El plan es simple: tenemos que leer el archivo y luego ejecutar las pruebas. No es difícil, pero lleva tiempo.";
+  assert.equal(utils.resolveBergamotPair(spanishProse, "ja").pairKey, "es->ja");
+});
+
 test("bergamot offline manager assembles split parts, verifies SHA-256, translates via worker, supports fallback, and removes models", async () => {
   const { host } = createMockHost();
   const utils = await loadTranslatorUtils(host);
@@ -1493,7 +1515,28 @@ test("bergamot offline English-pivot routing, mixed-language segments, 2-slot wo
     const pivotsAfter = await mgr.getInstalledPivotModels();
     assert.deepEqual(pivotsAfter, []);
 
-    // 4. Unsupported source language (Thai -> ko) MUST throw BergamotUnsupportedPair
+    // 4. English reasoning bubble with language-pair tokens (ko->en, en->ja, es->en)
+    //    and brief Korean quotes must ONLY load en->ja (never pull es->en or ko->en).
+    const englishBubbleWithMinorQuotes = [
+      'The user just says "깊생" (deep thinking) while checking ko->en and en->ja routes.',
+      "Route ko->en->ja (en↔X) and compare de->en, es->en, github.com logs.",
+      "Vault: 기록 없음 — pure thought, no state change.",
+      "This should stay strictly on the English to Japanese offline model without extra downloads.",
+    ].join("\n");
+
+    const initsBeforeMinor = workerInits;
+    const minorRes = await client.translate(englishBubbleWithMinorQuotes, {
+      engine: "bergamot",
+      fallbackEngine: "none",
+      targetLang: "ja",
+    });
+    assert.equal(minorRes.usedEngine, "bergamot");
+    assert.equal(workerInits, initsBeforeMinor);
+    assert.ok(!initPairs.includes("es->en"));
+    assert.ok(!initPairs.includes("de->en"));
+    assert.deepEqual(await mgr.getInstalledPivotModels(), []);
+
+    // 5. Unsupported source language (Thai -> ko) MUST throw BergamotUnsupportedPair
     //    and NEVER silently fall back to MyMemory when fallbackEngine is "none".
     await assert.rejects(
       () =>

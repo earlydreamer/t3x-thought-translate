@@ -178,7 +178,11 @@ function stripNonProseForLangDetect(text) {
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
     .replace(/https?:\/\/\S+/g, " ")
-    .replace(/\bXCODE\d+X\b/gi, " ");
+    .replace(/\bXCODE\d+X\b/gi, " ")
+    .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
+    .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
+    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
 }
 
 function countScriptCharacters(text) {
@@ -234,42 +238,67 @@ const LATIN_LANG_STOPWORDS = Object.freeze({
     "the", "and", "is", "are", "to", "of", "that", "this", "with", "for",
     "from", "not", "should", "would", "will", "can", "have", "has", "was",
     "were", "been", "be", "it", "we", "they", "which", "need", "use",
+    "but", "or", "if", "then", "just", "now", "when", "what", "how", "why",
+    "because", "about", "into", "only", "some", "more", "here", "there",
+    "their", "your", "our", "its", "let", "make", "check", "file", "line",
   ]),
   de: new Set([
-    "der", "die", "das", "und", "ist", "nicht", "ein", "eine", "mit", "für",
-    "auf", "den", "dem", "des", "sich", "auch", "als", "werden", "wird",
-    "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss", "können",
+    "der", "das", "und", "ist", "nicht", "ein", "eine", "einem", "einen",
+    "einer", "mit", "für", "auf", "dem", "des", "sich", "auch", "werden",
+    "wird", "sind", "aber", "oder", "wenn", "dass", "wir", "ich", "muss",
+    "können", "diese", "dieser", "haben", "nach", "über",
   ]),
   es: new Set([
-    "el", "la", "los", "las", "que", "de", "en", "por", "para", "con", "una",
-    "uno", "como", "pero", "más", "esto", "esta", "son", "está", "del", "al",
-    "muy", "sobre", "entre", "también", "puede", "debe",
+    "el", "la", "los", "las", "que", "es", "por", "para", "una", "uno",
+    "como", "pero", "más", "esto", "esta", "está", "muy", "sobre", "entre",
+    "también", "puede", "debe", "porque", "cuando", "donde", "hacer",
+    "tiene", "están", "desde", "todo", "todos",
   ]),
   fr: new Set([
     "le", "la", "les", "des", "que", "qui", "dans", "pour", "avec", "une",
     "sur", "pas", "plus", "mais", "est", "sont", "cette", "nous", "vous",
     "comme", "tout", "faire", "être", "aussi", "peut", "aux", "donc",
+    "très", "alors", "entre", "sans", "ceci",
   ]),
   it: new Set([
-    "il", "lo", "la", "gli", "che", "non", "per", "con", "una", "sono",
-    "della", "delle", "degli", "anche", "come", "più", "questo", "questa",
-    "essere", "può", "tutto", "nel", "nella", "sul", "tra", "fra", "quindi",
+    "il", "lo", "la", "gli", "che", "non", "per", "una", "sono", "della",
+    "delle", "degli", "anche", "come", "più", "questo", "questa", "essere",
+    "può", "tutto", "nel", "nella", "sul", "quindi", "perché", "quando",
+    "sempre", "molto", "dopo",
   ]),
   pt: new Set([
-    "que", "não", "para", "com", "uma", "por", "mais", "como", "mas", "dos",
-    "das", "isso", "esta", "este", "são", "está", "também", "pode", "entre",
-    "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+    "que", "não", "para", "uma", "mais", "como", "mas", "dos", "das",
+    "isso", "isto", "esta", "este", "são", "está", "também", "pode",
+    "entre", "sobre", "pelo", "pela", "muito", "fazer", "quando", "precisa",
+    "porque", "ainda", "depois", "agora", "você", "apenas",
   ]),
 });
 
+const LATIN_SCRIPT_LANGS = Object.freeze(["en", "de", "es", "fr", "it", "pt"]);
+const LATIN_SCRIPT_LANG_SET = new Set(LATIN_SCRIPT_LANGS);
+
+function isLatinStopwordListLine(line) {
+  const words = String(line ?? "").toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+  if (words.length < 4) return false;
+  let hits = 0;
+  for (const word of words) {
+    if (LATIN_SCRIPT_LANGS.some((lang) => LATIN_LANG_STOPWORDS[lang].has(word))) {
+      hits += 1;
+    }
+  }
+  return hits / words.length >= 0.8;
+}
+
 function detectLatinSubLanguage(cleanText) {
-  const lower = String(cleanText || "").toLowerCase();
+  const cleaned = stripNonProseForLangDetect(cleanText);
+  if (isLatinStopwordListLine(cleaned)) return "en";
+  const lower = cleaned.toLowerCase();
   const words = lower.match(/[a-z\u00c0-\u024f]+/g) || [];
-  if (words.length < 2) return "en";
+  if (words.length < 4) return "en";
 
   const pts = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
   for (const w of words) {
-    for (const lang of Object.keys(pts)) {
+    for (const lang of LATIN_SCRIPT_LANGS) {
       if (LATIN_LANG_STOPWORDS[lang].has(w)) {
         pts[lang] += 1;
       }
@@ -293,9 +322,32 @@ function detectLatinSubLanguage(cleanText) {
   }
 
   if (bestLang === "en") return "en";
-  if (bestScore >= 3 && bestScore >= pts.en + 2) return bestLang;
-  if (pts.en === 0 && bestScore >= 2) return bestLang;
+  const density = bestScore / words.length;
+  if (bestScore >= 4 && bestScore >= pts.en * 2 + 2 && density >= 0.12) {
+    return bestLang;
+  }
   return "en";
+}
+
+// Latin-script languages are close enough that a stray quoted phrase or language code
+// can win a single line. Decide them per document instead: a non-English Latin language
+// must win both whole-document scoring and a majority of real prose lines.
+function detectLatinDocumentLanguage(text) {
+  const cleaned = stripNonProseForLangDetect(text);
+  const votes = { en: 0, de: 0, es: 0, fr: 0, it: 0, pt: 0 };
+  const proseLines = [];
+  for (const rawLine of cleaned.split(/\r?\n+/)) {
+    const line = rawLine.trim();
+    if (line.length < 10 || isLatinStopwordListLine(line)) continue;
+    const words = line.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
+    if (words.length < 4) continue;
+    votes[detectLatinSubLanguage(line)] += 1;
+    proseLines.push(line);
+  }
+  if (proseLines.length === 0) return "en";
+  const wholeWinner = detectLatinSubLanguage(proseLines.join(" "));
+  if (wholeWinner === "en") return "en";
+  return votes[wholeWinner] * 2 > proseLines.length ? wholeWinner : "en";
 }
 
 function detectTextLanguage(text) {
@@ -435,7 +487,10 @@ function splitTextSegmentsClient(text, maxChars = 420) {
 function detectMyMemorySourceLangClient(text, targetLang) {
   const info = detectTextLanguage(text);
   if (info.total < 8 || info.confidence < 0.3) return "autodetect";
-  return toMyMemoryLangCode(info.lang, targetLang);
+  const lang = LATIN_SCRIPT_LANG_SET.has(info.lang)
+    ? detectLatinDocumentLanguage(text)
+    : info.lang;
+  return toMyMemoryLangCode(lang, targetLang);
 }
 
 function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
