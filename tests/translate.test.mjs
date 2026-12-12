@@ -2615,3 +2615,40 @@ test("internal exceptions stay English/coded and presentation formatTranslationE
     }
   }
 });
+
+test("language options use native endonyms across all 25 target languages and UI languages", async () => {
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { VALID_TARGET_LANGS, TARGET_LANGS, UI_LANGS } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { VALID_TARGET_LANGS, TARGET_LANGS, UI_LANGS };`,
+  )(createMockHost().host);
+
+  assert.deepEqual(
+    TARGET_LANGS.map((item) => item.id),
+    [...VALID_TARGET_LANGS],
+  );
+  for (const item of TARGET_LANGS) {
+    assert.equal(typeof item.label, "string");
+    assert.ok(item.label.trim().length > 0);
+    assert.ok(item.label.includes(`(${item.id})`), `Missing id tag in ${item.label}`);
+  }
+  const byId = Object.fromEntries(TARGET_LANGS.map((item) => [item.id, item.label]));
+  assert.equal(byId.ko, "한국어 (ko)");
+  assert.equal(byId.en, "English (en)");
+  assert.equal(byId.ja, "日本語 (ja)");
+  assert.equal(byId["zh-CN"], "简体中文 (zh-CN)");
+  assert.equal(byId["zh-TW"], "繁體中文 (zh-TW)");
+  assert.equal(byId.es, "Español (es)");
+  assert.equal(byId.th, "ไทย (th)");
+
+  assert.equal(UI_LANGS.ko.ko, "한국어");
+  assert.equal(UI_LANGS.ko.en, "한국어");
+  assert.equal(UI_LANGS.en.ko, "English");
+  assert.equal(UI_LANGS.en.en, "English");
+});
