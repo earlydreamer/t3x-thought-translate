@@ -108,7 +108,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, normalizeSettings, hashText, looksLikeTargetLang, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -1002,6 +1002,52 @@ test("bergamot model catalog, code/newline protection, and worker script builder
   // Worker source includes glue wrapper and handler
   const workerSrc = utils.buildBergamotWorkerSource("var Module = typeof Module !== 'undefined' ? Module : {};");
   assert.doesNotThrow(() => new Function(workerSrc));
+});
+
+test("source language detection works for non-English and mixed text", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.detectTextLanguage("안녕하세요 테스트입니다.").lang, "ko");
+  assert.equal(utils.detectTextLanguage("This is an English reasoning text.").lang, "en");
+  assert.equal(utils.detectTextLanguage("こんにちは世界").lang, "ja");
+
+  const mixed = utils.detectTextLanguage("Hello world 안녕하세요 테스트입니다.");
+  assert.equal(mixed.mixed, true);
+  assert.ok(mixed.secondaryRatio >= 0.15);
+
+  const coded = utils.detectTextLanguage("함수는 `extractTextFromHidden()`를 호출합니다.");
+  assert.equal(coded.lang, "ko");
+
+  assert.equal(utils.toMyMemoryLangCode("zh", "zh-TW"), "zh-TW");
+  assert.equal(utils.toMyMemoryLangCode("zh", "ko"), "zh-CN");
+});
+
+test("translation routes detect non-English source independently of target", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(
+    utils.resolveBergamotPair("안녕하세요 테스트입니다", "ja").pairKey,
+    "ko->ja",
+  );
+  assert.equal(
+    utils.resolveBergamotPair("안녕하세요 테스트입니다", "en").pairKey,
+    "ko->en",
+  );
+  assert.equal(
+    utils.resolveBergamotPair("This is English text", "ja").pairKey,
+    "en->ja",
+  );
+
+  assert.equal(
+    utils.detectMyMemorySourceLangClient("안녕하세요 테스트입니다", "ja"),
+    "ko",
+  );
+  assert.equal(
+    utils.detectMyMemorySourceLangClient("Hello world, this is English.", "ja"),
+    "en",
+  );
 });
 
 test("bergamot offline manager assembles split parts, verifies SHA-256, translates via worker, supports fallback, and removes models", async () => {

@@ -171,6 +171,99 @@ function looksLikeTargetLang(text, targetLang) {
   return false;
 }
 
+// `bergamot.js`와 `translators.js`는 같은 new Function 스코프에서 합쳐지므로
+// 이 함수들을 양쪽에서 함께 쓸 수 있다.
+function countScriptCharacters(text) {
+  const clean = String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ");
+  const counts = {
+    latin: 0,
+    hangul: 0,
+    kana: 0,
+    hanzi: 0,
+    cyrillic: 0,
+    arabic: 0,
+    devanagari: 0,
+    bengali: 0,
+    tamil: 0,
+    telugu: 0,
+    thai: 0,
+  };
+  for (let i = 0; i < clean.length; i += 1) {
+    const c = clean.charCodeAt(i);
+    if ((c >= 0xac00 && c <= 0xd7a3) || (c >= 0x3131 && c <= 0x318e)) {
+      counts.hangul += 1;
+    } else if ((c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff)) {
+      counts.kana += 1;
+    } else if (c >= 0x4e00 && c <= 0x9fff) {
+      counts.hanzi += 1;
+    } else if (c >= 0x0400 && c <= 0x04ff) {
+      counts.cyrillic += 1;
+    } else if (c >= 0x0600 && c <= 0x06ff) {
+      counts.arabic += 1;
+    } else if (c >= 0x0900 && c <= 0x097f) {
+      counts.devanagari += 1;
+    } else if (c >= 0x0980 && c <= 0x09ff) {
+      counts.bengali += 1;
+    } else if (c >= 0x0b80 && c <= 0x0bff) {
+      counts.tamil += 1;
+    } else if (c >= 0x0c00 && c <= 0x0c7f) {
+      counts.telugu += 1;
+    } else if (c >= 0x0e00 && c <= 0x0e7f) {
+      counts.thai += 1;
+    } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      counts.latin += 1;
+    }
+  }
+  return counts;
+}
+
+function detectTextLanguage(text) {
+  const counts = countScriptCharacters(text);
+  const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
+  if (total === 0) {
+    return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
+  }
+  const ratio = (value) => value / total;
+  const scores = {
+    en: ratio(counts.latin),
+    ko: ratio(counts.hangul),
+    ja: ratio(counts.kana + counts.hanzi * 0.5),
+    zh: counts.kana === 0 ? ratio(counts.hanzi) : 0,
+    ru: ratio(counts.cyrillic),
+    ar: ratio(counts.arabic),
+    hi: ratio(counts.devanagari),
+    bn: ratio(counts.bengali),
+    ta: ratio(counts.tamil),
+    te: ratio(counts.telugu),
+    th: ratio(counts.thai),
+  };
+  if (counts.kana >= 2) scores.ja = Math.max(scores.ja, 0.6);
+  const ranked = Object.keys(scores).sort((a, b) => scores[b] - scores[a]);
+  const lang = ranked[0];
+  const confidence = scores[lang];
+  const secondary = ranked[1];
+  const mixed = Boolean(secondary) && scores[secondary] >= 0.15 && confidence < 0.85;
+  return {
+    lang,
+    total,
+    confidence,
+    mixed,
+    secondaryLang: secondary || "",
+    secondaryRatio: secondary ? scores[secondary] : 0,
+    scores,
+  };
+}
+
+function toMyMemoryLangCode(lang, targetLang) {
+  const code = String(lang || "en").toLowerCase();
+  const target = String(targetLang || "").toLowerCase();
+  if (code === "zh") return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
+  return code;
+}
+
 function splitLongPieceClient(piece, maxChars) {
   if (piece.length <= maxChars) return [{ chunk: piece, sepAfter: "" }];
   const segments = [];
@@ -259,21 +352,9 @@ function splitTextSegmentsClient(text, maxChars = 420) {
 }
 
 function detectMyMemorySourceLangClient(text, targetLang) {
-  const targetBase = String(targetLang || "").toLowerCase().split("-")[0];
-  if (targetBase === "en") return "autodetect";
-  const clean = String(text || "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
-  const latin = clean.match(/[A-Za-z]/g)?.length ?? 0;
-  const nonLatin =
-    clean.match(
-      /[\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-    )?.length ?? 0;
-  if (latin > 0 && nonLatin / Math.max(1, latin + nonLatin) < 0.05) {
-    return "en";
-  }
-  return "autodetect";
+  const info = detectTextLanguage(text);
+  if (info.total < 8 || info.confidence < 0.3) return "autodetect";
+  return toMyMemoryLangCode(info.lang, targetLang);
 }
 
 function assertHttpUrlClient(rawUrl, label = "endpointUrl") {
@@ -702,14 +783,35 @@ function createTranslationClient(
           "Offline Firefox Bergamot engine is unavailable in this runtime.",
         );
       }
-      const translatedText = await bergamot.translate(text, settings, {
-        onStatus,
-      });
-      return {
-        translatedText,
-        usedEngine: adapter.id,
-        cached: false,
-      };
+      try {
+        const translatedText = await bergamot.translate(text, settings, {
+          onStatus,
+        });
+        return {
+          translatedText,
+          usedEngine: adapter.id,
+          cached: false,
+        };
+      } catch (error) {
+        if (!String(error?.message ?? error).startsWith("BergamotUnsupportedPair:")) {
+          throw error;
+        }
+        if (typeof onStatus === "function") {
+          onStatus({
+            phase: "engine-fallback",
+            from: "bergamot",
+            to: "mymemory",
+            reason: String(error?.message ?? error),
+          });
+        }
+        const translatedText = await translateWithMyMemoryDirect(text, settings);
+        return {
+          translatedText,
+          usedEngine: "mymemory",
+          usedFallback: true,
+          cached: false,
+        };
+      }
     }
 
     const preferDirectStream =

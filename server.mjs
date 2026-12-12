@@ -169,21 +169,38 @@ function extractOpenAiContent(data) {
 }
 
 function detectMyMemorySourceLang(text, targetLang) {
-  const targetBase = String(targetLang || "").toLowerCase().split("-")[0];
-  if (targetBase === "en") return "autodetect";
   const clean = String(text || "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
     .replace(/https?:\/\/\S+/g, " ");
-  const latin = clean.match(/[A-Za-z]/g)?.length ?? 0;
-  const nonLatin =
-    clean.match(
-      /[\uAC00-\uD7A3\u3131-\u318E\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g,
-    )?.length ?? 0;
-  if (latin > 0 && nonLatin / Math.max(1, latin + nonLatin) < 0.05) {
-    return "en";
+  const count = (pattern) => clean.match(pattern)?.length ?? 0;
+  const latin = count(/[A-Za-z]/g);
+  const hangul = count(/[\uAC00-\uD7A3\u3131-\u318E]/g);
+  const kana = count(/[\u3040-\u309F\u30A0-\u30FF]/g);
+  const hanzi = count(/[\u4E00-\u9FFF]/g);
+  const scores = [
+    ["en", latin],
+    ["ko", hangul],
+    ["ja", kana + hanzi * 0.5],
+    ["zh", kana ? 0 : hanzi],
+    ["ru", count(/[\u0400-\u04FF]/g)],
+    ["ar", count(/[\u0600-\u06FF]/g)],
+    ["hi", count(/[\u0900-\u097F]/g)],
+    ["bn", count(/[\u0980-\u09FF]/g)],
+    ["ta", count(/[\u0B80-\u0BFF]/g)],
+    ["te", count(/[\u0C00-\u0C7F]/g)],
+    ["th", count(/[\u0E00-\u0E7F]/g)],
+  ];
+  const total = scores.reduce((sum, [, score]) => sum + score, 0);
+  if (total < 8) return "autodetect";
+  scores.sort((a, b) => b[1] - a[1]);
+  const [lang, score] = scores[0];
+  if (score / total < 0.3) return "autodetect";
+  if (lang === "zh") {
+    const target = String(targetLang || "").toLowerCase();
+    return target.startsWith("zh-tw") || target.startsWith("zh-hant") ? "zh-TW" : "zh-CN";
   }
-  return "autodetect";
+  return lang;
 }
 
 async function parseJsonResponse(res, providerLabel) {

@@ -78,44 +78,9 @@ function normalizeBergamotLang(lang) {
 }
 
 function detectBergamotSourceLang(text, targetLang) {
-  const target = normalizeBergamotLang(targetLang);
-  if (target !== "en") {
-    return "en";
-  }
-  const clean = String(text || "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`\n]*`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ");
-  let hangul = 0;
-  let kana = 0;
-  let hanzi = 0;
-  let cyrillic = 0;
-  let arabic = 0;
-  let latin = 0;
-  for (let i = 0; i < clean.length; i += 1) {
-    const c = clean.charCodeAt(i);
-    if ((c >= 0xac00 && c <= 0xd7a3) || (c >= 0x3131 && c <= 0x318e)) {
-      hangul += 1;
-    } else if ((c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff)) {
-      kana += 1;
-    } else if (c >= 0x4e00 && c <= 0x9fff) {
-      hanzi += 1;
-    } else if (c >= 0x0400 && c <= 0x04ff) {
-      cyrillic += 1;
-    } else if (c >= 0x0600 && c <= 0x06ff) {
-      arabic += 1;
-    } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
-      latin += 1;
-    }
-  }
-  const total = hangul + kana + hanzi + cyrillic + arabic + latin;
-  if (total === 0) return "en";
-  if (hangul >= kana && hangul >= hanzi && hangul / total >= 0.15) return "ko";
-  if (kana >= 3 && (kana + hanzi) / total >= 0.15) return "ja";
-  if (hanzi / total >= 0.15) return "zh";
-  if (cyrillic / total >= 0.2) return "ru";
-  if (arabic / total >= 0.2) return "ar";
-  return "en";
+  const info = detectTextLanguage(text);
+  if (info.lang === "en" || info.total === 0) return "en";
+  return normalizeBergamotLang(info.lang);
 }
 
 function resolveBergamotPair(text, targetLang) {
@@ -1125,6 +1090,11 @@ function createBergamotManager({
     const pair = resolveBergamotPair(input, settings?.targetLang || "ko");
     if (pair.fromLang === pair.toLang) {
       return input;
+    }
+    if (!getBergamotModelSpec(pair.fromLang, pair.toLang)) {
+      throw new Error(
+        `BergamotUnsupportedPair: 오프라인 모델은 ${pair.fromLang}->${pair.toLang} 쌍을 지원하지 않습니다.`,
+      );
     }
 
     const prepared = prepareBergamotSegments(input);
