@@ -7,6 +7,9 @@ function Settings({ ui }) {
   host.useLang();
   const mountedRef = React.useRef(true);
   const pullAbortRef = React.useRef(null);
+  const installingRef = React.useRef(false);
+  const scanSeqRef = React.useRef(0);
+  const userPickedRecRef = React.useRef(false);
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -23,7 +26,10 @@ function Settings({ ui }) {
   const [cacheMessage, setCacheMessage] = React.useState("");
   const [clearing, setClearing] = React.useState(false);
   const [selectedRecId, setSelectedRecId] = React.useState(
-    RECOMMENDED_OLLAMA_MODELS[0]?.id || "plamo-3-translate-0.8b-q4",
+    () =>
+      getDefaultRecommendedModelForTarget(settings.targetLang)?.id ||
+      RECOMMENDED_OLLAMA_MODELS[0]?.id ||
+      "plamo-3-translate-0.8b-q4",
   );
   const [ollamaPullState, setOllamaPullState] = React.useState({
     busy: false,
@@ -62,14 +68,26 @@ function Settings({ ui }) {
   });
 
   const updateSettings = (patch) => {
-    host.storage.set("settings", { ...settings, ...patch });
+    const latest = normalizeSettings(
+      host.storage.get("settings", DEFAULT_SETTINGS),
+    );
+    host.storage.set("settings", { ...latest, ...patch });
   };
 
+  React.useEffect(() => {
+    if (userPickedRecRef.current || ollamaPullState.busy) return;
+    const def = getDefaultRecommendedModelForTarget(settings.targetLang);
+    if (def?.id && def.id !== selectedRecId) {
+      setSelectedRecId(def.id);
+    }
+  }, [settings.targetLang]);
+
   const runLocalModelScan = async (customEndpoint = settings.endpointUrl) => {
+    const seq = ++scanSeqRef.current;
     setLocalScan((prev) => ({ ...prev, loading: true }));
     try {
       const res = await detectLocalModels(host, customEndpoint);
-      if (!mountedRef.current) return null;
+      if (!mountedRef.current || seq !== scanSeqRef.current) return null;
       setLocalScan({
         loading: false,
         models: res.models || [],
@@ -85,7 +103,7 @@ function Settings({ ui }) {
       });
       return res;
     } catch {
-      if (!mountedRef.current) return null;
+      if (!mountedRef.current || seq !== scanSeqRef.current) return null;
       setLocalScan({
         loading: false,
         models: [],
@@ -222,10 +240,11 @@ function Settings({ ui }) {
   React.useEffect(() => {
     if (!usesLocalLlm) return;
     let active = true;
+    const seq = ++scanSeqRef.current;
     setLocalScan((prev) => ({ ...prev, loading: true }));
     detectLocalModels(host, settings.endpointUrl)
       .then((res) => {
-        if (!active) return;
+        if (!active || seq !== scanSeqRef.current) return;
         setLocalScan({
           loading: false,
           models: res.models || [],
@@ -241,7 +260,7 @@ function Settings({ ui }) {
         });
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || seq !== scanSeqRef.current) return;
         setLocalScan({
           loading: false,
           models: [],
@@ -342,11 +361,15 @@ function Settings({ ui }) {
   const lmStudioDownloadSupported = Boolean(
     localScan.capabilities?.lmStudioDownload,
   );
-  const recommendedMode =
-    ollamaDetected || ollamaCorsBlocked
-      ? "ollama"
-      : lmStudioDetected
-        ? "lmstudio"
+  const canAutoDownloadLmStudio =
+    lmStudioDownloadSupported &&
+    !(lmStudioCorsBlocked && localScan.backendUnavailable);
+  const recommendedMode = ollamaDetected
+    ? "ollama"
+    : lmStudioDetected
+      ? "lmstudio"
+      : ollamaCorsBlocked
+        ? "ollama"
         : "preview";
   const showOllamaInstallGuide =
     usesLocalLlm &&
@@ -421,7 +444,8 @@ function Settings({ ui }) {
     abortCode,
     onCompleted,
   }) => {
-    if (ollamaPullState.busy) return;
+    if (installingRef.current || ollamaPullState.busy) return;
+    installingRef.current = true;
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     pullAbortRef.current = controller;
@@ -455,6 +479,18 @@ function Settings({ ui }) {
       });
       if (!mountedRef.current) return;
       setOllamaPullState({
+        busy: true,
+        modelId: spec.id,
+        percent: 100,
+        completed: spec.sizeBytes,
+        total: spec.sizeBytes,
+        status: "verifying",
+        viaBackend: false,
+        error: "",
+      });
+      await onCompleted(res, spec);
+      if (!mountedRef.current) return;
+      setOllamaPullState({
         busy: false,
         modelId: "",
         percent: 100,
@@ -464,7 +500,6 @@ function Settings({ ui }) {
         viaBackend: false,
         error: "",
       });
-      await onCompleted(res, spec);
     } catch (error) {
       if (!mountedRef.current) return;
       if (error?.code === abortCode) {
@@ -491,6 +526,7 @@ function Settings({ ui }) {
         });
       }
     } finally {
+      installingRef.current = false;
       if (pullAbortRef.current === controller) {
         pullAbortRef.current = null;
       }
@@ -519,23 +555,45 @@ function Settings({ ui }) {
       invoke: ({ spec, signal, onProgress }) =>
         downloadRecommendedLmStudioModel(host, spec.id, { signal, onProgress }),
       onCompleted: async (res, spec) => {
-        const scanRes = await runLocalModelScan(LOCAL_LM_STUDIO_CHAT_URL);
+        const findHit = (scanRes) =>
+          (scanRes?.models || []).find(
+            (m) =>
+              (m.engine === "LM Studio" ||
+                m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
+              matchesRecommendedLmStudioModel(
+                spec,
+                m.model,
+                m.quantization || "",
+              ),
+          );
+        let scanRes = await runLocalModelScan(LOCAL_LM_STUDIO_CHAT_URL);
         if (!mountedRef.current) return;
-        const hit = (scanRes?.models || []).find(
-          (m) =>
-            (m.engine === "LM Studio" ||
-              m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
-            matchesRecommendedLmStudioModel(
-              spec,
-              m.model,
-              m.quantization || "",
+        let hit = findHit(scanRes);
+        if (!hit) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          if (!mountedRef.current) return;
+          scanRes = await runLocalModelScan(LOCAL_LM_STUDIO_CHAT_URL);
+          if (!mountedRef.current) return;
+          hit = findHit(scanRes);
+        }
+        if (hit?.model) {
+          updateSettings({
+            endpointUrl:
+              hit.endpointUrl || res?.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
+            model: hit.model,
+          });
+        } else {
+          updateSettings({
+            endpointUrl: res?.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
+          });
+          setRecCopyNotice(
+            uiLabel(
+              "다운로드 완료 — '다시 감지' 후 모델을 선택해 주세요.",
+              "Downloaded — click Refresh to select the model.",
+              settings,
             ),
-        );
-        updateSettings({
-          endpointUrl:
-            hit?.endpointUrl || res?.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
-          model: hit?.model || spec.lmStudioCliModel,
-        });
+          );
+        }
       },
     });
 
@@ -705,11 +763,8 @@ function Settings({ ui }) {
     }
 
     if (recommendedMode === "lmstudio") {
-      const canAutoDownload =
-        lmStudioDownloadSupported &&
-        !(lmStudioCorsBlocked && localScan.backendUnavailable);
       return [
-        canAutoDownload
+        canAutoDownloadLmStudio
           ? h(
               ui.Button,
               {
@@ -1265,6 +1320,7 @@ function Settings({ ui }) {
                 ollamaCorsBlocked,
                 backendUnavailable: localScan.backendUnavailable,
                 lmStudioDownloadSupported,
+                canAutoDownload: canAutoDownloadLmStudio,
               },
             )}${recCopyNotice ? ` · ${recCopyNotice}` : ""}`,
             control: h(
@@ -1277,6 +1333,7 @@ function Settings({ ui }) {
                   disabled: ollamaPullState.busy,
                   onValueChange: (v) => {
                     if (v && getRecommendedOllamaModel(v)) {
+                      userPickedRecRef.current = true;
                       setSelectedRecId(v);
                       setRecCopyNotice("");
                     }

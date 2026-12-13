@@ -184,6 +184,20 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
+  if (error?.code === "ERR_LMSTUDIO_JOB_NOT_FOUND") {
+    return uiLabel(
+      "LM Studio 다운로드 작업을 찾을 수 없습니다. LM Studio가 재시작되었거나 작업이 만료되었으니 다시 시도해 주세요.",
+      "LM Studio download job was not found. LM Studio may have restarted or the job expired; please try again.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_LMSTUDIO_STATUS_FAILED") {
+    return uiLabel(
+      `LM Studio 다운로드 상태 확인에 실패했습니다: ${error?.message || "unknown error"}`,
+      `Failed to check LM Studio download status: ${error?.message || "unknown error"}`,
+      settings,
+    );
+  }
   if (error?.code === "ERR_TIMEOUT") {
     return uiLabel(
       `번역 요청 시간이 초과되었습니다. (${error?.message || "timeout"})`,
@@ -411,6 +425,7 @@ function formatRecommendedLocalDescription(
     ollamaCorsBlocked = false,
     backendUnavailable = false,
     lmStudioDownloadSupported = true,
+    canAutoDownload = true,
   } = {},
 ) {
   const modelName = spec?.name || "Local Translation Model";
@@ -424,8 +439,33 @@ function formatRecommendedLocalDescription(
   );
   const sizePart = spec?.sizeBytes ? formatMb(spec.sizeBytes) : "";
   const isTargetPull = pullState?.modelId === spec?.id;
+  const targetLangKey = settings?.targetLang || "ko";
+  const targetSupported =
+    !Array.isArray(spec?.supportedTargets) ||
+    spec.supportedTargets.includes(targetLangKey);
+  const targetWarning = !targetSupported
+    ? uiLabel(
+        ` ⚠ 현재 목표 언어(${targetLangKey})는 미지원이므로 Hy-MT3 1.8B를 권장합니다.`,
+        ` ⚠ Current target language (${targetLangKey}) is unsupported; Hy-MT3 1.8B is recommended.`,
+        settings,
+      )
+    : "";
 
   if (pullState?.busy && isTargetPull) {
+    if (pullState.status === "verifying") {
+      return uiLabel(
+        `${modelName} 설치 완료, 모델 목록 확인 중…`,
+        `${modelName} installed, verifying model list…`,
+        settings,
+      );
+    }
+    if (pullState.status === "paused") {
+      return uiLabel(
+        `${modelName} 다운로드가 LM Studio에서 일시정지되었습니다. LM Studio에서 재개하거나 취소를 누르세요.`,
+        `Download of ${modelName} is paused in LM Studio. Resume in LM Studio or click Cancel.`,
+        settings,
+      );
+    }
     if (
       mode === "ollama" &&
       (pullState.status === "backend-pulling" || pullState.percent === null)
@@ -468,16 +508,16 @@ function formatRecommendedLocalDescription(
 
   if (installed) {
     return uiLabel(
-      `${modelName} 설치됨${sizePart ? ` (${sizePart})` : ""}. 번역 시 공식 번역 프롬프트가 자동 적용됩니다. 라이선스: ${licenseNote} (${vramNote})`,
-      `${modelName} installed${sizePart ? ` (${sizePart})` : ""}. Uses its official translation prompt automatically. License: ${licenseNote} (${vramNote})`,
+      `${modelName} 설치됨${sizePart ? ` (${sizePart})` : ""}. 번역 시 공식 번역 프롬프트가 자동 적용됩니다. 라이선스: ${licenseNote} (${vramNote})${targetWarning}`,
+      `${modelName} installed${sizePart ? ` (${sizePart})` : ""}. Uses its official translation prompt automatically. License: ${licenseNote} (${vramNote})${targetWarning}`,
       settings,
     );
   }
 
   if (mode === "preview") {
     return uiLabel(
-      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama나 LM Studio를 실행한 뒤 '다시 감지'를 누르면 여기서 바로 내려받아 사용할 수 있습니다. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) 라이선스: ${licenseNote}`,
-      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Start Ollama or LM Studio and click Refresh to download and use it here. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) License: ${licenseNote}`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama나 LM Studio를 실행한 뒤 '다시 감지'를 누르면 여기서 바로 내려받아 사용할 수 있습니다. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) 라이선스: ${licenseNote}${targetWarning}`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Start Ollama or LM Studio and click Refresh to download and use it here. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) License: ${licenseNote}${targetWarning}`,
       settings,
     );
   }
@@ -485,29 +525,36 @@ function formatRecommendedLocalDescription(
   if (mode === "lmstudio") {
     if (!lmStudioDownloadSupported) {
       return uiLabel(
-        `${modelName}${sizePart ? ` (${sizePart})` : ""}. 현재 LM Studio 버전에서는 원클릭 다운로드를 지원하지 않습니다. 터미널에서 \`lms get ${spec?.lmStudioCliModel || ""}\` 를 실행한 뒤 '다시 감지'를 누르세요. 라이선스: ${licenseNote}`,
-        `${modelName}${sizePart ? ` (${sizePart})` : ""}. This LM Studio version does not support one-click downloads. Run \`lms get ${spec?.lmStudioCliModel || ""}\` in a terminal and click Refresh. License: ${licenseNote}`,
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. 현재 LM Studio 버전에서는 원클릭 다운로드를 지원하지 않습니다. 터미널에서 \`lms get ${spec?.lmStudioCliModel || ""}\` 를 실행한 뒤 '다시 감지'를 누르세요. 라이선스: ${licenseNote}${targetWarning}`,
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. This LM Studio version does not support one-click downloads. Run \`lms get ${spec?.lmStudioCliModel || ""}\` in a terminal and click Refresh. License: ${licenseNote}${targetWarning}`,
+        settings,
+      );
+    }
+    if (!canAutoDownload) {
+      return uiLabel(
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. LM Studio CORS 차단으로 자동 내려받기가 불가합니다. 터미널에서 \`lms get ${spec?.lmStudioCliModel || ""}\` 를 실행하거나 Enable CORS 설정 후 다시 감지하세요. 라이선스: ${licenseNote}${targetWarning}`,
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. Direct download is blocked by LM Studio CORS. Run \`lms get ${spec?.lmStudioCliModel || ""}\` in a terminal or enable CORS and click Refresh. License: ${licenseNote}${targetWarning}`,
         settings,
       );
     }
     return uiLabel(
-      `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 LM Studio(0.4+)에 자동 다운로드하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})`,
-      `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Download & use to install into LM Studio (0.4+) with its official translation prompt. License: ${licenseNote} (${vramNote})`,
+      `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 LM Studio(0.4+)에 자동 다운로드하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})${targetWarning}`,
+      `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Download & use to install into LM Studio (0.4+) with its official translation prompt. License: ${licenseNote} (${vramNote})${targetWarning}`,
       settings,
     );
   }
 
   if (ollamaCorsBlocked && backendUnavailable) {
     return uiLabel(
-      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama CORS 차단으로 자동 내려받기가 불가합니다. 터미널에서 \`ollama pull ${spec?.ollamaModel || ""}\` 를 실행하거나 OLLAMA_ORIGINS 설정 후 다시 감지하세요.`,
-      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Direct pull is blocked by Ollama CORS. Run \`ollama pull ${spec?.ollamaModel || ""}\` in a terminal or configure OLLAMA_ORIGINS and click Refresh.`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama CORS 차단으로 자동 내려받기가 불가합니다. 터미널에서 \`ollama pull ${spec?.ollamaModel || ""}\` 를 실행하거나 OLLAMA_ORIGINS 설정 후 다시 감지하세요.${targetWarning}`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Direct pull is blocked by Ollama CORS. Run \`ollama pull ${spec?.ollamaModel || ""}\` in a terminal or configure OLLAMA_ORIGINS and click Refresh.${targetWarning}`,
       settings,
     );
   }
 
   return uiLabel(
-    `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 로컬 Ollama에 자동 설치하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})`,
-    `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Pull & use to download into local Ollama with its official translation prompt. License: ${licenseNote} (${vramNote})`,
+    `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 로컬 Ollama에 자동 설치하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})${targetWarning}`,
+    `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Pull & use to download into local Ollama with its official translation prompt. License: ${licenseNote} (${vramNote})${targetWarning}`,
     settings,
   );
 }

@@ -48,10 +48,84 @@ function withTimeout(promise, ms, message, controller = null) {
   });
 }
 
-async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = 15000, message = "Request timed out.") {
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
+function raceWithAbort(promise, signal) {
+  const safePromise = Promise.resolve(promise);
+  safePromise.catch(() => {});
+  if (!signal) return safePromise;
+  if (signal.aborted) {
+    const abortErr = new Error("Request aborted.");
+    abortErr.name = "AbortError";
+    return Promise.reject(abortErr);
+  }
+  if (typeof signal.addEventListener !== "function") {
+    return safePromise;
+  }
+  let onAbort = null;
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => {
+      const abortErr = new Error("Request aborted.");
+      abortErr.name = "AbortError";
+      reject(abortErr);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([safePromise, abortPromise]).finally(() => {
+    if (onAbort && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  });
+}
+
+async function fetchWithTimeout(
+  fetchImpl,
+  url,
+  init = {},
+  timeoutMs = 15000,
+  message = "Request timed out.",
+) {
+  const callerSignal = init?.signal || null;
+  if (callerSignal?.aborted) {
+    const abortErr = new Error("Request aborted.");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  let onCallerAbort = null;
+  if (
+    controller &&
+    callerSignal &&
+    typeof callerSignal.addEventListener === "function"
+  ) {
+    onCallerAbort = () => {
+      try {
+        controller.abort(callerSignal.reason);
+      } catch {
+        // Ignore abort errors
+      }
+    };
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
   const reqInit = controller ? { ...init, signal: controller.signal } : init;
-  return withTimeout(fetchImpl(url, reqInit), timeoutMs, message, controller);
+  try {
+    const raced = raceWithAbort(fetchImpl(url, reqInit), callerSignal);
+    return await withTimeout(raced, timeoutMs, message, controller);
+  } finally {
+    if (onCallerAbort && callerSignal?.removeEventListener) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+}
+
+async function readJsonWithTimeout(
+  res,
+  timeoutMs = 10000,
+  message = "Reading JSON response timed out.",
+  signal = null,
+) {
+  const jsonPromise = Promise.resolve().then(() => res.json());
+  jsonPromise.catch(() => {});
+  return withTimeout(raceWithAbort(jsonPromise, signal), timeoutMs, message);
 }
 
 function normalizeSettings(raw) {
@@ -1053,7 +1127,8 @@ async function detectLocalModelsDirect(
     probes.push({ ...p, custom: false });
   }
 
-  const results = await Promise.all(
+  const probeTimeoutMs = Math.min(Number(timeoutMs) || 2500, 1500);
+  const settled = await Promise.allSettled(
     probes.map(async (probe) => {
       const candidates =
         Array.isArray(probe.candidates) && probe.candidates.length > 0
@@ -1072,13 +1147,20 @@ async function detectLocalModelsDirect(
               method: "GET",
               headers: { Accept: "application/json" },
             },
-            timeoutMs,
+            probeTimeoutMs,
             `${probe.engine} probe timed out`,
           );
         } catch (error) {
           const msg = String(error?.message ?? error);
+          const isTimeout =
+            error?.code === "ERR_TIMEOUT" ||
+            error?.name === "TimeoutError" ||
+            /timed out/i.test(msg);
+          if (isTimeout && hasNext) {
+            continue;
+          }
           let code = "cors-or-offline";
-          if (/timed out/i.test(msg)) {
+          if (isTimeout) {
             code = "timeout";
           } else if (isMixedContentUrl(cand.probeUrl, secureContext)) {
             code = "mixed-content";
@@ -1097,7 +1179,7 @@ async function detectLocalModelsDirect(
         if (!res.ok) {
           if (
             res.status !== 403 &&
-            (res.status === 404 || res.status === 405) &&
+            (res.status === 404 || res.status === 405 || res.status >= 500) &&
             hasNext
           ) {
             continue;
@@ -1115,8 +1197,29 @@ async function detectLocalModelsDirect(
 
         let data;
         try {
-          data = await res.json();
-        } catch {
+          data = await readJsonWithTimeout(
+            res,
+            probeTimeoutMs,
+            `${probe.engine} probe timed out`,
+          );
+        } catch (jsonErr) {
+          if (hasNext) {
+            continue;
+          }
+          diagnostics.push({
+            engine: probe.engine,
+            probeUrl: cand.probeUrl,
+            endpointUrl: probe.endpointUrl,
+            custom: Boolean(probe.custom),
+            code: jsonErr?.code === "ERR_TIMEOUT" ? "timeout" : "non-json",
+            ...(jsonErr?.code === "ERR_TIMEOUT"
+              ? { message: String(jsonErr?.message ?? jsonErr) }
+              : {}),
+          });
+          return null;
+        }
+
+        if (!hasExpectedProbePayloadClient(cand.kind, data)) {
           if (hasNext) {
             continue;
           }
@@ -1130,10 +1233,6 @@ async function detectLocalModelsDirect(
           return null;
         }
 
-        if (hasNext && !hasExpectedProbePayloadClient(cand.kind, data)) {
-          continue;
-        }
-
         return {
           engine: probe.engine,
           endpointUrl: probe.endpointUrl,
@@ -1144,6 +1243,8 @@ async function detectLocalModelsDirect(
       return null;
     }),
   );
+
+  const results = settled.map((s) => (s.status === "fulfilled" ? s.value : null));
 
   const detectedEngines = [];
   const models = [];
@@ -1187,7 +1288,7 @@ async function detectLocalModels(host, customEndpointUrl = "", options = {}) {
         host.server.call("detectLocalModels", {
           endpointUrl: customEndpointUrl,
         }),
-        4000,
+        6500,
         "Local model detection timed out.",
       );
       if (res && Array.isArray(res.models)) {
@@ -1588,6 +1689,15 @@ function waitForPollInterval(ms, signal) {
   });
 }
 
+const ACTIVE_LMSTUDIO_DOWNLOAD_STATUSES = new Set([
+  "downloading",
+  "paused",
+  "completed",
+  "already_downloaded",
+  "starting",
+  "queued",
+]);
+
 // Download an allowlisted lightweight translation model into local LM Studio 0.4+
 // (LM Studio 0.4+ 네이티브 REST API를 통한 추천 경량 모델 다운로드 — direct 우선, CORS/네트워크 실패 시 백엔드 RPC 폴백).
 async function downloadRecommendedLmStudioModel(
@@ -1599,6 +1709,7 @@ async function downloadRecommendedLmStudioModel(
     signal = null,
     pollIntervalMs = 800,
     maxPollMs = 900_000,
+    requestTimeoutMs = 30_000,
   } = {},
 ) {
   const spec = getRecommendedOllamaModel(modelId);
@@ -1609,13 +1720,16 @@ async function downloadRecommendedLmStudioModel(
       "Requested model is not in the recommended translation allowlist.",
     );
   }
-  if (signal?.aborted) {
-    throw createCodedError(
-      Error,
-      "ERR_LMSTUDIO_ABORTED",
-      "LM Studio model download was cancelled.",
-    );
-  }
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_ABORTED",
+        "LM Studio model download was cancelled.",
+      );
+    }
+  };
+  checkAborted();
 
   let via = "";
   let initial = null;
@@ -1623,15 +1737,22 @@ async function downloadRecommendedLmStudioModel(
 
   if (typeof fetchImpl === "function") {
     try {
-      const res = await fetchImpl(`${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: spec.lmStudioModel,
-          quantization: spec.lmStudioQuantization,
-        }),
-        ...(signal ? { signal } : {}),
-      });
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: spec.lmStudioModel,
+            quantization: spec.lmStudioQuantization,
+          }),
+          ...(signal ? { signal } : {}),
+        },
+        requestTimeoutMs,
+        "LM Studio download start request timed out.",
+      );
+      checkAborted();
       if (res.status === 404 || res.status === 405) {
         throw createCodedError(
           Error,
@@ -1655,7 +1776,13 @@ async function downloadRecommendedLmStudioModel(
           { status: res.status },
         );
       } else {
-        const data = await res.json();
+        const data = await readJsonWithTimeout(
+          res,
+          Math.min(requestTimeoutMs, 10_000),
+          "LM Studio download response timed out.",
+          signal,
+        );
+        checkAborted();
         const dlStatus =
           typeof data?.status === "string" ? data.status.trim() : "";
         if (
@@ -1694,13 +1821,16 @@ async function downloadRecommendedLmStudioModel(
         );
       }
       if (
+        err?.code === "ERR_TIMEOUT" ||
         err instanceof TypeError ||
         /failed to fetch/i.test(String(err?.message ?? ""))
       ) {
         directFailure = createCodedError(
           Error,
-          "ERR_NETWORK_UNREACHABLE",
-          `Could not reach ${LOCAL_LM_STUDIO_BASE_URL} (server offline or blocked by CORS).`,
+          err?.code === "ERR_TIMEOUT" ? "ERR_TIMEOUT" : "ERR_NETWORK_UNREACHABLE",
+          err?.code === "ERR_TIMEOUT"
+            ? String(err?.message || "LM Studio download start request timed out.")
+            : `Could not reach ${LOCAL_LM_STUDIO_BASE_URL} (server offline or blocked by CORS).`,
           { cause: err },
         );
       } else {
@@ -1715,14 +1845,36 @@ async function downloadRecommendedLmStudioModel(
     );
   }
 
+  checkAborted();
+
   if (!initial) {
     if (host?.server && typeof host.server.call === "function") {
       try {
-        initial = await host.server.call("downloadLmStudioModel", {
-          modelId: spec.id,
-        });
+        initial = await withTimeout(
+          raceWithAbort(
+            host.server.call("downloadLmStudioModel", {
+              modelId: spec.id,
+            }),
+            signal,
+          ),
+          35_000,
+          "LM Studio download RPC timed out.",
+        );
+        checkAborted();
         via = "server";
       } catch (rpcErr) {
+        if (
+          signal?.aborted ||
+          rpcErr?.name === "AbortError" ||
+          rpcErr?.code === "ERR_LMSTUDIO_ABORTED"
+        ) {
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_ABORTED",
+            "LM Studio model download was cancelled.",
+            { cause: rpcErr },
+          );
+        }
         if (!isServerUnavailableError(rpcErr)) {
           throw rpcErr;
         }
@@ -1733,8 +1885,10 @@ async function downloadRecommendedLmStudioModel(
     }
   }
 
+  checkAborted();
   const initStatus = String(initial.status || "").trim();
   const emitProgress = (payload) => {
+    if (signal?.aborted) return;
     if (typeof onProgress === "function") {
       try {
         onProgress(payload);
@@ -1752,6 +1906,7 @@ async function downloadRecommendedLmStudioModel(
       percent: 100,
       via,
     });
+    checkAborted();
     return {
       ok: true,
       modelId: spec.id,
@@ -1781,14 +1936,9 @@ async function downloadRecommendedLmStudioModel(
   });
 
   const startMs = Date.now();
+  let nextPollMs = pollIntervalMs;
   while (true) {
-    if (signal?.aborted) {
-      throw createCodedError(
-        Error,
-        "ERR_LMSTUDIO_ABORTED",
-        "LM Studio model download was cancelled.",
-      );
-    }
+    checkAborted();
     if (Date.now() - startMs > maxPollMs) {
       throw createCodedError(
         Error,
@@ -1797,7 +1947,8 @@ async function downloadRecommendedLmStudioModel(
       );
     }
 
-    await waitForPollInterval(pollIntervalMs, signal);
+    await waitForPollInterval(nextPollMs, signal);
+    checkAborted();
 
     let statusData;
     if (via === "direct") {
@@ -1810,10 +1961,19 @@ async function downloadRecommendedLmStudioModel(
             headers: { Accept: "application/json" },
             ...(signal ? { signal } : {}),
           },
-          10_000,
+          Math.min(requestTimeoutMs, 10_000),
           "LM Studio download status request timed out.",
         );
-        if (res.status === 404 || res.status === 405) {
+        checkAborted();
+        if (res.status === 404) {
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_JOB_NOT_FOUND",
+            `LM Studio download job not found: ${jobId}.`,
+            { status: 404 },
+          );
+        }
+        if (res.status === 405) {
           throw createCodedError(
             Error,
             "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
@@ -1824,12 +1984,18 @@ async function downloadRecommendedLmStudioModel(
         if (!res.ok) {
           throw createCodedError(
             Error,
-            "ERR_UPSTREAM_HTTP",
+            "ERR_LMSTUDIO_STATUS_FAILED",
             `LM Studio download status returned HTTP ${res.status} for job ${jobId}`,
             { status: res.status },
           );
         }
-        statusData = await res.json();
+        statusData = await readJsonWithTimeout(
+          res,
+          Math.min(requestTimeoutMs, 10_000),
+          "LM Studio download status JSON timed out.",
+          signal,
+        );
+        checkAborted();
       } catch (err) {
         if (
           signal?.aborted ||
@@ -1843,15 +2009,86 @@ async function downloadRecommendedLmStudioModel(
             { cause: err },
           );
         }
-        throw err;
+        if (
+          err?.code === "ERR_LMSTUDIO_JOB_NOT_FOUND" ||
+          err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED" ||
+          err?.code === "ERR_LMSTUDIO_STATUS_FAILED"
+        ) {
+          throw err;
+        }
+        throw createCodedError(
+          Error,
+          "ERR_LMSTUDIO_STATUS_FAILED",
+          `Failed to check LM Studio download status: ${String(err?.message ?? err)}`,
+          { cause: err, ...(err?.status ? { status: err.status } : {}) },
+        );
       }
     } else {
-      statusData = await host.server.call("getLmStudioDownloadStatus", {
-        jobId,
-      });
+      try {
+        statusData = await withTimeout(
+          raceWithAbort(
+            host.server.call("getLmStudioDownloadStatus", { jobId }),
+            signal,
+          ),
+          15_000,
+          "LM Studio download status RPC timed out.",
+        );
+        checkAborted();
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          err?.name === "AbortError" ||
+          err?.code === "ERR_LMSTUDIO_ABORTED"
+        ) {
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_ABORTED",
+            "LM Studio model download was cancelled.",
+            { cause: err },
+          );
+        }
+        if (
+          err?.code === "ERR_LMSTUDIO_JOB_NOT_FOUND" ||
+          err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED" ||
+          err?.code === "ERR_LMSTUDIO_STATUS_FAILED"
+        ) {
+          throw err;
+        }
+        throw createCodedError(
+          Error,
+          "ERR_LMSTUDIO_STATUS_FAILED",
+          `Failed to check LM Studio download status via backend: ${String(err?.message ?? err)}`,
+          { cause: err, ...(err?.status ? { status: err.status } : {}) },
+        );
+      }
     }
 
     const st = String(statusData?.status || "downloading").trim();
+    if (st === "canceled" || st === "cancelled") {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_ABORTED",
+        "LM Studio model download was cancelled.",
+      );
+    }
+    if (st === "failed") {
+      const detail =
+        (typeof statusData?.error === "string" && statusData.error.trim()) ||
+        "download failed";
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download failed for ${spec.id}: ${detail}`,
+      );
+    }
+    if (!ACTIVE_LMSTUDIO_DOWNLOAD_STATUSES.has(st)) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download returned unexpected status "${st}" for ${spec.id}.`,
+      );
+    }
+
     const downloaded =
       Number(statusData?.downloadedBytes ?? statusData?.downloaded_bytes) || 0;
     const total =
@@ -1877,6 +2114,7 @@ async function downloadRecommendedLmStudioModel(
     });
 
     if (st === "completed" || st === "already_downloaded") {
+      checkAborted();
       return {
         ok: true,
         modelId: spec.id,
@@ -1887,16 +2125,10 @@ async function downloadRecommendedLmStudioModel(
       };
     }
 
-    if (st === "failed") {
-      const detail =
-        (typeof statusData?.error === "string" && statusData.error.trim()) ||
-        "download failed";
-      throw createCodedError(
-        Error,
-        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
-        `LM Studio download failed for ${spec.id}: ${detail}`,
-      );
-    }
+    nextPollMs =
+      st === "paused" && pollIntervalMs > 0
+        ? Math.min(Math.max(pollIntervalMs * 2, 1000), 5000)
+        : pollIntervalMs;
   }
 }
 

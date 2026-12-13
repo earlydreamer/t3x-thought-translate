@@ -138,20 +138,29 @@ function parseProbeModelEntries(probe, data) {
   if (kind === "lmstudio-v1") {
     const list = Array.isArray(data?.models) ? data.models : [];
     return list
-      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
-      .map((item) => ({
-        model: typeof item?.key === "string" ? item.key.trim() : "",
-        quantization:
-          typeof item?.quantization?.name === "string"
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
+      .map((item) => {
+        const variantMatch =
+          typeof item?.selected_variant === "string"
+            ? item.selected_variant.trim().match(/@([a-z0-9_]+)/i)
+            : null;
+        const quantization = (
+          variantMatch?.[1] ||
+          (typeof item?.quantization?.name === "string"
             ? item.quantization.name.trim()
-            : "",
-      }))
+            : "")
+        ).trim();
+        return {
+          model: typeof item?.key === "string" ? item.key.trim() : "",
+          quantization,
+        };
+      })
       .filter((entry) => Boolean(entry.model));
   }
   if (kind === "lmstudio-v0") {
     const list = Array.isArray(data?.data) ? data.data : [];
     return list
-      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
       .map((item) => ({
         model: typeof item?.id === "string" ? item.id.trim() : "",
         quantization:
@@ -166,7 +175,7 @@ function parseProbeModelEntries(probe, data) {
     .filter(
       (item) =>
         item?.meta?.llamaswap?.type !== "alias" &&
-        !/^embed/i.test(String(item?.type ?? "")),
+        !/^(?:embed|decision)/i.test(String(item?.type ?? "")),
     )
     .map((item) => ({
       model: typeof item?.id === "string" ? item.id.trim() : "",
@@ -730,6 +739,17 @@ function getRecommendedOllamaModel(idOrModelName) {
   );
 }
 
+function getDefaultRecommendedModelForTarget(targetLang) {
+  const key = typeof targetLang === "string" ? targetLang.trim() : "";
+  if (key) {
+    const matched = RECOMMENDED_LOCAL_MODELS.find(
+      (m) => Array.isArray(m.supportedTargets) && m.supportedTargets.includes(key),
+    );
+    if (matched) return matched;
+  }
+  return RECOMMENDED_LOCAL_MODELS[0];
+}
+
 function toPlamoLangCode(targetLang) {
   const raw = String(targetLang || "").trim();
   const lower = raw.toLowerCase();
@@ -772,6 +792,8 @@ function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) 
     out = out
       .replace(/<｜hy_place▁holder▁no▁2｜>[\s\S]*$/g, "")
       .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "");
+  } else if (family === "plamo3") {
+    out = out.replace(/<\|plamo:(?:op|tag|bos)\|>/g, "");
   }
   const stripped = stripThinkPrefix(out);
   return trim ? stripped.trim() : stripped;

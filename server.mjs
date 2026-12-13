@@ -148,20 +148,29 @@ function parseProbeModelEntries(probe, data) {
   if (kind === "lmstudio-v1") {
     const list = Array.isArray(data?.models) ? data.models : [];
     return list
-      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
-      .map((item) => ({
-        model: typeof item?.key === "string" ? item.key.trim() : "",
-        quantization:
-          typeof item?.quantization?.name === "string"
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
+      .map((item) => {
+        const variantMatch =
+          typeof item?.selected_variant === "string"
+            ? item.selected_variant.trim().match(/@([a-z0-9_]+)/i)
+            : null;
+        const quantization = (
+          variantMatch?.[1] ||
+          (typeof item?.quantization?.name === "string"
             ? item.quantization.name.trim()
-            : "",
-      }))
+            : "")
+        ).trim();
+        return {
+          model: typeof item?.key === "string" ? item.key.trim() : "",
+          quantization,
+        };
+      })
       .filter((entry) => Boolean(entry.model));
   }
   if (kind === "lmstudio-v0") {
     const list = Array.isArray(data?.data) ? data.data : [];
     return list
-      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
       .map((item) => ({
         model: typeof item?.id === "string" ? item.id.trim() : "",
         quantization:
@@ -176,7 +185,7 @@ function parseProbeModelEntries(probe, data) {
     .filter(
       (item) =>
         item?.meta?.llamaswap?.type !== "alias" &&
-        !/^embed/i.test(String(item?.type ?? "")),
+        !/^(?:embed|decision)/i.test(String(item?.type ?? "")),
     )
     .map((item) => ({
       model: typeof item?.id === "string" ? item.id.trim() : "",
@@ -740,6 +749,17 @@ function getRecommendedOllamaModel(idOrModelName) {
   );
 }
 
+function getDefaultRecommendedModelForTarget(targetLang) {
+  const key = typeof targetLang === "string" ? targetLang.trim() : "";
+  if (key) {
+    const matched = RECOMMENDED_LOCAL_MODELS.find(
+      (m) => Array.isArray(m.supportedTargets) && m.supportedTargets.includes(key),
+    );
+    if (matched) return matched;
+  }
+  return RECOMMENDED_LOCAL_MODELS[0];
+}
+
 function toPlamoLangCode(targetLang) {
   const raw = String(targetLang || "").trim();
   const lower = raw.toLowerCase();
@@ -782,6 +802,8 @@ function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) 
     out = out
       .replace(/<｜hy_place▁holder▁no▁2｜>[\s\S]*$/g, "")
       .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "");
+  } else if (family === "plamo3") {
+    out = out.replace(/<\|plamo:(?:op|tag|bos)\|>/g, "");
   }
   const stripped = stripThinkPrefix(out);
   return trim ? stripped.trim() : stripped;
@@ -1415,7 +1437,7 @@ export function createTranslatorService({
       probes.push({ ...p, custom: false });
     }
 
-    const results = await Promise.all(
+    const settled = await Promise.allSettled(
       probes.map(async (probe) => {
         const candidates =
           Array.isArray(probe.candidates) && probe.candidates.length > 0
@@ -1431,16 +1453,21 @@ export function createTranslatorService({
               method: "GET",
               headers: { Accept: "application/json" },
               redirect: "error",
-              signal: AbortSignal.timeout(2500),
+              signal: AbortSignal.timeout(1200),
             });
           } catch (error) {
             const msg = String(error?.message ?? error);
+            const isTimeout =
+              error?.name === "TimeoutError" || /timeout|aborted/i.test(msg);
+            if (isTimeout && hasNext) {
+              continue;
+            }
             diagnostics.push({
               engine: probe.engine,
               probeUrl: cand.probeUrl,
               endpointUrl: probe.endpointUrl,
               custom: Boolean(probe.custom),
-              code: /timeout|aborted/i.test(msg) ? "timeout" : "cors-or-offline",
+              code: isTimeout ? "timeout" : "cors-or-offline",
               message: msg,
             });
             return null;
@@ -1449,7 +1476,7 @@ export function createTranslatorService({
           if (!res.ok) {
             if (
               res.status !== 403 &&
-              (res.status === 404 || res.status === 405) &&
+              (res.status === 404 || res.status === 405 || res.status >= 500) &&
               hasNext
             ) {
               continue;
@@ -1470,7 +1497,15 @@ export function createTranslatorService({
             data = await parseJsonResponse(res, probe.engine);
           } catch (jsonErr) {
             if (/exceeded \d+ bytes/i.test(String(jsonErr?.message ?? ""))) {
-              throw jsonErr;
+              diagnostics.push({
+                engine: probe.engine,
+                probeUrl: cand.probeUrl,
+                endpointUrl: probe.endpointUrl,
+                custom: Boolean(probe.custom),
+                code: "non-json",
+                message: String(jsonErr?.message ?? ""),
+              });
+              return null;
             }
             if (hasNext) {
               continue;
@@ -1485,8 +1520,18 @@ export function createTranslatorService({
             return null;
           }
 
-          if (hasNext && !hasExpectedPayload(cand.kind, data)) {
-            continue;
+          if (!hasExpectedPayload(cand.kind, data)) {
+            if (hasNext) {
+              continue;
+            }
+            diagnostics.push({
+              engine: probe.engine,
+              probeUrl: cand.probeUrl,
+              endpointUrl: probe.endpointUrl,
+              custom: Boolean(probe.custom),
+              code: "non-json",
+            });
+            return null;
           }
 
           return {
@@ -1499,6 +1544,8 @@ export function createTranslatorService({
         return null;
       }),
     );
+
+    const results = settled.map((s) => (s.status === "fulfilled" ? s.value : null));
 
     const detectedEngines = [];
     const models = [];
@@ -1677,10 +1724,18 @@ export function createTranslatorService({
         jobId: typeof data?.job_id === "string" ? data.job_id : "",
       };
     }
+    const jobId = typeof data?.job_id === "string" ? data.job_id.trim() : "";
+    if (!jobId) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download did not return a jobId for ${spec.id}.`,
+      );
+    }
     return {
       ok: true,
       modelId: spec.id,
-      jobId: typeof data?.job_id === "string" ? data.job_id : "",
+      jobId,
       status: dlStatus || "downloading",
       totalSizeBytes: Number(data?.total_size_bytes) || spec.sizeBytes,
       endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
@@ -1689,7 +1744,13 @@ export function createTranslatorService({
 
   async function getLmStudioDownloadStatus(rawReq = {}) {
     const jobId = typeof rawReq?.jobId === "string" ? rawReq.jobId.trim() : "";
-    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(jobId)) {
+    if (
+      !jobId ||
+      jobId === "." ||
+      jobId === ".." ||
+      jobId.includes("..") ||
+      !/^[A-Za-z0-9._:-]{1,128}$/.test(jobId)
+    ) {
       throw createCodedError(
         RangeError,
         "ERR_INVALID_PARAM",
@@ -1705,7 +1766,15 @@ export function createTranslatorService({
         signal: AbortSignal.timeout(10_000),
       },
     );
-    if (res.status === 404 || res.status === 405) {
+    if (res.status === 404) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_JOB_NOT_FOUND",
+        `LM Studio download job not found: ${jobId}.`,
+        { status: 404 },
+      );
+    }
+    if (res.status === 405) {
       throw createCodedError(
         Error,
         "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",

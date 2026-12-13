@@ -25,7 +25,7 @@
 2. **fail-closed 무결성 검증 (`bergamot.js` · `installer/upstream.cjs`)**: CDN 런타임·모델·OpenCC 다운로드 시 Web Crypto SHA-256 검증을 강제하며 해시 계산이 불가능하거나 불일치하면 캐시하지 않고 거부합니다. 설치기 또한 최신 릴리즈 태그 조회 실패 시 `main`으로 임의 폴백하지 않고 `ERR_UPSTREAM_TAG_NOT_FOUND`로 중단하며, 추출 전 ZIP Central Directory를 검사해 `..` 경로 순회·심볼릭 링크·크기 초과를 차단합니다.
 3. **무동의 외부 폴백 금지 (`bergamot.js` · `translators.js`)**: 오프라인 Bergamot에서 미지원 출발·도착 언어 쌍을 만나면 `ERR_BERGAMOT_UNSUPPORTED_PAIR`를 반환하며, 사용자가 `fallbackEngine`을 명시적으로 설정한 경우에만 상위 어댑터가 2차 엔진을 시도합니다.
 4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외합니다.
-5. **로컬 Ollama·LM Studio 관리 경계 (`core.js` · `server.mjs` · `translators.js`)**: `pullOllamaModel`·`deleteOllamaModel` RPC는 고정 루프백 주소(`http://127.0.0.1:11434`), `downloadLmStudioModel`·`getLmStudioDownloadStatus` RPC는 고정 루프백 주소(`http://127.0.0.1:1234`)와 추천 번역 모델 허용 목록(`RECOMMENDED_OLLAMA_MODELS`)에만 허용하며, `jobId`는 `/^[A-Za-z0-9._:-]{1,128}$/` 패턴으로 경로 순회를 차단합니다. LM Studio 프로브는 `/api/v1/models` → `/api/v0/models` → `/v1/models` 순으로 폴백하며 임베딩 모델(`type: "embedding"`)을 제외합니다. OS 전역 환경변수(`OLLAMA_ORIGINS`) 수정이나 프로세스 자동 설치·재시작은 수행하지 않습니다.
+5. **로컬 Ollama·LM Studio 관리 경계 (`core.js` · `server.mjs` · `translators.js`)**: `pullOllamaModel`·`deleteOllamaModel` RPC는 고정 루프백 주소(`http://127.0.0.1:11434`), `downloadLmStudioModel`·`getLmStudioDownloadStatus` RPC는 고정 루프백 주소(`http://127.0.0.1:1234`)와 추천 번역 모델 허용 목록(`RECOMMENDED_OLLAMA_MODELS`)에만 허용하며, `jobId`는 `.`·`..`를 명시 거부하고 `/^[A-Za-z0-9._:-]{1,128}$/` 패턴으로 경로 순회를 차단합니다. LM Studio 프로브는 `/api/v1/models` → `/api/v0/models` → `/v1/models` 순으로 폴백하며 임베딩·결정 모델(`type: "embedding"` / `"decision"`)을 제외합니다. OS 전역 환경변수(`OLLAMA_ORIGINS`) 수정이나 프로세스 자동 설치·재시작은 수행하지 않습니다.
 
 ## 3. 코드 주석·예외·로그 규약
 
@@ -65,9 +65,11 @@
 | `ERR_OLLAMA_UNSUPPORTED_MODEL` | `RangeError` | 추천 로컬 번역 모델 허용 목록(`RECOMMENDED_OLLAMA_MODELS`) 외 모델 요청 |
 | `ERR_OLLAMA_PULL_FAILED` | `Error` | 로컬 Ollama `POST /api/pull` 응답에 오류 발생 |
 | `ERR_OLLAMA_ABORTED` | `Error` | 사용자 취소 또는 언마운트로 인한 Ollama 모델 다운로드 중단 |
-| `ERR_INVALID_PARAM` | `RangeError` | `jobId` 등 API 인자 형식 검증 실패 |
+| `ERR_INVALID_PARAM` | `RangeError` | `jobId` 등 API 인자 형식 검증 실패 (`.`/`..` 거부 포함) |
 | `ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED` | `Error` | LM Studio 0.4+ 네이티브 다운로드 API(`/api/v1/models/download`) 미지원(HTTP 404/405) |
-| `ERR_LMSTUDIO_DOWNLOAD_FAILED` | `Error` | LM Studio 모델 다운로드 실패·타임아웃 또는 `job_id` 누락 |
+| `ERR_LMSTUDIO_JOB_NOT_FOUND` | `Error` | LM Studio 다운로드 작업 ID 미발견(HTTP 404 — 재시작 또는 만료) |
+| `ERR_LMSTUDIO_STATUS_FAILED` | `Error` | LM Studio 다운로드 상태 조회 중 HTTP/네트워크/타임아웃 실패 |
+| `ERR_LMSTUDIO_DOWNLOAD_FAILED` | `Error` | LM Studio 모델 다운로드 실패·타임아웃·비정상 상태 또는 `job_id` 누락 |
 | `ERR_LMSTUDIO_ABORTED` | `Error` | 사용자 취소 또는 언마운트로 인한 LM Studio 모델 다운로드 중단 |
 | `ERR_BERGAMOT_INVALID_MANIFEST` | `TypeError`/`RangeError` | Bergamot 모델 매니페스트 구조/SHA-256 형식 위반 |
 | `ERR_BERGAMOT_UNSAFE_PATH` | `RangeError` | 모델 매니페스트 `part.path` 경로 규칙 위반 |
