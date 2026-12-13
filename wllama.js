@@ -310,6 +310,7 @@ function createWllamaManager({
   cryptoImpl = typeof crypto !== "undefined" ? crypto : null,
   importRuntimeImpl = null,
   createWllamaImpl = null,
+  resolveDownloadUrlImpl = null,
   nowImpl = () => Date.now(),
   idleUnloadMs = WLLAMA_IDLE_UNLOAD_MS,
   inferenceTimeoutMs = WLLAMA_INFERENCE_TIMEOUT_MS,
@@ -693,7 +694,85 @@ function createWllamaManager({
           });
         };
 
-        if (mm && typeof mm.downloadModel === "function") {
+        // Resolve Hugging Face 302 redirect via backend RPC when available so Electron's
+        // Origin-stripping policy does not trigger a hop-1 CORS block, then write into OPFS
+        // under the canonical spec.url cache key (백엔드 302 해석으로 데스크톱 CORS 차단 우회 후 고정 키로 OPFS 저장).
+        let resolvedDirectUrl = "";
+        if (typeof resolveDownloadUrlImpl === "function") {
+          try {
+            const resolved = await resolveDownloadUrlImpl(spec.id);
+            if (typeof resolved === "string" && resolved.trim()) {
+              resolvedDirectUrl = resolved.trim();
+            } else if (typeof resolved?.downloadUrl === "string" && resolved.downloadUrl.trim()) {
+              resolvedDirectUrl = resolved.downloadUrl.trim();
+            }
+          } catch {
+            // Fall back to direct wllama download (works in standard browsers without Origin stripping)
+          }
+        }
+
+        if (
+          resolvedDirectUrl &&
+          resolvedDirectUrl !== spec.url &&
+          cm &&
+          typeof cm.write === "function" &&
+          typeof cm.getNameFromURL === "function" &&
+          typeof fetchImpl === "function"
+        ) {
+          const res = await fetchImpl(resolvedDirectUrl, {
+            method: "GET",
+            signal: controller?.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw createCodedError(
+              Error,
+              "ERR_UPSTREAM_HTTP",
+              `CDN returned HTTP ${res.status} for ${spec.file}`,
+              { status: res.status },
+            );
+          }
+          const headerLen = parseInt(res.headers?.get?.("content-length") || "0", 10);
+          const totalBytes = headerLen > 0 ? headerLen : spec.size;
+          let loadedBytes = 0;
+          let lastReportAt = 0;
+          let streamToWrite = res.body;
+          if (typeof TransformStream === "function" && typeof res.body.pipeThrough === "function") {
+            const tracker = new TransformStream({
+              transform(chunk, ctrl) {
+                loadedBytes += chunk.byteLength;
+                const now = nowImpl();
+                if (now - lastReportAt >= 100 || loadedBytes >= totalBytes) {
+                  lastReportAt = now;
+                  progressCallback({ loaded: loadedBytes, total: totalBytes });
+                }
+                ctrl.enqueue(chunk);
+              },
+            });
+            streamToWrite = res.body.pipeThrough(tracker);
+          }
+          const cacheName = await cm.getNameFromURL(spec.url);
+          const rawEtag = res.headers?.get?.("etag") || "";
+          const cleanEtag = rawEtag.replace(/^W\//i, "").replace(/^"|"$/g, "");
+          try {
+            await cm.write(cacheName, streamToWrite, {
+              originalURL: spec.url,
+              originalSize: totalBytes,
+              etag: cleanEtag || spec.sha256,
+              sha256: spec.sha256,
+            });
+          } catch (writeErr) {
+            await cm.delete?.(spec.url).catch(() => {});
+            throw writeErr;
+          }
+          if (loadedBytes > 0 && spec.size > 0 && loadedBytes !== spec.size) {
+            await cm.delete?.(spec.url).catch(() => {});
+            throw createCodedError(
+              Error,
+              "ERR_INTEGRITY_MISMATCH",
+              `Downloaded GGUF size mismatch for ${spec.file} (expected ${spec.size}, got ${loadedBytes}).`,
+            );
+          }
+        } else if (mm && typeof mm.downloadModel === "function") {
           await mm.downloadModel(spec.url, {
             progressCallback,
             signal: controller?.signal,

@@ -515,7 +515,19 @@ function createTranslationClient(
     (typeof createBergamotManager === "function" ? createBergamotManager() : null);
   const wllama =
     wllamaManager ||
-    (typeof createWllamaManager === "function" ? createWllamaManager() : null);
+    (typeof createWllamaManager === "function"
+      ? createWllamaManager({
+          resolveDownloadUrlImpl:
+            host?.server && typeof host.server.call === "function"
+              ? (modelId) =>
+                  withTimeout(
+                    host.server.call("resolveWllamaDownloadUrl", { modelId }),
+                    15000,
+                    "Resolving offline model download URL timed out.",
+                  )
+              : null,
+        })
+      : null);
 
   function makeCacheKey(text, settings) {
     const usesEndpoint =

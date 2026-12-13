@@ -1145,6 +1145,95 @@ export function createTranslatorService({
     };
   }
 
+  // Pinned Hugging Face model allowlist for backend 302 CDN resolution
+  // (T3 Code 데스크톱의 Origin 헤더 제거 정책을 우회하기 위해 허용 모델의 HF 302 서명 CDN URL만 안전하게 해석).
+  const WLLAMA_ALLOWED_MODELS = Object.freeze({
+    "plamo-3-translate-0.8b-q4": Object.freeze({
+      url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
+      size: 573_126_848,
+    }),
+    "plamo-3-translate-0.8b-q3": Object.freeze({
+      url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q3_K_M.gguf",
+      size: 486_385_856,
+    }),
+    "hy-mt3-1.8b-q4": Object.freeze({
+      url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q4_K_M.gguf",
+      size: 1_348_432_160,
+    }),
+  });
+
+  function isAllowedHfDownloadHost(hostname) {
+    const h = String(hostname || "").trim().toLowerCase();
+    return (
+      h === "huggingface.co" ||
+      h.endsWith(".huggingface.co") ||
+      h === "hf.co" ||
+      h.endsWith(".hf.co")
+    );
+  }
+
+  async function resolveWllamaDownloadUrl(rawReq) {
+    const modelId =
+      typeof rawReq?.modelId === "string" ? rawReq.modelId.trim() : "";
+    const entry = Object.hasOwn(WLLAMA_ALLOWED_MODELS, modelId)
+      ? WLLAMA_ALLOWED_MODELS[modelId]
+      : null;
+    if (!entry) {
+      throw createCodedError(
+        RangeError,
+        "ERR_WLLAMA_UNSUPPORTED_MODEL",
+        `Unsupported wllama model ID: ${modelId || "(empty)"}`,
+      );
+    }
+
+    const res = await fetchImpl(entry.url, {
+      method: "HEAD",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.("location");
+      if (!location) {
+        throw createCodedError(
+          Error,
+          "ERR_WLLAMA_DOWNLOAD_FAILED",
+          `Hugging Face returned HTTP ${res.status} without a Location header.`,
+        );
+      }
+      const resolved = new URL(location, entry.url);
+      if (resolved.protocol !== "https:" || !isAllowedHfDownloadHost(resolved.hostname)) {
+        throw createCodedError(
+          RangeError,
+          "ERR_URL_HOST_FORBIDDEN",
+          `Refused redirect to disallowed host: ${resolved.hostname}`,
+        );
+      }
+      return {
+        modelId,
+        canonicalUrl: entry.url,
+        downloadUrl: resolved.toString(),
+        expectedSize: entry.size,
+      };
+    }
+
+    if (!res.ok) {
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `Hugging Face returned HTTP ${res.status}`,
+        { status: res.status },
+      );
+    }
+
+    return {
+      modelId,
+      canonicalUrl: entry.url,
+      downloadUrl: entry.url,
+      expectedSize: entry.size,
+    };
+  }
+
   // Await pending flushes on shutdown so cleanup callers (and tests) never race active writes
   // (종료 시 진행 중 디스크 플러시 완료 대기).
   function dispose() {
@@ -1163,6 +1252,7 @@ export function createTranslatorService({
     translate,
     clearCache,
     detectLocalModels,
+    resolveWllamaDownloadUrl,
     status,
     dispose,
     flushCacheToDisk,
@@ -1178,6 +1268,9 @@ export function activate(t3x) {
   t3x.handle("translate", (req) => service.translate(req));
   t3x.handle("clearCache", () => service.clearCache());
   t3x.handle("detectLocalModels", (req) => service.detectLocalModels(req));
+  t3x.handle("resolveWllamaDownloadUrl", (req) =>
+    service.resolveWllamaDownloadUrl(req),
+  );
   t3x.handle("status", () => service.status());
 
   return () => {

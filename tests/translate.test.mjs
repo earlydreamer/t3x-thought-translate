@@ -3176,3 +3176,105 @@ test("Settings UI renders wllama GGUF model selector and cache controls when eng
     if (typeof cleanup === "function") cleanup();
   }
 });
+
+test("server resolveWllamaDownloadUrl resolves allowed HF 302 redirects and blocks unknown models/hosts", async () => {
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      assert.equal(init.method, "HEAD");
+      assert.equal(init.redirect, "manual");
+      if (url.includes("plamo-3-translate-0.8b-Q4_K_M.gguf")) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=999",
+          },
+        });
+      }
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/payload.gguf" },
+      });
+    },
+  });
+
+  try {
+    const ok = await service.resolveWllamaDownloadUrl({
+      modelId: "plamo-3-translate-0.8b-q4",
+    });
+    assert.equal(ok.downloadUrl, "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=999");
+    assert.equal(ok.expectedSize, 573_126_848);
+
+    await assert.rejects(
+      () => service.resolveWllamaDownloadUrl({ modelId: "hy-mt3-1.8b-q4" }),
+      (err) => err?.code === "ERR_URL_HOST_FORBIDDEN",
+    );
+
+    await assert.rejects(
+      () => service.resolveWllamaDownloadUrl({ modelId: "not-in-allowlist" }),
+      (err) => err?.code === "ERR_WLLAMA_UNSUPPORTED_MODEL",
+    );
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("wllama manager streams resolved signed CDN URL into canonical OPFS cache key", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const spec = utils.getWllamaModelSpec("plamo-3-translate-0.8b-q4");
+
+  let writtenName = "";
+  let writtenMeta = null;
+  let writtenBytes = 0;
+
+  const mockWllama = {
+    cacheManager: {
+      async getNameFromURL(u) {
+        return `sha1_${u.split("/").pop()}`;
+      },
+      async write(name, stream, meta) {
+        writtenName = name;
+        writtenMeta = meta;
+        const reader = stream.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          writtenBytes += value.byteLength;
+        }
+      },
+      async getSize() {
+        return spec.size;
+      },
+      async delete() {},
+    },
+    async exit() {},
+  };
+
+  // Use a small chunk stream and override spec size check via mock fetch returning exact expected bytes?
+  // Instead verify mismatch detection rejects and deletes corrupted partial stream.
+  const mgrMismatch = utils.createWllamaManager({
+    importRuntimeImpl: async () => ({ Wllama: function Mock() {} }),
+    createWllamaImpl: () => mockWllama,
+    resolveDownloadUrlImpl: async () => ({
+      downloadUrl: "https://us.aws.cdn.hf.co/xet-bridge-us/signed?Sig=1",
+    }),
+    fetchImpl: async (u) => {
+      assert.equal(u, "https://us.aws.cdn.hf.co/xet-bridge-us/signed?Sig=1");
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "content-length": "4", etag: '"abc123"' },
+      });
+    },
+    idleUnloadMs: 0,
+  });
+
+  await assert.rejects(
+    () => mgrMismatch.downloadModel("plamo-3-translate-0.8b-q4"),
+    (err) => err?.code === "ERR_INTEGRITY_MISMATCH",
+  );
+  assert.equal(writtenName, "sha1_plamo-3-translate-0.8b-Q4_K_M.gguf");
+  assert.equal(writtenMeta.originalURL, spec.url);
+  assert.equal(writtenMeta.etag, "abc123");
+  assert.equal(writtenBytes, 4);
+  mgrMismatch.dispose();
+});
