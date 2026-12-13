@@ -240,6 +240,70 @@ function cleanWllamaOutput(rawText, spec) {
   return stripThinkPrefix(out).trim();
 }
 
+// Wrap verified self-contained wllama ESM bundle into a CSP-safe IIFE (no eval / no new Function / no blob script-src)
+// (SHA-256 검증된 wllama 단일 ESM 번들을 eval·new Function 없이 인라인 스크립트용 IIFE로 변환).
+function wrapWllamaBundleAsIife(jsText, slotKey) {
+  const src = typeof jsText === "string" ? jsText : "";
+  const exportRe = /\bexport\s*\{([\s\S]*?)\}\s*;?\s*$/;
+  const match = src.match(exportRe);
+  if (!match) {
+    throw createCodedError(
+      Error,
+      "ERR_WLLAMA_RUNTIME_LOAD",
+      "wllama runtime bundle is missing expected trailing export block.",
+    );
+  }
+  const body = src.slice(0, match.index);
+  const exportsList = match[1].trim();
+  const safeSlot = JSON.stringify(String(slotKey));
+  return `(function(){${body}\nglobalThis[${safeSlot}]={${exportsList}};})();`;
+}
+
+function loadWllamaModuleViaInlineScript(jsText) {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") {
+    throw createCodedError(
+      Error,
+      "ERR_WLLAMA_RUNTIME_LOAD",
+      "DOM document is unavailable to load wllama runtime script.",
+    );
+  }
+  const slotKey = `__t3xWllamaMod_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const iifeSource = wrapWllamaBundleAsIife(jsText, slotKey);
+  const scriptEl = document.createElement("script");
+  scriptEl.textContent = iifeSource;
+  const hostEl = document.head || document.documentElement || document.body;
+  if (!hostEl || typeof hostEl.appendChild !== "function") {
+    throw createCodedError(
+      Error,
+      "ERR_WLLAMA_RUNTIME_LOAD",
+      "Document mount root is unavailable for wllama runtime script.",
+    );
+  }
+  try {
+    hostEl.appendChild(scriptEl);
+    const mod = globalThis[slotKey];
+    if (!mod || typeof mod.Wllama !== "function") {
+      throw createCodedError(
+        Error,
+        "ERR_WLLAMA_RUNTIME_LOAD",
+        "Loaded wllama runtime module does not export Wllama.",
+      );
+    }
+    return mod;
+  } finally {
+    try {
+      delete globalThis[slotKey];
+    } catch {
+      globalThis[slotKey] = undefined;
+    }
+    try {
+      scriptEl.remove();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 function createWllamaManager({
   fetchImpl = globalThis.fetch,
   cachesImpl = typeof caches !== "undefined" ? caches : null,
@@ -443,24 +507,16 @@ function createWllamaManager({
         );
       }
 
-      const jsBlobUrl = URL.createObjectURL(
-        new Blob([jsBuf], { type: "application/javascript" }),
-      );
+      const jsText =
+        typeof TextDecoder === "function"
+          ? new TextDecoder("utf-8").decode(jsBuf)
+          : Buffer.from(jsBuf).toString("utf8");
       const wasmBlobUrl = URL.createObjectURL(
         new Blob([wasmBuf], { type: "application/wasm" }),
       );
-      runtimeBlobUrls.push(jsBlobUrl, wasmBlobUrl);
+      runtimeBlobUrls.push(wasmBlobUrl);
 
-      // Use Function-wrapped dynamic import to avoid static bundler rewriting while keeping ESM evaluation.
-      const dynamicImport = new Function("u", "return import(u);");
-      const mod = await dynamicImport(jsBlobUrl);
-      if (!mod || typeof mod.Wllama !== "function") {
-        throw createCodedError(
-          Error,
-          "ERR_WLLAMA_RUNTIME_LOAD",
-          "Loaded wllama runtime module does not export Wllama.",
-        );
-      }
+      const mod = loadWllamaModuleViaInlineScript(jsText);
       return {
         Wllama: mod.Wllama,
         CacheManager: mod.CacheManager,

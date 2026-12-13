@@ -113,7 +113,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, wrapWllamaBundleAsIife, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -2931,6 +2931,20 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.equal(hymtReq.params.top_p, 0.6);
   assert.equal(hymtReq.params.penalty_repeat, 1.05);
   assert.ok(Array.isArray(hymtReq.params.stop) && hymtReq.params.stop.length >= 2);
+
+  // CSP safety: wllama.js code must never call new Function() or eval() (violates Electron CSP without 'unsafe-eval')
+  const wllamaSrc = (await fs.readFile(path.join(ROOT_DIR, "wllama.js"), "utf8"))
+    .replace(/\/\/[^\n]*/g, "");
+  assert.equal(/\bnew\s+Function\b/.test(wllamaSrc), false);
+  assert.equal(/\beval\s*\(/.test(wllamaSrc), false);
+
+  // IIFE wrapper converts trailing ESM export block cleanly
+  const wrapped = utils.wrapWllamaBundleAsIife(
+    "const Wllama = function W() {}; const CacheManager = function C() {}; export{Wllama,CacheManager};",
+    "__testSlot",
+  );
+  assert.ok(wrapped.startsWith("(function(){"));
+  assert.ok(wrapped.includes('globalThis["__testSlot"]={Wllama,CacheManager};'));
 });
 
 test("wllama manager: streaming, serialization, model switching, fail-closed integrity, and fallback", async () => {

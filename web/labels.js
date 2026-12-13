@@ -52,16 +52,16 @@ const FALLBACK_ENGINE_LABELS = {
 
 const WLLAMA_MODEL_LABELS = {
   "plamo-3-translate-0.8b-q4": {
-    ko: "PLaMo 3 Translate 0.8B · Q4_K_M (547 MB · 추천)",
-    en: "PLaMo 3 Translate 0.8B · Q4_K_M (547 MB · Recommended)",
+    ko: "PLaMo 3 0.8B (Q4 · 547 MB · 추천)",
+    en: "PLaMo 3 0.8B (Q4 · 547 MB · Recommended)",
   },
   "plamo-3-translate-0.8b-q3": {
-    ko: "PLaMo 3 Translate 0.8B · Q3_K_M (464 MB · 초경량)",
-    en: "PLaMo 3 Translate 0.8B · Q3_K_M (464 MB · Ultra-light)",
+    ko: "PLaMo 3 0.8B (Q3 · 464 MB · 초경량)",
+    en: "PLaMo 3 0.8B (Q3 · 464 MB · Ultra-light)",
   },
   "hy-mt3-1.8b-q4": {
-    ko: "Hy-MT3 1.8B · Q4_K_M (1.29 GB · 102개 언어 · Apache-2.0)",
-    en: "Hy-MT3 1.8B · Q4_K_M (1.29 GB · 102 langs · Apache-2.0)",
+    ko: "Hy-MT3 1.8B (Q4 · 1.29 GB · 102언어)",
+    en: "Hy-MT3 1.8B (Q4 · 1.29 GB · 102 langs)",
   },
 };
 
