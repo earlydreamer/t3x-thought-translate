@@ -4,27 +4,28 @@
 
 ## 1. 모듈 구조와 로드 순서
 
-플러그인 웹 UI는 `t3code-extensions` 호스트 규약에 따라 `plugin.json`의 `entries.web`에 나열된 8개 스크립트를 순서대로 결합해 단일 `new Function("host", ...)` 스코프에서 평가합니다. 따라서 웹 모듈 간에는 ES module `import`/`export`를 쓰지 않으며 top-level 식별자가 겹치지 않게 관리합니다.
+플러그인 웹 UI는 `t3code-extensions` 호스트 규약에 따라 `plugin.json`의 `entries.web`에 나열된 9개 스크립트를 순서대로 결합해 단일 `new Function("host", ...)` 스코프에서 평가합니다. 따라서 웹 모듈 간에는 ES module `import`/`export`를 쓰지 않으며 top-level 식별자가 겹치지 않게 관리합니다.
 
 | 순서 | 파일 | 역할 |
 | --- | --- | --- |
 | 1 | `core.js` | 공통 순수 유틸리티 (`createCodedError`, `assertHttpUrl`, URL 정규화, 텍스트 분할, 언어 감지 26종) |
 | 2 | `bergamot.js` | 오프라인 Mozilla Bergamot WASM 런타임·모델 다운로드, 2-슬롯 LRU Worker 풀, 영어 중역 파이프라인 |
-| 3 | `translators.js` | 설정 정규화, LRU 캐시, SSE 스트리밍, MyMemory·OpenAI 호환·Bergamot 어댑터, 스트림 세션 |
-| 4 | `web/labels.js` | 한국어·영어 UI 라벨, 진단 메시지, `error.code` 기반 오류 문구 변환(`formatTranslationError`) |
-| 5 | `web/dom.js` | 추론 버블 DOM 탐색, 비동기 확장 대기, 토큰 페인트 스로틀 |
-| 6 | `web/result-ui.js` | 공용 번역 결과 박스 렌더러, 스냅샷 기억, 일반·단독 경로 번역/스트림 실행기 |
-| 7 | `web/settings.js` | `Settings` React 컴포넌트 (마운트 가드 `mountedRef`, 모델 스캔 및 Bergamot 관리 UI) |
-| 8 | `web.js` | `MutationObserver`, 자동 번역·요약 큐, 일반/단독/`live-work` 오케스트레이션, 언로드 정리 |
+| 3 | `wllama.js` | 오프라인 경량 GGUF LLM (`@wllama/wllama@4.0.0` WASM/WebGPU) 런타임 SHA-256 검증, OPFS 모델 캐시 관리, PLaMo 3 / Hy-MT3 스트리밍 추론 |
+| 4 | `translators.js` | 설정 정규화, LRU 캐시, SSE 스트리밍, MyMemory·OpenAI 호환·Bergamot·wllama 어댑터, 스트림 세션 |
+| 5 | `web/labels.js` | 한국어·영어 UI 라벨, 진단 메시지, `error.code` 기반 오류 문구 변환(`formatTranslationError`) |
+| 6 | `web/dom.js` | 추론 버블 DOM 탐색, 비동기 확장 대기, 토큰 페인트 스로틀 |
+| 7 | `web/result-ui.js` | 공용 번역 결과 박스 렌더러, 스냅샷 기억, 일반·단독 경로 번역/스트림 실행기 |
+| 8 | `web/settings.js` | `Settings` React 컴포넌트 (마운트 가드 `mountedRef`, 모델 스캔, Bergamot·wllama 관리 UI) |
+| 9 | `web.js` | `MutationObserver`, 자동 번역·요약 큐, 일반/단독/`live-work` 오케스트레이션, 언로드 정리 |
 
 백엔드 `server.mjs`는 Node ESM으로 실행되며, 상단의 `// @sync-core:start` ~ `// @sync-core:end` 블록을 `scripts/sync-core.mjs`로 `core.js`와 동일하게 동기화합니다. `npm test` 실행 시 `node scripts/sync-core.mjs --check`가 자동으로 어긋남을 차단합니다.
 
 ## 2. 핵심 보안·안정성 불변식
 
 1. **SSRF 및 URL 자격 증명 차단 (`core.js` · `server.mjs`)**: `assertHttpUrl()`은 `http:`/`https:` 외 프로토콜, `user:pass@host` 형태 자격 증명, 미지정·링크로컬 주소(`0.0.0.0`, `::`, `169.254.*`, `fe80::/10`)를 차단합니다. `server.mjs`는 `redirect: "error"`와 `readBoundedText()`(2 MB 상한)로 업스트림 응답을 제한합니다.
-2. **fail-closed 무결성 검증 (`bergamot.js` · `installer/upstream.cjs`)**: CDN 런타임·모델·OpenCC 다운로드 시 Web Crypto SHA-256 검증을 강제하며 해시 계산이 불가능하거나 불일치하면 캐시하지 않고 거부합니다. 설치기 또한 최신 릴리즈 태그 조회 실패 시 `main`으로 임의 폴백하지 않고 `ERR_UPSTREAM_TAG_NOT_FOUND`로 중단하며, 추출 전 ZIP Central Directory를 검사해 `..` 경로 순회·심볼릭 링크·크기 초과를 차단합니다.
-3. **무동의 외부 폴백 금지 (`bergamot.js` · `translators.js`)**: 오프라인 Bergamot에서 미지원 출발·도착 언어 쌍을 만나면 `ERR_BERGAMOT_UNSUPPORTED_PAIR`를 반환하며, 사용자가 `fallbackEngine`을 명시적으로 설정한 경우에만 상위 어댑터가 2차 엔진을 시도합니다.
-4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외합니다.
+2. **fail-closed 무결성 검증 (`bergamot.js` · `wllama.js` · `installer/upstream.cjs`)**: CDN 런타임·모델·OpenCC 다운로드 시 Web Crypto SHA-256 검증을 강제하며 해시 계산이 불가능하거나 불일치하면 캐시하지 않고 거부합니다. `wllama.js` 또한 `@wllama/wllama@4.0.0` JS·WASM 런타임에 SHA-256을 강제하고, Hugging Face GGUF 파일은 커밋 SHA 고정 URL과 바이트 크기 검증으로 변조를 차단합니다. 설치기 또한 최신 릴리즈 태그 조회 실패 시 `main`으로 임의 폴백하지 않고 `ERR_UPSTREAM_TAG_NOT_FOUND`로 중단하며, 추출 전 ZIP Central Directory를 검사해 `..` 경로 순회·심볼릭 링크·크기 초과를 차단합니다.
+3. **무동의 외부 폴백 금지 (`bergamot.js` · `wllama.js` · `translators.js`)**: 오프라인 Bergamot에서 미지원 언어 쌍을 만나면 `ERR_BERGAMOT_UNSUPPORTED_PAIR`를, 오프라인 wllama 모델에서 미지원 목표 언어를 만나면 `ERR_WLLAMA_UNSUPPORTED_LANG`을 반환하며, 사용자가 `fallbackEngine`을 명시적으로 설정한 경우에만 상위 어댑터가 2차 엔진을 시도합니다.
+4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js` · `wllama.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외하며, wllama 엔진은 단일 로드 인스턴스에 추론 직렬화 큐(`enqueueInference`)를 적용해 KV 캐시 경합을 방지합니다.
 
 ## 3. 코드 주석·예외·로그 규약
 
@@ -34,7 +35,7 @@
 
 ## 4. 표준 예외 코드 레퍼런스
 
-### 4.1 코어·URL·번역 엔진 (`core.js`, `bergamot.js`, `translators.js`, `server.mjs`)
+### 4.1 코어·URL·번역 엔진 (`core.js`, `bergamot.js`, `wllama.js`, `translators.js`, `server.mjs`)
 
 | 코드 | 표준 타입 | 발생 조건 및 의미 |
 | --- | --- | --- |
@@ -76,6 +77,13 @@
 | `ERR_BERGAMOT_WORKER_UNLOADED` | `Error` | 진행 중 워커 슬롯 언로드로 요청 취소 |
 | `ERR_BERGAMOT_WORKER_ERROR` | `Error` | Worker 내부에서 전달된 실행 오류 |
 | `ERR_BERGAMOT_WORKER_CRASHED` | `Error` | Worker 비정상 종료(`onerror`) |
+| `ERR_CRYPTO_UNAVAILABLE` | `Error` | wllama 런타임 SHA-256 검증용 Web Crypto API 부재 |
+| `ERR_INTEGRITY_MISMATCH` | `Error` | wllama 런타임 SHA-256 또는 GGUF 파일 바이트 크기 불일치 |
+| `ERR_WLLAMA_UNSUPPORTED_LANG` | `RangeError` | 선택한 오프라인 GGUF 모델의 미지원 목표 언어 요청 |
+| `ERR_WLLAMA_RUNTIME_LOAD` | `Error` | wllama WASM/ESM 런타임 로드 또는 초기화 실패 |
+| `ERR_WLLAMA_DOWNLOAD_FAILED` | `Error` | 오프라인 GGUF 모델 다운로드 실패 |
+| `ERR_WLLAMA_ABORTED` | `Error` | 사용자 요청에 의한 오프라인 GGUF 모델 다운로드 취소 |
+| `ERR_WLLAMA_INFERENCE_FAILED` | `Error` | wllama 모델 로드 또는 추론 실행 실패 |
 
 ### 4.2 Windows 설치기·업스트림 풀 (`installer/*.cjs`)
 

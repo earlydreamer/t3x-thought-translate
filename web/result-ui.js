@@ -8,7 +8,7 @@ function recordStreamSnapshot(sourceText, translatedText, settings, usedEngine, 
   const src = typeof sourceText === "string" ? sourceText.trim() : "";
   const tr = typeof translatedText === "string" ? translatedText.trim() : "";
   if (!src || !tr) return;
-  const sig = `${settings.engine}|${settings.fallbackEngine}|${settings.targetLang}|${settings.endpointUrl}|${settings.model}`;
+  const sig = `${settings.engine}|${settings.fallbackEngine}|${settings.targetLang}|${settings.endpointUrl}|${settings.model}|${settings.wllamaModel || ""}`;
   const entry = {
     src,
     tr,
@@ -30,7 +30,7 @@ function recordStreamSnapshot(sourceText, translatedText, settings, usedEngine, 
 function findMatchingSnapshot(sourceText, settings) {
   const src = typeof sourceText === "string" ? sourceText.trim() : "";
   if (!src) return null;
-  const sig = `${settings.engine}|${settings.fallbackEngine}|${settings.targetLang}|${settings.endpointUrl}|${settings.model}`;
+  const sig = `${settings.engine}|${settings.fallbackEngine}|${settings.targetLang}|${settings.endpointUrl}|${settings.model}|${settings.wllamaModel || ""}`;
   for (const snap of recentStreamSnapshots) {
     if (snap.sig !== sig) continue;
     if (src === snap.src) return { ...snap, exact: true };
@@ -233,7 +233,8 @@ async function executeBubbleTranslate({
     state.translatedText &&
     state.sourceHash === sourceHash &&
     state.targetLang === settings.targetLang &&
-    state.requestedEngine === settings.engine
+    state.requestedEngine === settings.engine &&
+    (settings.engine !== "wllama" || state.wllamaModel === settings.wllamaModel)
   ) {
     state.loading = false;
     state.error = null;
@@ -278,6 +279,7 @@ async function executeBubbleTranslate({
     state.usedEngine = res.usedEngine;
     state.usedFallback = Boolean(res.usedFallback);
     state.requestedEngine = settings.engine;
+    state.wllamaModel = settings.wllamaModel;
     state.targetLang = settings.targetLang;
     state.showingTranslation = true;
     state.error = null;
@@ -348,6 +350,7 @@ async function executeBubbleStreamStep({
     state.usedEngine = res.usedEngine;
     state.usedFallback = Boolean(res.usedFallback);
     state.requestedEngine = settings.engine;
+    state.wllamaModel = settings.wllamaModel;
     state.targetLang = settings.targetLang;
     state.error = null;
 

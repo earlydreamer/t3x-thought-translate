@@ -10,6 +10,10 @@ const ENGINE_LABELS = {
     ko: "오프라인 로컬 번역기 (Firefox Bergamot · WASM)",
     en: "Offline Local NMT (Firefox Bergamot · WASM)",
   },
+  wllama: {
+    ko: "오프라인 경량 LLM (wllama · PLaMo 3 / Hy-MT3)",
+    en: "Offline Lightweight LLM (wllama · PLaMo 3 / Hy-MT3)",
+  },
   "openai-compatible": {
     ko: "로컬 / 사설 LLM (Ollama · LM Studio · llama.cpp)",
     en: "Local / Private LLM (Ollama · LM Studio · llama.cpp)",
@@ -19,6 +23,7 @@ const ENGINE_LABELS = {
 const ENGINE_SHORT_NAMES = {
   mymemory: "MyMemory",
   bergamot: "Bergamot",
+  wllama: "Offline LLM",
   "openai-compatible": "Local LLM",
 };
 
@@ -31,6 +36,10 @@ const FALLBACK_ENGINE_LABELS = {
     ko: "오프라인 로컬 번역기 (Firefox Bergamot)",
     en: "Offline Local NMT (Firefox Bergamot)",
   },
+  wllama: {
+    ko: "오프라인 경량 LLM (wllama · GGUF)",
+    en: "Offline Lightweight LLM (wllama · GGUF)",
+  },
   mymemory: {
     ko: "MyMemory (무료 공개 번역 API)",
     en: "MyMemory (Free Public API)",
@@ -38,6 +47,21 @@ const FALLBACK_ENGINE_LABELS = {
   "openai-compatible": {
     ko: "로컬 / 사설 LLM (아래 엔드포인트 사용)",
     en: "Local / Private LLM (uses endpoint below)",
+  },
+};
+
+const WLLAMA_MODEL_LABELS = {
+  "plamo-3-translate-0.8b-q4": {
+    ko: "PLaMo 3 Translate 0.8B · Q4_K_M (547 MB · 추천)",
+    en: "PLaMo 3 Translate 0.8B · Q4_K_M (547 MB · Recommended)",
+  },
+  "plamo-3-translate-0.8b-q3": {
+    ko: "PLaMo 3 Translate 0.8B · Q3_K_M (464 MB · 초경량)",
+    en: "PLaMo 3 Translate 0.8B · Q3_K_M (464 MB · Ultra-light)",
+  },
+  "hy-mt3-1.8b-q4": {
+    ko: "Hy-MT3 1.8B · Q4_K_M (1.29 GB · 102개 언어 · Apache-2.0)",
+    en: "Hy-MT3 1.8B · Q4_K_M (1.29 GB · 102 langs · Apache-2.0)",
   },
 };
 
@@ -117,6 +141,28 @@ function formatTranslationError(error, settings) {
     return uiLabel(
       `오프라인 모델 미지원 언어 쌍입니다. (${pair}) 폴백 엔진이나 로컬 LLM을 설정해 사용해 주세요.`,
       `Offline Bergamot does not support this language pair. (${pair}) Configure a fallback engine or Local LLM in settings.`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_WLLAMA_UNSUPPORTED_LANG") {
+    const lang = error.targetLang || settings?.targetLang || "";
+    return uiLabel(
+      `선택한 오프라인 GGUF 모델은 목표 언어(${lang})를 지원하지 않습니다. Hy-MT3 1.8B(102개 언어)로 변경하거나 폴백 엔진을 설정해 주세요.`,
+      `Selected offline GGUF model does not support target language (${lang}). Switch to Hy-MT3 1.8B (102 languages) or configure a fallback engine.`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_WLLAMA_ABORTED") {
+    return uiLabel(
+      "오프라인 GGUF 모델 다운로드가 취소되었습니다.",
+      "Offline GGUF model download was cancelled.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_WLLAMA_RUNTIME_LOAD" || error?.code === "ERR_WLLAMA_DOWNLOAD_FAILED") {
+    return uiLabel(
+      `오프라인 GGUF 모델/런타임 준비에 실패했습니다: ${error?.message || "unknown error"}`,
+      `Failed to prepare offline GGUF runtime/model: ${error?.message || "unknown error"}`,
       settings,
     );
   }
@@ -323,6 +369,60 @@ function formatBergamotDescription(status, settings, pivotModels = []) {
   return uiLabel(
     `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 jsDelivr CDN에서 Mozilla Bergamot 오프라인 모델을 내려받으며(약 48~52 MB · MPL-2.0), 비영어 원문은 필요 시 출발어→en 모델을 자동 캐시해 중역합니다.${pivotSummary}`,
     `${pairLabel} model is not installed yet. Downloads once from jsDelivr CDN (Mozilla Bergamot · ~48-52 MB · MPL-2.0); non-English sources auto-cache source→en on demand for offline pivot translation.${pivotSummary}`,
+    settings,
+  );
+}
+
+function formatWllamaDescription(status, settings) {
+  const spec =
+    typeof getWllamaModelSpec === "function"
+      ? getWllamaModelSpec(status?.modelId || settings?.wllamaModel)
+      : null;
+  const modelName = status?.name || spec?.name || "Offline GGUF";
+  const licenseNote = spec
+    ? uiLabel(spec.licenseNoteKo, spec.licenseNoteEn, settings)
+    : status?.license || "";
+
+  if (status && status.supported === false) {
+    return uiLabel(
+      `${modelName}은 현재 목표 언어(${settings?.targetLang || ""})를 지원하지 않습니다. 102개 언어를 지원하는 Hy-MT3 1.8B 모델을 선택하거나 목표 언어를 변경해 주세요.`,
+      `${modelName} does not support target language (${settings?.targetLang || ""}). Switch to Hy-MT3 1.8B (102 languages) or choose another target language.`,
+      settings,
+    );
+  }
+  if (status?.downloading) {
+    const progressPart =
+      status.totalBytes > 0
+        ? ` (${formatMb(status.downloadedBytes)} / ${formatMb(status.totalBytes)})`
+        : "";
+    return uiLabel(
+      `${modelName} 내려받는 중… ${status.percent ?? 0}%${progressPart} (중단 시 이어받기 지원)`,
+      `Downloading ${modelName}… ${status.percent ?? 0}%${progressPart} (resumable)`,
+      settings,
+    );
+  }
+  if (status?.error) {
+    return uiLabel(
+      `${modelName} 준비 실패: ${status.error}`,
+      `Failed to prepare ${modelName}: ${status.error}`,
+      settings,
+    );
+  }
+  if (status?.installed) {
+    const sizePart = status.totalBytes > 0 ? formatMb(status.totalBytes) : "";
+    const loadedTag = status.loaded
+      ? uiLabel(" · 메모리 로드됨", " · loaded in memory", settings)
+      : "";
+    return uiLabel(
+      `${modelName} 설치됨 (${sizePart}${loadedTag}). 원문을 외부로 전송하지 않고 브라우저 내 WASM/WebGPU에서 직접 실시간 스트리밍 번역합니다. 라이선스: ${licenseNote}`,
+      `${modelName} installed (${sizePart}${loadedTag}). Runs locally in-browser via wllama WASM/WebGPU with streaming and zero external data transfer. License: ${licenseNote}`,
+      settings,
+    );
+  }
+  const sizePart = status?.totalBytes > 0 ? formatMb(status.totalBytes) : "";
+  return uiLabel(
+    `${modelName} 미설치. 내려받기를 누르거나 첫 번역 시 Hugging Face에서 GGUF 모델(${sizePart})과 wllama 런타임(~11 MB)을 1회 받아 브라우저 OPFS에 캐시합니다. 라이선스: ${licenseNote}`,
+    `${modelName} is not downloaded yet. Downloads the pinned GGUF (${sizePart}) from Hugging Face and wllama runtime (~11 MB) once into browser OPFS cache. License: ${licenseNote}`,
     settings,
   );
 }

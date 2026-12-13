@@ -29,6 +29,29 @@ function Settings({ ui }) {
   });
   const [bergamotBusy, setBergamotBusy] = React.useState(false);
   const [bergamotPivotModels, setBergamotPivotModels] = React.useState([]);
+  const [wllamaStatus, setWllamaStatus] = React.useState(() => {
+    const spec =
+      typeof getWllamaModelSpec === "function"
+        ? getWllamaModelSpec(settings.wllamaModel)
+        : null;
+    return {
+      modelId: settings.wllamaModel,
+      name: spec?.name || "Offline GGUF",
+      license: spec?.license || "",
+      supported:
+        typeof isWllamaTargetSupported === "function"
+          ? isWllamaTargetSupported(settings.wllamaModel, settings.targetLang)
+          : true,
+      installed: false,
+      downloading: false,
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: spec?.size || 0,
+      loaded: false,
+      error: "",
+    };
+  });
+  const [wllamaBusy, setWllamaBusy] = React.useState(false);
   const [localScan, setLocalScan] = React.useState({
     loading: false,
     models: [],
@@ -77,6 +100,101 @@ function Settings({ ui }) {
 
   const usesBergamot =
     settings.engine === "bergamot" || settings.fallbackEngine === "bergamot";
+
+  const usesWllama =
+    settings.engine === "wllama" || settings.fallbackEngine === "wllama";
+
+  const refreshWllamaStatus = React.useCallback(async () => {
+    const mgr = translationClient.getWllamaManager?.();
+    if (!mgr) return;
+    try {
+      const st = await mgr.getModelStatus(settings.wllamaModel, settings.targetLang);
+      if (!mountedRef.current) return;
+      setWllamaStatus(st);
+    } catch {
+      // Ignore cache probe failure
+    }
+  }, [settings.wllamaModel, settings.targetLang]);
+
+  React.useEffect(() => {
+    if (!usesWllama) return;
+    const mgr = translationClient.getWllamaManager?.();
+    if (!mgr) return;
+    let active = true;
+    mgr
+      .getModelStatus(settings.wllamaModel, settings.targetLang)
+      .then((st) => {
+        if (active) setWllamaStatus(st);
+      })
+      .catch(() => {});
+    const unsub = mgr.subscribe((modelId, st) => {
+      if (!active || modelId !== settings.wllamaModel) return;
+      const spec =
+        typeof getWllamaModelSpec === "function"
+          ? getWllamaModelSpec(modelId)
+          : null;
+      setWllamaStatus((prev) => ({
+        modelId,
+        name: spec?.name || prev.name,
+        license: spec?.license || prev.license,
+        supported:
+          typeof isWllamaTargetSupported === "function"
+            ? isWllamaTargetSupported(modelId, settings.targetLang)
+            : prev.supported,
+        installed: st.phase === "ready",
+        downloading: st.phase === "downloading",
+        percent: st.percent || 0,
+        downloadedBytes: st.downloadedBytes || 0,
+        totalBytes: st.totalBytes || spec?.size || prev.totalBytes,
+        loaded: mgr.getActiveModelId?.() === modelId,
+        error: st.error || "",
+      }));
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [usesWllama, settings.wllamaModel, settings.targetLang]);
+
+  const handleDownloadWllama = async () => {
+    const mgr = translationClient.getWllamaManager?.();
+    if (!mgr) return;
+    setWllamaBusy(true);
+    try {
+      await mgr.downloadModel(settings.wllamaModel);
+      if (mountedRef.current) await refreshWllamaStatus();
+    } catch (error) {
+      if (!mountedRef.current) return;
+      if (error?.code === "ERR_WLLAMA_ABORTED") {
+        await refreshWllamaStatus();
+      } else {
+        setWllamaStatus((prev) => ({
+          ...prev,
+          downloading: false,
+          error: String(error?.message ?? error),
+        }));
+      }
+    } finally {
+      if (mountedRef.current) setWllamaBusy(false);
+    }
+  };
+
+  const handleCancelWllamaDownload = () => {
+    const mgr = translationClient.getWllamaManager?.();
+    mgr?.cancelDownload?.(settings.wllamaModel);
+  };
+
+  const handleRemoveWllama = async () => {
+    const mgr = translationClient.getWllamaManager?.();
+    if (!mgr) return;
+    setWllamaBusy(true);
+    try {
+      await mgr.removeModel(settings.wllamaModel);
+      if (mountedRef.current) await refreshWllamaStatus();
+    } finally {
+      if (mountedRef.current) setWllamaBusy(false);
+    }
+  };
 
   const refreshBergamotStatus = React.useCallback(async () => {
     const mgr = translationClient.getBergamotManager?.();
@@ -293,6 +411,9 @@ function Settings({ ui }) {
   const displayLabel =
     DISPLAY_MODES[settings.displayMode] || DISPLAY_MODES.replace;
   const uiLangLabel = UI_LANGS[settings.uiLang] || UI_LANGS.auto;
+  const wllamaModelLabel =
+    WLLAMA_MODEL_LABELS[settings.wllamaModel] ||
+    WLLAMA_MODEL_LABELS["plamo-3-translate-0.8b-q4"];
 
   return h(
     React.Fragment,
@@ -525,8 +646,8 @@ function Settings({ ui }) {
       h(ui.Row, {
         title: uiLabel("기본 엔진", "Engine", settings),
         description: uiLabel(
-          "MyMemory는 설정 없이 바로 동작합니다(원문이 외부 API로 전송). 오프라인 로컬 번역기(Firefox Bergamot)나 로컬 LLM을 선택하면 원문을 외부로 보내지 않고 번역합니다.",
-          "MyMemory works out of the box (sends thought text externally). Choose Offline Local NMT (Firefox Bergamot) or Local LLM to keep translations fully local.",
+          "MyMemory는 설정 없이 바로 동작합니다(원문이 외부 API로 전송). 오프라인 로컬 번역기(Firefox Bergamot), 오프라인 경량 LLM(wllama · PLaMo 3 / Hy-MT3), 또는 로컬 LLM을 선택하면 원문을 외부로 보내지 않고 번역합니다.",
+          "MyMemory works out of the box (sends thought text externally). Choose Offline Local NMT (Firefox Bergamot), Offline Lightweight LLM (wllama · PLaMo 3 / Hy-MT3), or Local LLM to keep translations fully local.",
           settings,
         ),
         control: h(
@@ -661,6 +782,102 @@ function Settings({ ui }) {
                           )
                         : uiLabel("모델 내려받기", "Download model", settings),
                   ),
+            ),
+          })
+        : null,
+      usesWllama
+        ? h(ui.Row, {
+            title: uiLabel(
+              "오프라인 GGUF 모델 선택 (wllama)",
+              "Offline GGUF model (wllama)",
+              settings,
+            ),
+            description: uiLabel(
+              "용량과 품질에 맞춰 온디바이스 번역 모델을 선택하세요. PLaMo 3 0.8B는 547 MB로 CPU에서도 빠르며, Hy-MT3 1.8B는 102개 언어와 Apache-2.0 라이선스를 지원합니다.",
+              "Pick an on-device translation model. PLaMo 3 0.8B (547 MB) is fast even on CPU; Hy-MT3 1.8B supports 102 languages under Apache-2.0.",
+              settings,
+            ),
+            control: h(
+              ui.Select,
+              {
+                value: settings.wllamaModel,
+                onValueChange: (v) => {
+                  if (v && VALID_WLLAMA_MODELS.has(v)) {
+                    updateSettings({ wllamaModel: v });
+                  }
+                },
+              },
+              h(
+                ui.SelectTrigger,
+                { size: "sm", className: "w-full sm:w-80" },
+                h(
+                  ui.SelectValue,
+                  null,
+                  uiLabel(wllamaModelLabel.ko, wllamaModelLabel.en, settings),
+                ),
+              ),
+              h(
+                ui.SelectPopup,
+                { align: "end", alignItemWithTrigger: false },
+                Object.entries(WLLAMA_MODEL_LABELS).map(([id, text]) =>
+                  h(
+                    ui.SelectItem,
+                    { key: id, value: id },
+                    uiLabel(text.ko, text.en, settings),
+                  ),
+                ),
+              ),
+            ),
+          })
+        : null,
+      usesWllama
+        ? h(ui.Row, {
+            title: uiLabel(
+              "오프라인 GGUF 모델 관리",
+              "Offline GGUF model cache",
+              settings,
+            ),
+            description: formatWllamaDescription(wllamaStatus, settings),
+            control: h(
+              "div",
+              { className: "flex items-center gap-2" },
+              wllamaStatus.downloading
+                ? h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      onClick: handleCancelWllamaDownload,
+                    },
+                    uiLabel(
+                      `취소 (${wllamaStatus.percent ?? 0}%)`,
+                      `Cancel (${wllamaStatus.percent ?? 0}%)`,
+                      settings,
+                    ),
+                  )
+                : wllamaStatus.installed
+                  ? h(
+                      ui.Button,
+                      {
+                        size: "xs",
+                        variant: "outline",
+                        disabled: wllamaBusy,
+                        onClick: handleRemoveWllama,
+                      },
+                      uiLabel("모델 삭제", "Remove model", settings),
+                    )
+                  : h(
+                      ui.Button,
+                      {
+                        size: "xs",
+                        variant: "outline",
+                        disabled: wllamaBusy || wllamaStatus.supported === false,
+                        onClick: handleDownloadWllama,
+                      },
+                      wllamaStatus.supported === false
+                        ? uiLabel("미지원 언어", "Unsupported", settings)
+                        : uiLabel("모델 내려받기", "Download model", settings),
+                    ),
             ),
           })
         : null,

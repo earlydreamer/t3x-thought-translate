@@ -109,10 +109,11 @@ function createMockHost({ serverCallImpl } = {}) {
 async function loadTranslatorUtils(host) {
   const coreSrc = await fs.readFile(path.join(ROOT_DIR, "core.js"), "utf8");
   const bergamotSrc = await fs.readFile(path.join(ROOT_DIR, "bergamot.js"), "utf8");
+  const wllamaSrc = await fs.readFile(path.join(ROOT_DIR, "wllama.js"), "utf8");
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -142,6 +143,7 @@ test("plugin.json conforms to t3code-extensions manifest rules and referenced fi
   assert.deepEqual(manifest.entries.web, [
     "core.js",
     "bergamot.js",
+    "wllama.js",
     "translators.js",
     "web/labels.js",
     "web/dom.js",
@@ -212,6 +214,7 @@ test("normalizeSettings migrates legacy engines, validates uiLang/streamTranslat
   assert.deepEqual(Object.keys(utils.ENGINE_ADAPTERS), [
     "mymemory",
     "bergamot",
+    "wllama",
     "openai-compatible",
   ]);
   assert.equal(utils.DEFAULT_SETTINGS.engine, "mymemory");
@@ -2861,5 +2864,301 @@ test("non-Latin segments with English technical terms stay on document pivot ins
     URL.createObjectURL = prevCreateUrl;
     URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
+  }
+});
+
+test("wllama model metadata, settings normalization, language mapping, and prompt builders", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.ok(utils.ENGINE_ADAPTERS.wllama);
+  assert.equal(utils.ENGINE_ADAPTERS.wllama.clientOnly, true);
+
+  for (const spec of Object.values(utils.WLLAMA_MODELS)) {
+    assert.match(spec.commit, /^[0-9a-f]{40}$/);
+    assert.match(spec.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(spec.size > 100_000_000);
+    assert.ok(spec.url.includes(`/resolve/${spec.commit}/`));
+  }
+
+  const normalized = utils.normalizeSettings({
+    engine: "wllama",
+    fallbackEngine: "wllama",
+    wllamaModel: "hy-mt3-1.8b-q4",
+  });
+  assert.equal(normalized.engine, "wllama");
+  assert.equal(normalized.fallbackEngine, "none");
+  assert.equal(normalized.wllamaModel, "hy-mt3-1.8b-q4");
+
+  const fallbackModel = utils.normalizeSettings({
+    engine: "wllama",
+    wllamaModel: "nonexistent-model",
+  });
+  assert.equal(fallbackModel.wllamaModel, utils.DEFAULT_WLLAMA_MODEL_ID);
+
+  // PLaMo 3 language code conversion and target support
+  assert.equal(utils.toPlamoLangCode("zh-CN"), "zh-hans");
+  assert.equal(utils.toPlamoLangCode("zh-TW"), "zh-hant");
+  assert.equal(utils.toPlamoLangCode("ko"), "ko");
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q4", "ko"), true);
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q4", "pt"), false);
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q4", "tr"), false);
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q4", "uk"), false);
+  assert.equal(utils.isWllamaTargetSupported("hy-mt3-1.8b-q4", "pt"), true);
+  assert.equal(utils.isWllamaTargetSupported("hy-mt3-1.8b-q4", "uk"), true);
+
+  // PLaMo 3 prompt escapes reserved <|plamo: tokens
+  const plamoReq = utils.buildWllamaTranslationRequest(
+    utils.getWllamaModelSpec("plamo-3-translate-0.8b-q4"),
+    "Inspect <|plamo:tag|> token",
+    "zh-TW",
+  );
+  assert.equal(plamoReq.mode, "chat");
+  assert.equal(plamoReq.messages[0].role, "system");
+  assert.ok(plamoReq.messages[0].content.includes("target_lang=zh-hant"));
+  assert.equal(plamoReq.messages[1].content.includes("<|plamo:"), false);
+
+  // Hy-MT3 prompt uses raw chat tokens with full English target name and stop tokens
+  const hymtReq = utils.buildWllamaTranslationRequest(
+    utils.getWllamaModelSpec("hy-mt3-1.8b-q4"),
+    "Hello world",
+    "zh-TW",
+  );
+  assert.equal(hymtReq.mode, "raw");
+  assert.ok(hymtReq.prompt.startsWith("<｜hy_begin▁of▁sentence｜><｜hy_User｜>"));
+  assert.ok(hymtReq.prompt.includes("Traditional Chinese"));
+  assert.ok(hymtReq.prompt.endsWith("<｜hy_Assistant｜>"));
+  assert.equal(hymtReq.params.top_p, 0.6);
+  assert.equal(hymtReq.params.penalty_repeat, 1.05);
+  assert.ok(Array.isArray(hymtReq.params.stop) && hymtReq.params.stop.length >= 2);
+});
+
+test("wllama manager: streaming, serialization, model switching, fail-closed integrity, and fallback", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. Fail-closed runtime SHA-256 verification rejects tampered CDN assets
+  const tamperedFetch = async () =>
+    new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+  const badMgr = utils.createWllamaManager({
+    fetchImpl: tamperedFetch,
+    cachesImpl: null,
+    idleUnloadMs: 0,
+  });
+  await assert.rejects(
+    () => badMgr.downloadModel("plamo-3-translate-0.8b-q4"),
+    (err) => err?.code === "ERR_INTEGRITY_MISMATCH",
+  );
+  badMgr.dispose();
+
+  // 2. Full lifecycle with mocked wllama runtime (download, size verify, streaming, serialization, switch, remove)
+  const storedModels = new Map();
+  let exitCount = 0;
+  let loadCount = 0;
+  let concurrentInflight = 0;
+  let maxConcurrentInflight = 0;
+
+  function makeMockWllama() {
+    let loadedUrl = null;
+    const cacheManager = {
+      async getNameFromURL(url) {
+        return `hash_${url.split("/").pop()}`;
+      },
+      async list() {
+        return [...storedModels.values()];
+      },
+      async getSize(name) {
+        for (const entry of storedModels.values()) {
+          if (entry.name === name) return entry.size;
+        }
+        return -1;
+      },
+      async delete(url) {
+        storedModels.delete(url);
+      },
+    };
+    const modelManager = {
+      async downloadModel(url, { progressCallback, signal } = {}) {
+        const spec = Object.values(utils.WLLAMA_MODELS).find((s) => s.url === url);
+        if (signal?.aborted) {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          throw e;
+        }
+        progressCallback?.({ loaded: Math.round(spec.size / 2), total: spec.size });
+        storedModels.set(url, {
+          name: `hash_${spec.file}`,
+          size: spec.size,
+          metadata: { originalURL: url, originalSize: spec.size },
+        });
+        progressCallback?.({ loaded: spec.size, total: spec.size });
+      },
+    };
+    return {
+      cacheManager,
+      modelManager,
+      async loadModelFromUrl(url) {
+        loadCount += 1;
+        loadedUrl = url;
+      },
+      async createChatCompletion({ messages, stream, onData }) {
+        concurrentInflight += 1;
+        maxConcurrentInflight = Math.max(maxConcurrentInflight, concurrentInflight);
+        try {
+          await new Promise((r) => setTimeout(r, 15));
+          const userText = messages[messages.length - 1].content;
+          const out = `[plamo3] ${userText}`;
+          if (stream && typeof onData === "function") {
+            onData({ choices: [{ delta: { content: "[plamo3] " } }] });
+            onData({ choices: [{ delta: { content: userText } }] });
+            return;
+          }
+          return { choices: [{ message: { content: out } }] };
+        } finally {
+          concurrentInflight -= 1;
+        }
+      },
+      async createCompletion({ prompt, stream, onData }) {
+        concurrentInflight += 1;
+        maxConcurrentInflight = Math.max(maxConcurrentInflight, concurrentInflight);
+        try {
+          await new Promise((r) => setTimeout(r, 10));
+          const out = `[hymt3:${loadedUrl ? "ok" : "none"}] translated<｜hy_place▁holder▁no▁2｜>ignored`;
+          if (stream && typeof onData === "function") {
+            onData({ choices: [{ text: "[hymt3:ok] " }] });
+            onData({ choices: [{ text: "translated<｜hy_place▁holder▁no▁2｜>ignored" }] });
+            return;
+          }
+          return { choices: [{ text: out }] };
+        } finally {
+          concurrentInflight -= 1;
+        }
+      },
+      async exit() {
+        exitCount += 1;
+      },
+    };
+  }
+
+  const mgr = utils.createWllamaManager({
+    importRuntimeImpl: async () => ({ Wllama: function Mock() {} }),
+    createWllamaImpl: () => makeMockWllama(),
+    idleUnloadMs: 0,
+  });
+
+  const client = utils.createTranslationClient(host, { wllamaManager: mgr });
+
+  // Unsupported target language rejects with ERR_WLLAMA_UNSUPPORTED_LANG without silent external fallback
+  await assert.rejects(
+    () =>
+      client.translate("Hello world", {
+        engine: "wllama",
+        fallbackEngine: "none",
+        wllamaModel: "plamo-3-translate-0.8b-q4",
+        targetLang: "pt",
+      }),
+    (err) => err?.code === "ERR_WLLAMA_UNSUPPORTED_LANG",
+  );
+
+  // Download + streaming translation on PLaMo 3
+  const statuses = [];
+  const partials = [];
+  const res1 = await client.translate("Check server.mjs", {
+    engine: "wllama",
+    fallbackEngine: "none",
+    wllamaModel: "plamo-3-translate-0.8b-q4",
+    targetLang: "ko",
+  }, {
+    onStatus: (st) => statuses.push(st.phase),
+    onProgress: (p) => partials.push(p),
+  });
+  assert.equal(res1.usedEngine, "wllama");
+  assert.equal(res1.translatedText, "[plamo3] Check server.mjs");
+  assert.ok(statuses.includes("downloading"));
+  assert.ok(partials.length >= 2);
+  assert.equal(partials[partials.length - 1], "[plamo3] Check server.mjs");
+
+  // Concurrent requests are serialized onto the single loaded instance (maxConcurrentInflight === 1)
+  const [c1, c2] = await Promise.all([
+    client.translate("First bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q4", targetLang: "ko" }),
+    client.translate("Second bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q4", targetLang: "ko" }),
+  ]);
+  assert.equal(c1.translatedText, "[plamo3] First bubble");
+  assert.equal(c2.translatedText, "[plamo3] Second bubble");
+  assert.equal(maxConcurrentInflight, 1);
+
+  // Switching to Hy-MT3 unloads previous model and cleans Hy-MT3 stop markers
+  const exitBeforeSwitch = exitCount;
+  const resHy = await client.translate("Check server.mjs", {
+    engine: "wllama",
+    fallbackEngine: "none",
+    wllamaModel: "hy-mt3-1.8b-q4",
+    targetLang: "pt",
+  });
+  assert.equal(resHy.translatedText, "[hymt3:ok] translated");
+  assert.ok(exitCount > exitBeforeSwitch);
+  assert.equal(mgr.getActiveModelId(), "hy-mt3-1.8b-q4");
+
+  // Removing model clears cache and updates status
+  await mgr.removeModel("plamo-3-translate-0.8b-q4");
+  const stAfterRemove = await mgr.getModelStatus("plamo-3-translate-0.8b-q4", "ko");
+  assert.equal(stAfterRemove.installed, false);
+
+  client.dispose();
+  assert.equal(mgr.getActiveModelId(), null);
+});
+
+test("Settings UI renders wllama GGUF model selector and cache controls when engine is wllama", async () => {
+  const { host, getSettingsComponent } = createMockHost();
+  await host.storage.set("settings", {
+    uiLang: "ko",
+    engine: "wllama",
+    fallbackEngine: "none",
+    wllamaModel: "plamo-3-translate-0.8b-q4",
+    targetLang: "ko",
+  });
+
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const fn = new Function("host", parts.join("\n;\n"));
+  const cleanup = fn(host);
+
+  try {
+    const Settings = getSettingsComponent();
+    assert.equal(typeof Settings, "function");
+
+    const ui = {
+      Section: "Section",
+      Row: "Row",
+      Select: "Select",
+      SelectTrigger: "SelectTrigger",
+      SelectValue: "SelectValue",
+      SelectPopup: "SelectPopup",
+      SelectItem: "SelectItem",
+      Switch: "Switch",
+      Input: "Input",
+      Button: "Button",
+    };
+
+    const tree = Settings({ ui });
+    const rowTitles = [];
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "Row" && node.props?.title) {
+        rowTitles.push(node.props.title);
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) walk(ch);
+      }
+    };
+    walk(tree);
+
+    assert.ok(rowTitles.includes("오프라인 GGUF 모델 선택 (wllama)"));
+    assert.ok(rowTitles.includes("오프라인 GGUF 모델 관리"));
+  } finally {
+    if (typeof cleanup === "function") cleanup();
   }
 });

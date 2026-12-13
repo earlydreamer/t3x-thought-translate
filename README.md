@@ -13,7 +13,7 @@
 
 T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없이 바로 읽을 수 있게 해 주는 플러그인입니다.
 
-유료 API 없이 무료 공개 번역(MyMemory), 오프라인 번역기, 로컬·사설 LLM(Ollama, LM Studio 등) 중 원하는 방식을 골라 쓸 수 있으며, 한국어·영어·일본어·중국어 등 25개 언어를 지원합니다.
+유료 API 없이 무료 공개 번역(MyMemory), 오프라인 번역기(Firefox Bergamot WASM · wllama 경량 GGUF LLM), 로컬·사설 LLM(Ollama, LM Studio 등) 중 원하는 방식을 골라 쓸 수 있으며, 한국어·영어·일본어·중국어 등 25개 언어를 지원합니다.
 
 ## 설치
 
@@ -42,7 +42,7 @@ T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없�
 
 버그 제보와 기능 제안은 [GitHub Issues](https://github.com/earlydreamer/t3x-thought-translate/issues)로 받습니다.
 
-이 저장소는 [MIT 라이선스](LICENSE)를 따릅니다. 오프라인 번역에는 Mozilla Firefox Translations / Bergamot(MPL-2.0)와 OpenCC(Apache-2.0)를 사용합니다.
+이 저장소는 [MIT 라이선스](LICENSE)를 따릅니다. 오프라인 번역에는 Mozilla Firefox Translations / Bergamot(MPL-2.0), OpenCC(Apache-2.0), wllama(MIT)를 사용하며, 사용자가 선택해 내려받는 오프라인 GGUF 모델(PLaMo 3 Translate 0.8B · PLaMo Community License / Hy-MT3 1.8B · Apache-2.0)은 각 모델의 라이선스를 따릅니다.
 
 [release-shield]: https://img.shields.io/github/v/release/earlydreamer/t3x-thought-translate?style=flat-square&color=5B5BD6
 [release-url]: https://github.com/earlydreamer/t3x-thought-translate/releases

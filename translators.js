@@ -3,8 +3,8 @@
 
 const DEFAULT_SETTINGS = Object.freeze({
   uiLang: "auto", // "auto" | "ko" | "en"
-  engine: "mymemory", // "mymemory" | "bergamot" | "openai-compatible"
-  fallbackEngine: "none", // "none" | "mymemory" | "bergamot" | "openai-compatible"
+  engine: "mymemory", // "mymemory" | "bergamot" | "wllama" | "openai-compatible"
+  fallbackEngine: "none", // "none" | "mymemory" | "bergamot" | "wllama" | "openai-compatible"
   targetLang: "ko", // "ko" | "en" | "ja" | "zh-CN"
   autoTranslate: false, // Manual button click by default
   streamTranslate: false, // Experimental: incremental translation while Thinking
@@ -14,14 +14,16 @@ const DEFAULT_SETTINGS = Object.freeze({
   skipAlreadyTarget: true,
   endpointUrl: "",
   model: "",
+  wllamaModel: "plamo-3-translate-0.8b-q4",
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
-const VALID_ENGINES = new Set(["mymemory", "bergamot", "openai-compatible"]);
+const VALID_ENGINES = new Set(["mymemory", "bergamot", "wllama", "openai-compatible"]);
 const VALID_FALLBACK_ENGINES = new Set([
   "none",
   "mymemory",
   "bergamot",
+  "wllama",
   "openai-compatible",
 ]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
@@ -103,6 +105,12 @@ function normalizeSettings(raw) {
       typeof src.model === "string"
         ? src.model.trim()
         : DEFAULT_SETTINGS.model,
+    wllamaModel:
+      typeof resolveWllamaModelId === "function"
+        ? resolveWllamaModelId(src.wllamaModel)
+        : typeof src.wllamaModel === "string" && src.wllamaModel.trim()
+          ? src.wllamaModel.trim()
+          : DEFAULT_SETTINGS.wllamaModel,
   };
 }
 
@@ -485,6 +493,10 @@ const ENGINE_ADAPTERS = Object.freeze({
     id: "bergamot",
     clientOnly: true,
   }),
+  wllama: Object.freeze({
+    id: "wllama",
+    clientOnly: true,
+  }),
   "openai-compatible": Object.freeze({
     id: "openai-compatible",
     directTranslate: translateWithOpenAiDirect,
@@ -493,7 +505,7 @@ const ENGINE_ADAPTERS = Object.freeze({
 
 function createTranslationClient(
   host,
-  { maxEntries = 300, bergamotManager = null } = {},
+  { maxEntries = 300, bergamotManager = null, wllamaManager = null } = {},
 ) {
   const memoryCache = new Map();
   const inflight = new Map();
@@ -501,19 +513,30 @@ function createTranslationClient(
   const bergamot =
     bergamotManager ||
     (typeof createBergamotManager === "function" ? createBergamotManager() : null);
+  const wllama =
+    wllamaManager ||
+    (typeof createWllamaManager === "function" ? createWllamaManager() : null);
 
   function makeCacheKey(text, settings) {
     const usesEndpoint =
       settings.engine === "openai-compatible" ||
       settings.fallbackEngine === "openai-compatible";
+    const usesWllama =
+      settings.engine === "wllama" || settings.fallbackEngine === "wllama";
     const endpointKey = usesEndpoint ? settings.endpointUrl : "";
-    const modelKey = usesEndpoint ? settings.model : "";
+    const modelKey = usesEndpoint
+      ? settings.model
+      : usesWllama
+        ? settings.wllamaModel
+        : "";
+    const extraWllamaKey = usesEndpoint && usesWllama ? settings.wllamaModel : "";
     return [
       settings.engine,
       settings.fallbackEngine,
       settings.targetLang,
       endpointKey,
       modelKey,
+      extraWllamaKey,
       hashText(text),
     ].join(":");
   }
@@ -554,6 +577,25 @@ function createTranslationClient(
         );
       }
       const translatedText = await bergamot.translate(text, settings, {
+        onStatus,
+      });
+      return {
+        translatedText,
+        usedEngine: adapter.id,
+        cached: false,
+      };
+    }
+
+    if (adapter.id === "wllama") {
+      if (!wllama || typeof wllama.translate !== "function") {
+        throw createCodedError(
+          Error,
+          "ERR_ENGINE_UNAVAILABLE",
+          "Offline GGUF LLM (wllama) engine is unavailable in this runtime.",
+        );
+      }
+      const translatedText = await wllama.translate(text, settings, {
+        onProgress,
         onStatus,
       });
       return {
@@ -812,9 +854,13 @@ function createTranslationClient(
     clearMemoryCache,
     getMemoryCacheSize: () => memoryCache.size,
     getBergamotManager: () => bergamot,
+    getWllamaManager: () => wllama,
     dispose: () => {
       if (bergamot && typeof bergamot.dispose === "function") {
         bergamot.dispose();
+      }
+      if (wllama && typeof wllama.dispose === "function") {
+        wllama.dispose();
       }
     },
   };
@@ -1096,7 +1142,7 @@ function createStreamSession(translationClient) {
 
   function makeSig(settings) {
     const s = normalizeSettings(settings);
-    return `${s.engine}|${s.fallbackEngine}|${s.targetLang}|${s.endpointUrl}|${s.model}`;
+    return `${s.engine}|${s.fallbackEngine}|${s.targetLang}|${s.endpointUrl}|${s.model}|${s.wllamaModel}`;
   }
 
   function reset() {
