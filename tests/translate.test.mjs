@@ -6498,6 +6498,37 @@ test("DeepSeek audit fixes: loading recovery, closed fence retention, parallel f
   assert.equal(fenceCalls.filter((c) => c === closedBlock).length, 1, "Closed code fence flush must not be rolled back");
   assert.equal(afterClosedResume.translatedText, `[KO:${closedBlock}]\n\n[KO:Next completed sentence.]`);
 
+  // 2b. Serial path (concurrency=1) isolates closed fence from trailing incomplete sentence on flush
+  fenceCalls.length = 0;
+  const sSerialFence = utils.createStreamSession(fenceClient);
+  await sSerialFence.step(`${closedBlock}\n\nNow explain`, errSettings, { flush: true, concurrency: 1 });
+  const serialResumed = await sSerialFence.step(
+    `${closedBlock}\n\nNow explain the cache logic.`,
+    errSettings,
+    { flush: true, concurrency: 1 },
+  );
+  assert.equal(fenceCalls.filter((c) => c === closedBlock).length, 1, "Serial flush must not re-translate closed fence");
+  assert.equal(serialResumed.translatedText, `[KO:${closedBlock}]\n\n[KO:Now explain the cache logic.]`);
+
+  // 2c. Short (<16 chars) closed fence + single newline + incomplete tail preserves fence in serial & parallel modes
+  const shortFence = "```\nx\n```";
+  for (const conc of [1, 2]) {
+    fenceCalls.length = 0;
+    const sShortFence = utils.createStreamSession(fenceClient);
+    await sShortFence.step(`${shortFence}\nNow explain`, errSettings, { flush: true, concurrency: conc });
+    const shortResumed = await sShortFence.step(
+      `${shortFence}\nNow explain cleanly.`,
+      errSettings,
+      { flush: true, concurrency: conc },
+    );
+    assert.equal(
+      fenceCalls.filter((c) => c === shortFence).length,
+      1,
+      `Short closed fence (<16 chars) with single newline must not re-translate (concurrency=${conc})`,
+    );
+    assert.equal(shortResumed.translatedText, `[KO:${shortFence}]\n[KO:Now explain cleanly.]`);
+  }
+
   // 3. Long unpunctuated parallel flush rolls back as a single incomplete unit & blocks pushInput while flush runs
   const longIncomplete =
     "This long unpunctuated streaming thought keeps adding technical details across clauses without any terminal period " +

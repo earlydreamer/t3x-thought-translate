@@ -2845,7 +2845,10 @@ function findStreamCommitBoundary(text) {
     const m = lineMatches[i];
     const absPos = afterPara + m.index;
     if (isInsideFence(absPos)) continue;
-    if (remainder.slice(0, m.index).trim().length >= 16) {
+    const endsClosedFence = fenceRanges.some(
+      (r) => r.closed && r.end === absPos,
+    );
+    if (endsClosedFence || remainder.slice(0, m.index).trim().length >= 16) {
       cut = absPos;
       sepLen = m[0].length;
       break;
@@ -3300,83 +3303,119 @@ function createStreamSession(translationClient) {
       );
     }
 
-    // Preserve exact serial path when concurrency is 1.
+    // Preserve exact serial path when concurrency is 1, while isolating any trailing
+    // incomplete fragment on flush so already-completed prefixes/fences are never rolled back.
     if (effectiveConcurrency <= 1) {
       const delta = input.slice(lockedPrefix.length);
-      let newChunkRaw = "";
-      let newChunkSep = "";
+      const serialUnits = [];
       let tail = "";
 
       if (flush) {
-        newChunkRaw = delta;
-        newChunkSep = "";
+        const boundary = delta.trim() ? findStreamCommitBoundary(delta) : null;
+        if (
+          boundary &&
+          boundary.committed.trim() &&
+          boundary.tail.trim() &&
+          isIncompleteFlushUnit(boundary.tail)
+        ) {
+          serialUnits.push({
+            raw: boundary.committed,
+            sep: boundary.sep,
+            pendingTailAfter: boundary.tail,
+            flushedIncomplete: false,
+          });
+          serialUnits.push({
+            raw: boundary.tail,
+            sep: "",
+            pendingTailAfter: "",
+            flushedIncomplete: true,
+          });
+        } else if (delta) {
+          serialUnits.push({
+            raw: delta,
+            sep: "",
+            pendingTailAfter: "",
+            flushedIncomplete: isIncompleteFlushUnit(delta),
+          });
+        }
         tail = "";
       } else {
         const split = findStreamCommitBoundary(delta);
-        newChunkRaw = split.committed;
-        newChunkSep = split.sep;
+        if (split.committed || split.sep) {
+          serialUnits.push({
+            raw: split.committed,
+            sep: split.sep,
+            pendingTailAfter: split.tail,
+            flushedIncomplete: false,
+          });
+        }
         tail = split.tail;
       }
 
-      if (newChunkRaw.trim()) {
-        const leadingMatch = newChunkRaw.match(/^(\s*)/);
-        const leadingSep = leadingMatch ? leadingMatch[1] : "";
-        const trailingMatch = newChunkRaw.match(/(\s*)$/);
-        const trailingSep = trailingMatch ? trailingMatch[1] : "";
-        const coreText = newChunkRaw.trim();
-        const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
-        const needsBridgeSpace =
-          Boolean(baseTranslated) &&
-          !leadingSep &&
-          !/\s$/.test(baseTranslated);
-        const joinPrefix = needsBridgeSpace ? " " : leadingSep;
-        const res = await translationClient.translate(coreText, settings, {
-          bypassCache,
-          bypassSegmentSplit: true,
-          onProgress:
-            typeof onPartial === "function"
-              ? (partialChunk) => {
-                  onPartial({
-                    translatedText: baseTranslated + joinPrefix + partialChunk,
-                    pendingTail: tail,
-                    committedText: baseTranslated,
-                    committedSource: lockedPrefix,
-                    usedEngine: lastUsedEngine || settings.engine,
-                    usedFallback: lastUsedFallback,
-                  });
-                }
-              : null,
-        });
-        chunks.push({
-          raw: newChunkRaw,
-          sep: newChunkSep,
-          joinPrefix,
-          trailingSep,
-          coreText,
-          status: "done",
-          translated: joinPrefix + res.translatedText + trailingSep,
-          partial: "",
-          usedEngine: res.usedEngine,
-          flushedIncomplete: Boolean(flush && isIncompleteFlushUnit(newChunkRaw)),
-        });
-        lockedPrefix += newChunkRaw + newChunkSep;
-        if (res.usedEngine && res.usedEngine !== "none") {
-          lastUsedEngine = res.usedEngine;
-          lastUsedFallback = Boolean(res.usedFallback);
+      for (const unit of serialUnits) {
+        const newChunkRaw = unit.raw;
+        const newChunkSep = unit.sep;
+        if (newChunkRaw.trim()) {
+          const leadingMatch = newChunkRaw.match(/^(\s*)/);
+          const leadingSep = leadingMatch ? leadingMatch[1] : "";
+          const trailingMatch = newChunkRaw.match(/(\s*)$/);
+          const trailingSep = trailingMatch ? trailingMatch[1] : "";
+          const coreText = newChunkRaw.trim();
+          const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
+          const needsBridgeSpace =
+            Boolean(baseTranslated) &&
+            !leadingSep &&
+            !/\s$/.test(baseTranslated);
+          const joinPrefix = needsBridgeSpace ? " " : leadingSep;
+          const res = await translationClient.translate(coreText, settings, {
+            bypassCache,
+            bypassSegmentSplit: true,
+            onProgress:
+              typeof onPartial === "function"
+                ? (partialChunk) => {
+                    onPartial({
+                      translatedText: baseTranslated + joinPrefix + partialChunk,
+                      pendingTail: unit.pendingTailAfter,
+                      committedText: baseTranslated,
+                      committedSource: lockedPrefix,
+                      usedEngine: lastUsedEngine || settings.engine,
+                      usedFallback: lastUsedFallback,
+                    });
+                  }
+                : null,
+          });
+          chunks.push({
+            raw: newChunkRaw,
+            sep: newChunkSep,
+            joinPrefix,
+            trailingSep,
+            coreText,
+            status: "done",
+            translated: joinPrefix + res.translatedText + trailingSep,
+            partial: "",
+            usedEngine: res.usedEngine,
+            flushedIncomplete: Boolean(unit.flushedIncomplete),
+          });
+          lockedPrefix += newChunkRaw + newChunkSep;
+          if (res.usedEngine && res.usedEngine !== "none") {
+            lastUsedEngine = res.usedEngine;
+            lastUsedFallback = Boolean(res.usedFallback);
+          }
+        } else if (newChunkRaw || newChunkSep) {
+          chunks.push({
+            raw: newChunkRaw,
+            sep: newChunkSep,
+            joinPrefix: "",
+            trailingSep: "",
+            coreText: "",
+            status: "done",
+            translated: newChunkRaw,
+            partial: "",
+            usedEngine: lastUsedEngine || "none",
+            flushedIncomplete: false,
+          });
+          lockedPrefix += newChunkRaw + newChunkSep;
         }
-      } else if (newChunkRaw || newChunkSep) {
-        chunks.push({
-          raw: newChunkRaw,
-          sep: newChunkSep,
-          joinPrefix: "",
-          trailingSep: "",
-          coreText: "",
-          status: "done",
-          translated: newChunkRaw,
-          partial: "",
-          usedEngine: lastUsedEngine || "none",
-        });
-        lockedPrefix += newChunkRaw + newChunkSep;
       }
 
       pendingTail = tail;
