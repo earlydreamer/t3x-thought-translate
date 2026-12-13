@@ -127,6 +127,7 @@ function getBubbleState(row) {
       streamTimer: null,
       parallelFeedTimer: null,
       streamPendingTail: "",
+      streamRunGen: 0,
       userStoppedStream: false,
       summarySource: "",
       summaryHash: "",
@@ -242,7 +243,7 @@ function syncBubbleRender(row, settings) {
       syncBubbleRender(row, getSettings());
     },
     onRetry: () => {
-      stopStreamForBubble(state, { userStopped: false });
+      stopStreamForBubble(state, { userStopped: false, clearCommitted: true });
       state.streamSession?.reset();
       runTranslation(row, { force: true });
     },
@@ -257,6 +258,11 @@ async function runTranslation(row, { force = false } = {}) {
   maybeWarmupLocalSlots(settings);
   const state = getBubbleState(row);
   if (state.loading) return;
+  stopStreamForBubble(state, {
+    userStopped: false,
+    clearCommitted: true,
+    bumpGen: true,
+  });
 
   let header = getBubbleHeader(row);
   if (!header) return;
@@ -309,15 +315,23 @@ async function runTranslation(row, { force = false } = {}) {
   });
 }
 
-function stopStreamForBubble(state, { userStopped = false } = {}) {
+function clearStreamRuntimeState(
+  state,
+  { clearCommitted = false, bumpGen = true } = {},
+) {
   if (!state) return;
+  if (bumpGen) {
+    state.streamRunGen = (state.streamRunGen || 0) + 1;
+  }
   state.streamActive = false;
   state.streamNeedsFollowup = false;
   state.streamNeedsFlush = false;
-  state.streamPendingTail = "";
-  state.committedTranslatedText = "";
-  state.committedSourceText = "";
-  if (userStopped) state.userStoppedStream = true;
+  if ("streamPendingTail" in state) state.streamPendingTail = "";
+  if ("pendingTail" in state) state.pendingTail = "";
+  if (clearCommitted) {
+    state.committedTranslatedText = "";
+    state.committedSourceText = "";
+  }
   if (state.streamTimer) {
     clearTimeout(state.streamTimer);
     state.streamTimer = null;
@@ -326,6 +340,24 @@ function stopStreamForBubble(state, { userStopped = false } = {}) {
     clearTimeout(state.parallelFeedTimer);
     state.parallelFeedTimer = null;
   }
+}
+
+function stopStreamForBubble(
+  state,
+  { userStopped = false, clearCommitted = userStopped, bumpGen = true } = {},
+) {
+  if (!state) return;
+  clearStreamRuntimeState(state, { clearCommitted, bumpGen });
+  if (userStopped) state.userStoppedStream = true;
+}
+
+function stopStreamForStandalone(
+  state,
+  { userStopped = false, clearCommitted = userStopped, bumpGen = true } = {},
+) {
+  if (!state) return;
+  clearStreamRuntimeState(state, { clearCommitted, bumpGen });
+  if (userStopped) state.userStopped = true;
 }
 
 function scheduleStreamTick(row, delayMs, { flush = false } = {}) {
@@ -365,6 +397,7 @@ async function runStreamStep(row, { flush = false } = {}) {
   if (disposed || !row || !row.isConnected) return;
   const settings = getSettings();
   const state = getBubbleState(row);
+  if (state.userStoppedStream || state.loading) return;
 
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
@@ -412,8 +445,18 @@ async function runStreamStep(row, { flush = false } = {}) {
     isUserStopped: () => state.userStoppedStream,
     getLatestSettings: getSettings,
     syncRender: (s) => syncBubbleRender(row, s),
-    onFlushDone: () => stopStreamForBubble(state),
-    onStopStream: () => stopStreamForBubble(state),
+    onFlushDone: () =>
+      stopStreamForBubble(state, {
+        userStopped: false,
+        clearCommitted: false,
+        bumpGen: false,
+      }),
+    onStopStream: () =>
+      stopStreamForBubble(state, {
+        userStopped: false,
+        clearCommitted: true,
+        bumpGen: true,
+      }),
     onRescheduleFlush: () => scheduleStreamTick(row, 80, { flush: true }),
     onRescheduleFollowup: () =>
       scheduleStreamTick(row, STREAM_FOLLOWUP_MS, { flush: false }),
@@ -441,6 +484,16 @@ async function onTranslateButtonClick(row) {
   }
 
   if (settings.streamTranslate && isBubbleThinking(row, header)) {
+    const settingsChanged =
+      (state.targetLang && state.targetLang !== settings.targetLang) ||
+      (state.requestedEngine && state.requestedEngine !== settings.engine);
+    if (settingsChanged) {
+      state.translatedText = "";
+      state.committedTranslatedText = "";
+      state.committedSourceText = "";
+      state.streamPendingTail = "";
+      state.streamSession?.reset();
+    }
     state.userStoppedStream = false;
     state.streamActive = true;
     state.error = null;
@@ -563,7 +616,7 @@ function scheduleAutoTranslate(row, settings) {
   const thinking = isBubbleThinking(row, header);
 
   if (thinking) {
-    if (!settings.streamTranslate) return;
+    if (!settings.streamTranslate || state.loading) return;
     const shouldTrack =
       state.streamActive ||
       (settings.autoTranslate && expanded && !state.userStoppedStream);
@@ -594,7 +647,7 @@ function scheduleAutoTranslate(row, settings) {
     return;
   }
 
-  if (!settings.autoTranslate) {
+  if (!settings.autoTranslate || state.userStoppedStream) {
     clearTimeout(state.autoTimer);
     state.autoTimer = null;
     return;
@@ -683,6 +736,8 @@ function cleanupLiveButton(btn) {
   if (btn && btn.isConnected) {
     btn.removeAttribute("data-t3x-tt-live");
   }
+  state.session?.reset?.();
+  liveStates.delete(btn);
   knownLiveButtons.delete(btn);
 }
 
@@ -718,6 +773,14 @@ function syncLiveBoxRender(btn, state, settings) {
     allowRetrySettings: false,
     onToggle: () => {
       state.userDismissed = true;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (state.parallelFeedTimer) {
+        clearTimeout(state.parallelFeedTimer);
+        state.parallelFeedTimer = null;
+      }
       syncLiveBoxRender(btn, state, getSettings());
     },
     applyMode: (mode) => {
@@ -775,7 +838,14 @@ async function runLiveStreamStep(btn) {
   state.inflight = true;
   state.error = null;
   const paintLiveToken = createTokenPaintThrottle((partial) => {
-    if (disposed || !btn.isConnected || state.userDismissed) return;
+    if (
+      disposed ||
+      !btn.isConnected ||
+      state.userDismissed ||
+      liveStates.get(btn) !== state
+    ) {
+      return;
+    }
     state.translatedText = partial.translatedText;
     state.pendingTail = partial.pendingTail;
     state.usedEngine = partial.usedEngine;
@@ -790,7 +860,14 @@ async function runLiveStreamStep(btn) {
       onPartial: (partial) => paintLiveToken.push(partial),
     });
     paintLiveToken.cancel();
-    if (disposed || !btn.isConnected) return;
+    if (
+      disposed ||
+      !btn.isConnected ||
+      state.userDismissed ||
+      liveStates.get(btn) !== state
+    ) {
+      return;
+    }
     if (res.hasCommitted) {
       state.translatedText = res.translatedText;
       state.pendingTail = res.pendingTail;
@@ -800,12 +877,19 @@ async function runLiveStreamStep(btn) {
       state.error = null;
     }
   } catch (error) {
-    if (disposed || !btn.isConnected) return;
+    if (
+      disposed ||
+      !btn.isConnected ||
+      state.userDismissed ||
+      liveStates.get(btn) !== state
+    ) {
+      return;
+    }
     state.error = formatTranslationError(error, settings);
   } finally {
     paintLiveToken.cancel();
     state.inflight = false;
-    if (!disposed && btn.isConnected) {
+    if (!disposed && btn.isConnected && liveStates.get(btn) === state) {
       const followup = state.needsFollowup;
       state.needsFollowup = false;
       syncLiveBoxRender(btn, state, getSettings());
@@ -1093,6 +1177,7 @@ function getStandaloneState(bodyEl) {
       parallelFeedTimer: null,
       autoTimer: null,
       lastObservedText: "",
+      streamRunGen: 0,
       userStopped: false,
     };
     standaloneStates.set(bodyEl, state);
@@ -1207,16 +1292,14 @@ function syncStandaloneRender(bodyEl, state, settings) {
     pendingTail: state.pendingTail,
     allowRetrySettings: true,
     onToggle: () => {
-      state.streamActive = false;
-      state.userStopped = true;
+      stopStreamForStandalone(state, { userStopped: true });
       state.error = null;
       state.showingTranslation = false;
       syncStandaloneRender(bodyEl, state, getSettings());
     },
     onRetry: () => {
+      stopStreamForStandalone(state, { userStopped: false, clearCommitted: true });
       state.userStopped = false;
-      state.committedTranslatedText = "";
-      state.committedSourceText = "";
       state.streamSession?.reset();
       runStandaloneTranslate(bodyEl, { force: true });
     },
@@ -1256,6 +1339,7 @@ async function runStandaloneStreamStep(bodyEl, { flush = false } = {}) {
   if (disposed || !bodyEl || !bodyEl.isConnected) return;
   const settings = getSettings();
   const state = getStandaloneState(bodyEl);
+  if (state.userStopped || state.loading) return;
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
     if (flush) state.streamNeedsFlush = true;
@@ -1279,10 +1363,18 @@ async function runStandaloneStreamStep(bodyEl, { flush = false } = {}) {
     isUserStopped: () => state.userStopped,
     getLatestSettings: getSettings,
     syncRender: (s) => syncStandaloneRender(bodyEl, state, s),
-    onFlushDone: () => {
-      state.streamActive = false;
-      state.pendingTail = "";
-    },
+    onFlushDone: () =>
+      stopStreamForStandalone(state, {
+        userStopped: false,
+        clearCommitted: false,
+        bumpGen: false,
+      }),
+    onStopStream: () =>
+      stopStreamForStandalone(state, {
+        userStopped: false,
+        clearCommitted: true,
+        bumpGen: true,
+      }),
     onRescheduleFlush: () =>
       scheduleStandaloneStreamTick(bodyEl, 80, { flush: true }),
     onRescheduleFollowup: () =>
@@ -1300,6 +1392,11 @@ async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
   maybeWarmupLocalSlots(settings);
   const state = getStandaloneState(bodyEl);
   if (state.loading) return;
+  stopStreamForStandalone(state, {
+    userStopped: false,
+    clearCommitted: true,
+    bumpGen: true,
+  });
 
   const sourceText = extractReasoningText(bodyEl);
   if (!sourceText) return;
@@ -1324,14 +1421,23 @@ async function onStandaloneButtonClick(bodyEl) {
   if (state.loading) return;
 
   if (state.streamActive) {
-    state.streamActive = false;
-    state.userStopped = true;
+    stopStreamForStandalone(state, { userStopped: true });
     state.showingTranslation = false;
     syncStandaloneRender(bodyEl, state, settings);
     return;
   }
 
   if (settings.streamTranslate && isStandaloneBodyLive(bodyEl)) {
+    const settingsChanged =
+      (state.targetLang && state.targetLang !== settings.targetLang) ||
+      (state.requestedEngine && state.requestedEngine !== settings.engine);
+    if (settingsChanged) {
+      state.translatedText = "";
+      state.committedTranslatedText = "";
+      state.committedSourceText = "";
+      state.pendingTail = "";
+      state.streamSession?.reset();
+    }
     state.userStopped = false;
     state.streamActive = true;
     state.error = null;
@@ -1384,6 +1490,7 @@ function scanStandaloneReasoningBodies(settings) {
 
     const live = isStandaloneBodyLive(bodyEl);
     if (live) {
+      if (state.loading) continue;
       if (
         settings.streamTranslate &&
         (state.streamActive || (settings.autoTranslate && !state.userStopped))
@@ -1445,6 +1552,7 @@ function scanStandaloneReasoningBodies(settings) {
 function hydrateRowFromCacheOrSnapshot(row, state, settings) {
   if (
     !settings.autoTranslate ||
+    state.userStoppedStream ||
     state.translatedText ||
     state.loading ||
     state.error

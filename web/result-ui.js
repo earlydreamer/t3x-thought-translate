@@ -316,13 +316,20 @@ async function executeBubbleStreamStep({
     state.streamSession = createStreamSession(translationClient);
   }
 
+  const startGen = state.streamRunGen || 0;
+  const isAbortedRun = () =>
+    isUserStopped() || (state.streamRunGen || 0) !== startGen;
+
+  const ownedLoading = Boolean(flush && !state.translatedText);
   state.streamInflight = true;
-  state.loading = Boolean(flush && !state.translatedText);
+  if (ownedLoading) {
+    state.loading = true;
+  }
   state.error = null;
   syncRender(settings);
 
   const paintStreamToken = createTokenPaintThrottle((partial) => {
-    if (!isAlive() || isUserStopped()) return;
+    if (!isAlive() || isAbortedRun()) return;
     state.translatedText = partial.translatedText;
     setPendingTail(partial.pendingTail);
     state.usedEngine = partial.usedEngine;
@@ -352,24 +359,41 @@ async function executeBubbleStreamStep({
       onPartial: (partial) => paintStreamToken.push(partial),
     });
     paintStreamToken.cancel();
-    if (!isAlive()) return;
+    if (!isAlive() || isAbortedRun()) return;
 
-    state.sourceText = sourceText;
-    state.sourceHash = flush ? hashText(sourceText) : "";
-    state.translatedText = res.translatedText;
-    const committedSource = res.pendingTail
-      ? sourceText.slice(0, Math.max(0, sourceText.length - res.pendingTail.length))
-      : sourceText;
-    state.committedTranslatedText = res.translatedText || "";
-    state.committedSourceText = res.translatedText ? committedSource : "";
-    setPendingTail(res.pendingTail);
-    state.usedEngine = res.usedEngine;
-    state.usedFallback = Boolean(res.usedFallback);
-    state.requestedEngine = settings.engine;
-    state.targetLang = settings.targetLang;
+    const effectiveSource =
+      typeof res.sourceText === "string" && res.sourceText
+        ? res.sourceText
+        : sourceText;
+    const committedSource =
+      typeof res.committedSource === "string"
+        ? res.committedSource
+        : res.pendingTail
+          ? effectiveSource.slice(
+              0,
+              Math.max(0, effectiveSource.length - res.pendingTail.length),
+            )
+          : effectiveSource;
+
+    const keepHydrated = Boolean(
+      !flush && !res.hasCommitted && state.translatedText && state.showingTranslation,
+    );
+
+    state.sourceText = effectiveSource;
+    state.sourceHash = flush ? hashText(effectiveSource) : "";
+    if (!keepHydrated) {
+      state.translatedText = res.translatedText;
+      state.committedTranslatedText = res.translatedText || "";
+      state.committedSourceText = res.translatedText ? committedSource : "";
+      setPendingTail(res.pendingTail);
+      state.usedEngine = res.usedEngine;
+      state.usedFallback = Boolean(res.usedFallback);
+      state.requestedEngine = settings.engine;
+      state.targetLang = settings.targetLang;
+    }
     state.error = null;
 
-    if (recordSnapshots && res.translatedText && committedSource) {
+    if (recordSnapshots && !keepHydrated && res.translatedText && committedSource) {
       recordStreamSnapshot(
         committedSource,
         res.translatedText,
@@ -385,7 +409,7 @@ async function executeBubbleStreamStep({
       onFlushDone?.();
     }
   } catch (error) {
-    if (!isAlive()) return;
+    if (!isAlive() || isAbortedRun()) return;
     if (onStopStream) {
       onStopStream();
     } else {
@@ -403,17 +427,21 @@ async function executeBubbleStreamStep({
   } finally {
     paintStreamToken.cancel();
     state.streamInflight = false;
-    state.loading = false;
+    if (ownedLoading && (state.streamRunGen || 0) === startGen) {
+      state.loading = false;
+    }
     if (isAlive()) {
       const nextFlush = state.streamNeedsFlush;
       const nextFollowup = state.streamNeedsFollowup;
       state.streamNeedsFlush = false;
       state.streamNeedsFollowup = false;
       syncRender(getLatestSettings());
-      if (nextFlush) {
-        onRescheduleFlush?.();
-      } else if (nextFollowup && state.streamActive) {
-        onRescheduleFollowup?.();
+      if (!isUserStopped()) {
+        if (nextFlush) {
+          onRescheduleFlush?.();
+        } else if (nextFollowup && state.streamActive) {
+          onRescheduleFollowup?.();
+        }
       }
     }
   }

@@ -145,6 +145,7 @@ function Settings({ ui }) {
   }, []);
 
   const runLocalModelScan = async (customEndpoint = settings.endpointUrl) => {
+    translationClient.clearDirectStreamBlock?.();
     const seq = ++scanSeqRef.current;
     setLocalScan((prev) => ({ ...prev, loading: true }));
     try {
@@ -448,13 +449,18 @@ function Settings({ ui }) {
   const canAutoDownloadLmStudio =
     lmStudioDownloadSupported &&
     !(lmStudioCorsBlocked && localScan.backendUnavailable);
-  const recommendedMode = ollamaDetected
-    ? "ollama"
-    : lmStudioDetected
-      ? "lmstudio"
-      : ollamaCorsBlocked
-        ? "ollama"
-        : "preview";
+  const isLmStudioConfigured =
+    lmStudioDetected &&
+    normalizedEndpoint.toLowerCase() === LOCAL_LM_STUDIO_CHAT_URL.toLowerCase();
+  const recommendedMode = isLmStudioConfigured
+    ? "lmstudio"
+    : ollamaDetected
+      ? "ollama"
+      : lmStudioDetected
+        ? "lmstudio"
+        : ollamaCorsBlocked
+          ? "ollama"
+          : "preview";
   const showOllamaInstallGuide =
     usesLocalLlm &&
     localScan.scanned &&
@@ -472,18 +478,21 @@ function Settings({ ui }) {
       (m.engine === "Ollama" || m.endpointUrl === LOCAL_OLLAMA_CHAT_URL) &&
       m.model.toLowerCase() === selectedRecSpec.ollamaModel.toLowerCase(),
   );
-  const recLmStudioEntry =
-    !recOllamaEntry &&
-    localScan.models.find(
-      (m) =>
-        (m.engine === "LM Studio" || m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
-        matchesRecommendedLmStudioModel(
-          selectedRecSpec,
-          m.model,
-          m.quantization || "",
-        ),
-    );
-  const recInstalledEntry = recOllamaEntry || recLmStudioEntry || null;
+  const recLmStudioEntry = localScan.models.find(
+    (m) =>
+      (m.engine === "LM Studio" || m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
+      matchesRecommendedLmStudioModel(
+        selectedRecSpec,
+        m.model,
+        m.quantization || "",
+      ),
+  );
+  const recInstalledEntry =
+    recommendedMode === "lmstudio"
+      ? recLmStudioEntry || null
+      : recommendedMode === "ollama"
+        ? recOllamaEntry || null
+        : recOllamaEntry || recLmStudioEntry || null;
   const recCurrentlyActive =
     Boolean(recInstalledEntry) &&
     normalizedEndpoint === recInstalledEntry.endpointUrl &&

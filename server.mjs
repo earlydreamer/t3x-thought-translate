@@ -42,6 +42,21 @@ function isBlockedAddressHost(hostname) {
   if (h === "0.0.0.0" || h === "::") return true;
   if (/^169\.254\./.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  const v4DottedMatch = h.match(
+    /^(?:::ffff:|(?:0+:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/,
+  );
+  if (v4DottedMatch) {
+    return isBlockedAddressHost(v4DottedMatch[1]);
+  }
+  const v4HexMatch = h.match(
+    /^(?:::ffff:|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+  );
+  if (v4HexMatch) {
+    const hi = parseInt(v4HexMatch[1], 16);
+    const lo = parseInt(v4HexMatch[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedAddressHost(ipv4);
+  }
   return false;
 }
 
@@ -864,7 +879,7 @@ function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) 
       .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "")
       .replace(/<｜hy_(?:begin▁of▁sentence|User|Assistant|place▁holder▁no▁3)｜>/g, "");
   } else if (family === "plamo3") {
-    out = out.replace(/<\|plamo:(?:op|tag|bos)\|>/g, "");
+    out = out.replace(/<\|plamo:(?:op|tag|bos|eos|pad)\|>/g, "");
   }
   const stripped = stripThinkPrefix(out);
   return trim ? stripped.trim() : stripped;
@@ -1467,13 +1482,15 @@ export const PROVIDERS = {
       stream: false,
     });
     const headers = { "Content-Type": "application/json" };
-    // Security: disable automatic redirects on private endpoints (내부 엔드포인트 리다이렉트 추적 차단).
+    const deadlineAt = Date.now() + 45_000;
+    // Security: disable automatic redirects on private endpoints and share one 45s deadline across fallback retries
+    // (내부 엔드포인트 리다이렉트 추적 차단 및 폴백 재시도 간 단일 45초 타임아웃 공유).
     const postJson = (targetUrl, bodyObj) =>
       fetchImpl(targetUrl, {
         method: "POST",
         headers,
         redirect: "error",
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(Math.max(1000, deadlineAt - Date.now())),
         body: JSON.stringify(bodyObj),
       });
 

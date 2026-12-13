@@ -91,6 +91,26 @@ function isBubbleThinking(rowOrHeader, maybeHeader) {
   return THINKING_LABEL_RE.test(labelText);
 }
 
+const SKIP_HIDDEN_TEXT_TAGS = new Set([
+  "SCRIPT",
+  "STYLE",
+  "NOSCRIPT",
+  "TEMPLATE",
+  "SVG",
+  "BUTTON",
+]);
+
+const STRUCTURAL_ONLY_TAGS = new Set([
+  "UL",
+  "OL",
+  "DL",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+]);
+
 function extractTextFromHidden(node) {
   if (!node) return "";
   let out = "";
@@ -104,43 +124,59 @@ function extractTextFromHidden(node) {
       out += "\n";
     }
   };
-  const walk = (el) => {
-    for (const child of el.childNodes) {
+  const walk = (el, inPre = false) => {
+    const parentTag = String(el.tagName || "").toUpperCase();
+    for (const child of el.childNodes || []) {
       if (child.nodeType === 3) {
-        out += child.nodeValue || "";
+        const val = child.nodeValue || "";
+        if (
+          !inPre &&
+          /^[ \t\r\n]+$/.test(val) &&
+          (STRUCTURAL_ONLY_TAGS.has(parentTag) || !out || out.endsWith("\n"))
+        ) {
+          continue;
+        }
+        out += val;
       } else if (child.nodeType === 1) {
-        if (child.hasAttribute("data-t3x-tt")) continue;
-        if (child.tagName === "BR") {
+        const tag = String(child.tagName || "").toUpperCase();
+        if (
+          child.hasAttribute?.("data-t3x-tt") ||
+          child.hasAttribute?.("hidden") ||
+          child.getAttribute?.("aria-hidden") === "true" ||
+          SKIP_HIDDEN_TEXT_TAGS.has(tag)
+        ) {
+          continue;
+        }
+        if (tag === "BR") {
           out += "\n";
           continue;
         }
-        const isPara = PARAGRAPH_TAGS.has(child.tagName);
-        const isBlock = BLOCK_TAGS.has(child.tagName);
+        if ((tag === "TD" || tag === "TH") && out && !/\s$/.test(out)) {
+          out += " ";
+        }
+        const isPara = PARAGRAPH_TAGS.has(tag);
+        const isBlock = BLOCK_TAGS.has(tag);
         if (isPara) ensureBreak(true);
         else if (isBlock) ensureBreak(false);
-        walk(child);
+        walk(child, inPre || tag === "PRE");
         if (isPara) ensureBreak(true);
         else if (isBlock) ensureBreak(false);
       }
     }
   };
-  walk(node);
+  walk(node, String(node.tagName || "").toUpperCase() === "PRE");
   return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function extractReasoningText(detailsWrap) {
   if (!detailsWrap) return "";
-  const isHiddenMode =
-    detailsWrap.getAttribute("data-t3x-tt-mode") === "replace";
   const parts = [];
 
-  for (const child of detailsWrap.children) {
-    if (child.hasAttribute("data-t3x-tt")) continue;
-    const raw =
-      !isHiddenMode && typeof child.innerText === "string"
-        ? child.innerText.trim()
-        : "";
-    const text = raw || extractTextFromHidden(child);
+  for (const child of detailsWrap.children || []) {
+    if (child.hasAttribute?.("data-t3x-tt")) continue;
+    const text =
+      extractTextFromHidden(child) ||
+      (typeof child.innerText === "string" ? child.innerText.trim() : "");
     if (text) parts.push(text);
   }
 
@@ -151,12 +187,10 @@ function extractLiveThoughtText(btn) {
   if (!btn) return "";
   const clamp = btn.querySelector("span.line-clamp-4");
   if (!clamp) return "";
-  const raw =
-    btn.getAttribute("data-t3x-tt-live") !== "replace" &&
-    typeof clamp.innerText === "string"
-      ? clamp.innerText.trim()
-      : "";
-  return (raw || extractTextFromHidden(clamp)).trim();
+  return (
+    extractTextFromHidden(clamp) ||
+    (typeof clamp.innerText === "string" ? clamp.innerText.trim() : "")
+  );
 }
 
 function getCollapsedSummaryEl(header) {

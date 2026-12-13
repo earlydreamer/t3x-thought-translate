@@ -59,7 +59,7 @@ export function buildPluginDist({ rootDir = ROOT_DIR } = {}) {
   const stageDir = path.join(distDir, bundleName);
   const zipPath = path.join(distDir, `${bundleName}.zip`);
 
-  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   fs.mkdirSync(stageDir, { recursive: true });
 
   for (const rel of getPluginFileList(manifest)) {
@@ -97,7 +97,7 @@ export function buildInstallerDist({ rootDir = ROOT_DIR } = {}) {
   const stageDir = path.join(distDir, bundleName);
   const zipPath = path.join(distDir, `${bundleName}.zip`);
 
-  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   fs.mkdirSync(stageDir, { recursive: true });
 
   copyCmdCrlf(

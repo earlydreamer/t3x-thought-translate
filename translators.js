@@ -721,6 +721,8 @@ function createTranslationClient(
   const slotProbeCache = new Map();
   const slotProbeInflight = new Map();
   const jitRefreshedKeys = new Map();
+  const DIRECT_STREAM_BLOCK_TTL_MS = 60_000;
+  const directStreamBlocked = new Map();
   let activeLocalRequests = 0;
   const localWaiters = [];
   let cacheGeneration = 0;
@@ -740,6 +742,40 @@ function createTranslationClient(
     const modelKey =
       typeof model === "string" ? model.trim().toLowerCase() : "";
     return `${endpointKey}|${modelKey}`;
+  }
+
+  function getDirectOriginKey(endpointUrl) {
+    const raw = typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+    if (!raw) return "";
+    try {
+      return resolveServerOriginUrl(raw).toLowerCase();
+    } catch {
+      return raw.toLowerCase();
+    }
+  }
+
+  function isDirectStreamBlocked(endpointUrl) {
+    const originKey = getDirectOriginKey(endpointUrl);
+    if (!originKey) return false;
+    const expiresAt = directStreamBlocked.get(originKey) || 0;
+    if (expiresAt > Date.now()) return true;
+    if (expiresAt > 0) directStreamBlocked.delete(originKey);
+    return false;
+  }
+
+  function markDirectStreamBlocked(endpointUrl) {
+    const originKey = getDirectOriginKey(endpointUrl);
+    if (!originKey) return;
+    directStreamBlocked.set(originKey, Date.now() + DIRECT_STREAM_BLOCK_TTL_MS);
+  }
+
+  function isDirectStreamCorsOrNetworkBlock(err) {
+    const code = err?.code;
+    return (
+      code === "ERR_NETWORK_UNREACHABLE" ||
+      code === "ERR_MIXED_CONTENT" ||
+      (code === "ERR_UPSTREAM_HTTP" && err?.status === 403)
+    );
   }
 
   function getSlotCacheTtlMs(info) {
@@ -1068,10 +1104,51 @@ function createTranslationClient(
     }
 
     const executeEndpoint = async () => {
+      const hasBackendRpc = Boolean(
+        host?.server && typeof host.server.call === "function",
+      );
+      const rpcTimeoutMs =
+        adapter.id === "openai-compatible"
+          ? 50_000
+          : adapter.id === "mymemory"
+            ? Math.max(
+                25_000,
+                Math.min(90_000, Math.ceil(Math.max(1, text.length) / 350) * 15_000),
+              )
+            : 25_000;
+      const rpcTimeoutSec = Math.round(rpcTimeoutMs / 1000);
+
+      const callBackendTranslate = async () => {
+        const res = await withTimeout(
+          host.server.call("translate", {
+            text,
+            engine: adapter.id,
+            targetLang: settings.targetLang,
+            endpointUrl: settings.endpointUrl,
+            model: settings.model,
+          }),
+          rpcTimeoutMs,
+          `Background translation server timed out after ${rpcTimeoutSec}s.`,
+        );
+        if (!res || typeof res.translatedText !== "string") {
+          throw createCodedError(
+            Error,
+            "ERR_INVALID_SERVER_RESPONSE",
+            "Translation server returned an invalid response.",
+          );
+        }
+        return {
+          translatedText: res.translatedText,
+          usedEngine: res.usedEngine || adapter.id,
+          cached: Boolean(res.cached),
+        };
+      };
+
       const preferDirectStream =
         typeof onProgress === "function" &&
         adapter.id === "openai-compatible" &&
-        typeof adapter.directTranslate === "function";
+        typeof adapter.directTranslate === "function" &&
+        !(hasBackendRpc && isDirectStreamBlocked(settings.endpointUrl));
 
       // When token-level progress is requested for OpenAI-compatible local LLMs,
       // try direct SSE streaming first for low-latency first-token rendering,
@@ -1087,33 +1164,15 @@ function createTranslationClient(
             cached: false,
           };
         } catch (directError) {
-          if (!(host?.server && typeof host.server.call === "function")) {
+          if (!hasBackendRpc) {
             throw directError;
           }
           try {
-            const res = await withTimeout(
-              host.server.call("translate", {
-                text,
-                engine: adapter.id,
-                targetLang: settings.targetLang,
-                endpointUrl: settings.endpointUrl,
-                model: settings.model,
-              }),
-              25000,
-              "Background translation server timed out after 25s.",
-            );
-            if (!res || typeof res.translatedText !== "string") {
-              throw createCodedError(
-                Error,
-                "ERR_INVALID_SERVER_RESPONSE",
-                "Translation server returned an invalid response.",
-              );
+            const rpcRes = await callBackendTranslate();
+            if (!rpcRes.cached && isDirectStreamCorsOrNetworkBlock(directError)) {
+              markDirectStreamBlocked(settings.endpointUrl);
             }
-            return {
-              translatedText: res.translatedText,
-              usedEngine: res.usedEngine || adapter.id,
-              cached: Boolean(res.cached),
-            };
+            return rpcRes;
           } catch (rpcError) {
             throw isServerUnavailableError(rpcError) ? directError : rpcError;
           }
@@ -1121,27 +1180,9 @@ function createTranslationClient(
       }
 
       // 1. Prefer backend server.mjs when available (provides disk LRU cache and no browser CORS limits).
-      if (host?.server && typeof host.server.call === "function") {
+      if (hasBackendRpc) {
         try {
-          const res = await withTimeout(
-            host.server.call("translate", {
-              text,
-              engine: adapter.id,
-              targetLang: settings.targetLang,
-              endpointUrl: settings.endpointUrl,
-              model: settings.model,
-            }),
-            25000,
-            "Background translation server timed out after 25s.",
-          );
-          if (!res || typeof res.translatedText !== "string") {
-            throw new Error("Translation server returned an invalid response.");
-          }
-          return {
-            translatedText: res.translatedText,
-            usedEngine: res.usedEngine || adapter.id,
-            cached: Boolean(res.cached),
-          };
+          return await callBackendTranslate();
         } catch (error) {
           if (!isServerUnavailableError(error)) {
             throw error;
@@ -1457,6 +1498,7 @@ function createTranslationClient(
   function clearMemoryCache() {
     cacheGeneration += 1;
     memoryCache.clear();
+    directStreamBlocked.clear();
   }
 
   return {
@@ -1464,6 +1506,7 @@ function createTranslationClient(
     peekCache,
     primeCache,
     clearMemoryCache,
+    clearDirectStreamBlock: () => directStreamBlocked.clear(),
     getMemoryCacheSize: () => memoryCache.size,
     getBergamotManager: () => bergamot,
     resolveLocalConcurrency,
@@ -2869,23 +2912,41 @@ function extractStreamCommitUnits(
     };
   }
 
+  let workingCommitted = split.committed;
+  let workingSep = split.sep;
+  let trailingFlushUnit = null;
+
+  if (flush && input.trim()) {
+    const boundary = findStreamCommitBoundary(input);
+    if (boundary.committed && boundary.tail.trim()) {
+      workingCommitted = boundary.committed;
+      workingSep = boundary.sep;
+      trailingFlushUnit = { raw: boundary.tail, sep: "" };
+    }
+  }
+
   const cap = Math.max(clampLocalLlmConcurrency(maxUnits, 1) * 2, 4);
-  const segs = splitParallelLocalSegments(split.committed, {
+  const segs = splitParallelLocalSegments(workingCommitted, {
     maxSegments: cap,
     targetChunkChars: maxChunkChars,
     minChunkChars,
   });
   if (segs.length === 0) {
+    const units = [{ raw: workingCommitted, sep: workingSep }];
+    if (trailingFlushUnit) units.push(trailingFlushUnit);
     return {
-      units: [{ raw: split.committed, sep: split.sep }],
+      units,
       tail: split.tail,
     };
   }
 
   const units = segs.map((s, idx) => ({
     raw: s.chunk,
-    sep: idx === segs.length - 1 ? s.sepAfter + split.sep : s.sepAfter,
+    sep: idx === segs.length - 1 ? s.sepAfter + workingSep : s.sepAfter,
   }));
+  if (trailingFlushUnit) {
+    units.push(trailingFlushUnit);
+  }
   return { units, tail: split.tail };
 }
 
@@ -2942,17 +3003,29 @@ function createStreamSession(translationClient) {
     return null;
   }
 
-  function isIncompleteFlushUnit(raw, sep) {
-    if (sep) return false;
+  function isIncompleteFlushUnit(raw) {
     const trimmed = typeof raw === "string" ? raw.trim() : "";
     if (!trimmed) return false;
+    if (computeFencedCodeRanges(trimmed).some((r) => !r.closed)) {
+      return true;
+    }
+    if (/\b(?:e\.g|i\.e|vs|etc|Mr|Ms|Dr)\.$/i.test(trimmed)) {
+      return true;
+    }
     return !/[.!?。！？]["')\]]?\s*$/.test(trimmed);
   }
 
   function enqueueUnits(units, tail, { flush = false } = {}) {
+    let lastNonEmptyIdx = -1;
+    for (let i = units.length - 1; i >= 0; i -= 1) {
+      if (units[i].raw.trim()) {
+        lastNonEmptyIdx = i;
+        break;
+      }
+    }
     for (let i = 0; i < units.length; i += 1) {
       const unit = units[i];
-      const isLastUnit = i === units.length - 1;
+      const isLastNonEmptyUnit = i === lastNonEmptyIdx;
       if (unit.raw.trim()) {
         const leadingMatch = unit.raw.match(/^(\s*)/);
         const leadingSep = leadingMatch ? leadingMatch[1] : "";
@@ -2979,7 +3052,7 @@ function createStreamSession(translationClient) {
           partial: "",
           usedEngine: "",
           flushedIncomplete: Boolean(
-            flush && isLastUnit && isIncompleteFlushUnit(unit.raw, unit.sep),
+            flush && isLastNonEmptyUnit && isIncompleteFlushUnit(unit.raw),
           ),
         });
       } else if (unit.raw || unit.sep) {
@@ -3168,16 +3241,24 @@ function createStreamSession(translationClient) {
       reset();
     }
 
-    // Roll back a prematurely flushed incomplete fragment when the stream resumes and appends more text
-    // (조기 flush로 확정됐던 미완성 문장 이후 스트림이 재개되면 해당 조각을 되돌려 중복 블럭을 방지).
-    if (
-      chunks.length > 0 &&
-      chunks[chunks.length - 1].status === "done" &&
-      chunks[chunks.length - 1].flushedIncomplete &&
-      input.length > lockedPrefix.length
-    ) {
-      chunks.pop();
-      lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
+    // Roll back a prematurely flushed incomplete fragment (including trailing whitespace-only
+    // suffix chunks) when the stream resumes and appends more text.
+    if (input.length > lockedPrefix.length) {
+      let lastNonEmptyIdx = -1;
+      for (let i = chunks.length - 1; i >= 0; i -= 1) {
+        if (chunks[i].raw.trim()) {
+          lastNonEmptyIdx = i;
+          break;
+        }
+      }
+      if (
+        lastNonEmptyIdx >= 0 &&
+        chunks[lastNonEmptyIdx].status === "done" &&
+        chunks[lastNonEmptyIdx].flushedIncomplete
+      ) {
+        chunks.length = lastNonEmptyIdx;
+        lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
+      }
     }
 
     let effectiveConcurrency = 1;
@@ -3248,9 +3329,7 @@ function createStreamSession(translationClient) {
           translated: joinPrefix + res.translatedText + trailingSep,
           partial: "",
           usedEngine: res.usedEngine,
-          flushedIncomplete: Boolean(
-            flush && isIncompleteFlushUnit(newChunkRaw, newChunkSep),
-          ),
+          flushedIncomplete: Boolean(flush && isIncompleteFlushUnit(newChunkRaw)),
         });
         lockedPrefix += newChunkRaw + newChunkSep;
         if (res.usedEngine && res.usedEngine !== "none") {
@@ -3272,6 +3351,7 @@ function createStreamSession(translationClient) {
         lockedPrefix += newChunkRaw + newChunkSep;
       }
 
+      pendingTail = tail;
       const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
       if (fullTranslated.trim() && (flush || !tail.trim())) {
         translationClient.primeCache?.(input, settings, {
@@ -3284,6 +3364,8 @@ function createStreamSession(translationClient) {
       return {
         translatedText: fullTranslated,
         pendingTail: tail,
+        committedSource: lockedPrefix,
+        sourceText: lockedPrefix + tail,
         hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
         completed: Boolean(flush),
         usedEngine: lastUsedEngine || settings.engine,
@@ -3311,6 +3393,8 @@ function createStreamSession(translationClient) {
       return {
         translatedText: fullTranslated,
         pendingTail,
+        committedSource: lockedPrefix,
+        sourceText: lockedPrefix + pendingTail,
         hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
         completed: Boolean(flush),
         usedEngine: lastUsedEngine || settings.engine,
@@ -3327,43 +3411,44 @@ function createStreamSession(translationClient) {
     fatalError = null;
 
     const runPromise = (async () => {
-      launchAvailableWorkers(gen);
-      while (
-        gen === sessionGen &&
-        !fatalError &&
-        (activeWorkers > 0 || chunks.some((c) => c.status === "queued"))
-      ) {
-        await new Promise((resolve) => waiters.push(resolve));
-      }
-      if (fatalError) {
-        const err = fatalError;
-        sessionGen += 1;
-        activeWorkers = 0;
-        fatalError = null;
-        // Trim any non-contiguous tail so lockedPrefix matches committed done prefix cleanly.
-        const contiguousDone = [];
-        for (const c of chunks) {
-          if (c.status === "done") {
-            contiguousDone.push(c);
-          } else {
-            break;
-          }
+      try {
+        launchAvailableWorkers(gen);
+        while (
+          gen === sessionGen &&
+          !fatalError &&
+          (activeWorkers > 0 || chunks.some((c) => c.status === "queued"))
+        ) {
+          await new Promise((resolve) => waiters.push(resolve));
         }
-        chunks = contiguousDone;
-        lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
-        throw err;
+        if (fatalError) {
+          const err = fatalError;
+          sessionGen += 1;
+          activeWorkers = 0;
+          fatalError = null;
+          // Trim any non-contiguous tail so lockedPrefix matches committed done prefix cleanly.
+          const contiguousDone = [];
+          for (const c of chunks) {
+            if (c.status === "done") {
+              contiguousDone.push(c);
+            } else {
+              break;
+            }
+          }
+          chunks = contiguousDone;
+          lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
+          pendingTail = input.slice(lockedPrefix.length);
+          throw err;
+        }
+      } finally {
+        if (runningPromise === runPromise) {
+          runningPromise = null;
+          activeOnPartial = null;
+        }
       }
     })();
 
     runningPromise = runPromise;
-    try {
-      await runPromise;
-    } finally {
-      if (runningPromise === runPromise) {
-        runningPromise = null;
-        activeOnPartial = null;
-      }
-    }
+    await runPromise;
 
     const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
     if (fullTranslated.trim() && (flush || !pendingTail.trim())) {
@@ -3377,6 +3462,8 @@ function createStreamSession(translationClient) {
     return {
       translatedText: fullTranslated,
       pendingTail,
+      committedSource: lockedPrefix,
+      sourceText: lockedPrefix + pendingTail,
       hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
       completed: Boolean(flush),
       usedEngine: lastUsedEngine || settings.engine,
