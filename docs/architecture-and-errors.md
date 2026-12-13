@@ -10,12 +10,12 @@
 | --- | --- | --- |
 | 1 | `core.js` | 공통 순수 유틸리티 (`createCodedError`, `assertHttpUrl`, URL 정규화, 텍스트 분할, 언어 감지 26종) |
 | 2 | `bergamot.js` | 오프라인 Mozilla Bergamot WASM 런타임·모델 다운로드, 2-슬롯 LRU Worker 풀, 영어 중역 파이프라인 |
-| 3 | `translators.js` | 설정 정규화, LRU 캐시, SSE 스트리밍, MyMemory·OpenAI 호환·Bergamot 어댑터, 스트림 세션 |
+| 3 | `translators.js` | 설정 정규화, LRU 캐시, SSE 스트리밍, MyMemory·OpenAI 호환·Bergamot 어댑터, 병렬 스트림 세션·슬롯 프로브 |
 | 4 | `web/labels.js` | 한국어·영어 UI 라벨, 진단 메시지, `error.code` 기반 오류 문구 변환(`formatTranslationError`) |
 | 5 | `web/dom.js` | 추론 버블 DOM 탐색, 비동기 확장 대기, 토큰 페인트 스로틀 |
 | 6 | `web/result-ui.js` | 공용 번역 결과 박스 렌더러, 스냅샷 기억, 일반·단독 경로 번역/스트림 실행기 |
-| 7 | `web/settings.js` | `Settings` React 컴포넌트 (마운트 가드 `mountedRef`, 모델 스캔, Ollama 설치 안내·Ollama/LM Studio 추천 경량 모델 관리, Bergamot UI) |
-| 8 | `web.js` | `MutationObserver`, 자동 번역·요약 큐, 일반/단독/`live-work` 오케스트레이션, 언로드 정리 |
+| 7 | `web/settings.js` | `Settings` React 컴포넌트 (마운트 가드 `mountedRef`, 모델·슬롯 스캔, 동시 번역 슬롯 자동/수동 토글, 추천 경량 모델 관리, Bergamot UI) |
+| 8 | `web.js` | `MutationObserver`, 동적 동시성 번역·요약 큐, 일반/단독/`live-work` 병렬 피드 오케스트레이션, 언로드 정리 |
 
 백엔드 `server.mjs`는 Node ESM으로 실행되며, 상단의 `// @sync-core:start` ~ `// @sync-core:end` 블록을 `scripts/sync-core.mjs`로 `core.js`와 동일하게 동기화합니다. `npm test` 실행 시 `node scripts/sync-core.mjs --check`가 자동으로 어긋남을 차단합니다.
 
@@ -26,6 +26,7 @@
 3. **무동의 외부 폴백 금지 (`bergamot.js` · `translators.js`)**: 오프라인 Bergamot에서 미지원 출발·도착 언어 쌍을 만나면 `ERR_BERGAMOT_UNSUPPORTED_PAIR`를 반환하며, 사용자가 `fallbackEngine`을 명시적으로 설정한 경우에만 상위 어댑터가 2차 엔진을 시도합니다.
 4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외합니다.
 5. **로컬 Ollama·LM Studio 관리 경계 (`core.js` · `server.mjs` · `translators.js`)**: `pullOllamaModel`·`deleteOllamaModel` RPC는 고정 루프백 주소(`http://127.0.0.1:11434`), `downloadLmStudioModel`·`getLmStudioDownloadStatus` RPC는 고정 루프백 주소(`http://127.0.0.1:1234`)와 추천 번역 모델 허용 목록(`RECOMMENDED_OLLAMA_MODELS`)에만 허용하며, `jobId`는 `.`·`..`를 명시 거부하고 `/^[A-Za-z0-9._:-]{1,128}$/` 패턴으로 경로 순회를 차단합니다. LM Studio 프로브는 `/api/v1/models` → `/api/v0/models` → `/v1/models` 순으로 폴백하며 임베딩·결정 모델(`type: "embedding"` / `"decision"`)을 제외합니다. OS 전역 환경변수(`OLLAMA_ORIGINS`) 수정이나 프로세스 자동 설치·재시작은 수행하지 않습니다.
+6. **로컬 LLM 활성 슬롯 감지 및 무추측 동시성 제어 (`core.js` · `server.mjs` · `translators.js`)**: `detectLocalServerSlots` RPC 및 직접 프로브는 SSRF 가드(`assertHttpUrl`)를 통과한 `http`/`https` 엔드포인트에 대해 LM Studio `/api/v1/models`의 `loaded_instances[].config.parallel`, llama.cpp `/props` (`total_slots`)·`/slots` 배열 길이 순으로 명시적 슬롯 수를 조회합니다. LM Studio 0.4+가 미지원 경로(`/props`·`/slots`)에 HTTP 200과 JSON `{"error": ...}`를 반환하는 경우는 `error` 필드 검증으로 차단하며, Ollama 등 슬롯 API를 제공하지 않는 서버나 모델 미로드 상태에서는 `auto` 모드에서 임의로 슬롯 수를 추측·변경하지 않고 기본 직렬/보수적 큐로 동작합니다(LM Studio 미로드 상태는 첫 번역 성공 후 백그라운드 재감지로 자동 연동). `manual` 토글로 슬롯 수(`1..16`)를 지정한 경우에만 해당 상한까지 단일 버블 분할 번역, 스트리밍 병렬 피드, 전역 세마포어를 적용하며 `createStreamSession`과 `executeTranslate`는 완료 순서와 무관하게 원문 순서대로 출력과 스냅샷을 재조립합니다.
 
 ## 3. 코드 주석·예외·로그 규약
 

@@ -14,6 +14,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   skipAlreadyTarget: true,
   endpointUrl: "",
   model: "",
+  localLlmConcurrencyMode: "auto", // "auto" | "manual"
+  localLlmConcurrency: DEFAULT_LOCAL_LLM_CONCURRENCY,
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
@@ -25,6 +27,8 @@ const VALID_FALLBACK_ENGINES = new Set([
   "openai-compatible",
 ]);
 const VALID_DISPLAY_MODES = new Set(["replace", "below"]);
+const VALID_CONCURRENCY_MODES = new Set(["auto", "manual"]);
+const LOCAL_LLM_PARALLEL_MIN_CHARS = 450;
 
 // Legacy alias kept for tests and callers expecting the client function name.
 const detectMyMemorySourceLangClient = detectMyMemorySourceLang;
@@ -177,6 +181,15 @@ function normalizeSettings(raw) {
       typeof src.model === "string"
         ? src.model.trim()
         : DEFAULT_SETTINGS.model,
+    localLlmConcurrencyMode: VALID_CONCURRENCY_MODES.has(
+      src.localLlmConcurrencyMode,
+    )
+      ? src.localLlmConcurrencyMode
+      : DEFAULT_SETTINGS.localLlmConcurrencyMode,
+    localLlmConcurrency: clampLocalLlmConcurrency(
+      src.localLlmConcurrency,
+      DEFAULT_SETTINGS.localLlmConcurrency,
+    ),
   };
 }
 
@@ -705,10 +718,236 @@ function createTranslationClient(
 ) {
   const memoryCache = new Map();
   const inflight = new Map();
+  const slotProbeCache = new Map();
+  const slotProbeInflight = new Map();
+  const jitRefreshedKeys = new Map();
+  let activeLocalRequests = 0;
+  const localWaiters = [];
   let cacheGeneration = 0;
   const bergamot =
     bergamotManager ||
     (typeof createBergamotManager === "function" ? createBergamotManager() : null);
+
+  function makeSlotCacheKey(endpointUrl, model) {
+    const rawUrl = typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+    if (!rawUrl) return "";
+    let endpointKey = rawUrl;
+    try {
+      endpointKey = resolveOpenAiChatUrl(rawUrl, "endpointUrl");
+    } catch {
+      // Keep trimmed URL when incomplete
+    }
+    const modelKey =
+      typeof model === "string" ? model.trim().toLowerCase() : "";
+    return `${endpointKey}|${modelKey}`;
+  }
+
+  function getSlotCacheTtlMs(info) {
+    if (info?.slots != null) return 30_000;
+    if (
+      info?.reason === "model-not-loaded" ||
+      info?.reason === "target-model-not-loaded"
+    ) {
+      return 8_000;
+    }
+    return 60_000;
+  }
+
+  function normalizeSlotProbeInfo(info) {
+    if (!info || typeof info !== "object") return null;
+    const slots = parsePositiveSlotCount(info.slots);
+    return {
+      slots,
+      source: typeof info.source === "string" ? info.source : "unsupported",
+      engine: typeof info.engine === "string" ? info.engine : "",
+      loadedModel:
+        typeof info.loadedModel === "string" ? info.loadedModel : "",
+      reason:
+        typeof info.reason === "string"
+          ? info.reason
+          : slots
+            ? "detected"
+            : "server-not-reported",
+    };
+  }
+
+  function readValidSlotCache(key) {
+    if (!key) return null;
+    const entry = slotProbeCache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      slotProbeCache.delete(key);
+      return null;
+    }
+    return entry.info;
+  }
+
+  function primeLocalSlotInfo(endpointUrl, model, info) {
+    const key = makeSlotCacheKey(endpointUrl, model);
+    if (!key) return;
+    const normalized = normalizeSlotProbeInfo(info);
+    if (!normalized) return;
+    slotProbeCache.set(key, {
+      info: normalized,
+      expiresAt: Date.now() + getSlotCacheTtlMs(normalized),
+    });
+  }
+
+  function buildConcurrencyResult(settings, cached) {
+    const s = normalizeSettings(settings);
+    if (s.engine !== "openai-compatible") {
+      return {
+        mode: s.localLlmConcurrencyMode,
+        effectiveSlots: 1,
+        queueConcurrency: 2,
+        detectedSlots: null,
+        source: "none",
+        engine: "",
+        loadedModel: "",
+        reason: "not-local-llm",
+      };
+    }
+    const detectedSlots = cached?.slots ?? null;
+    if (s.localLlmConcurrencyMode === "manual") {
+      const k = clampLocalLlmConcurrency(s.localLlmConcurrency);
+      return {
+        mode: "manual",
+        effectiveSlots: k,
+        queueConcurrency: k,
+        detectedSlots,
+        source: cached?.source || "none",
+        engine: cached?.engine || "",
+        loadedModel: cached?.loadedModel || "",
+        reason: "manual",
+      };
+    }
+    if (detectedSlots !== null && detectedSlots >= 1) {
+      return {
+        mode: "auto",
+        effectiveSlots: detectedSlots,
+        queueConcurrency: detectedSlots,
+        detectedSlots,
+        source: cached?.source || "unsupported",
+        engine: cached?.engine || "",
+        loadedModel: cached?.loadedModel || "",
+        reason: "detected",
+      };
+    }
+    return {
+      mode: "auto",
+      effectiveSlots: 1,
+      queueConcurrency: 2,
+      detectedSlots: null,
+      source: cached?.source || "none",
+      engine: cached?.engine || "",
+      loadedModel: "",
+      reason:
+        cached?.reason || (s.endpointUrl ? "server-not-reported" : "none"),
+    };
+  }
+
+  function getCachedLocalConcurrency(rawSettings) {
+    const s = normalizeSettings(rawSettings);
+    const key = makeSlotCacheKey(s.endpointUrl, s.model);
+    const cached = key ? readValidSlotCache(key) : null;
+    return buildConcurrencyResult(s, cached);
+  }
+
+  async function resolveLocalConcurrency(
+    rawSettings,
+    { forceRefresh = false } = {},
+  ) {
+    const s = normalizeSettings(rawSettings);
+    if (s.engine !== "openai-compatible" || !s.endpointUrl) {
+      return buildConcurrencyResult(s, null);
+    }
+    const key = makeSlotCacheKey(s.endpointUrl, s.model);
+    if (!forceRefresh && key) {
+      const cached = readValidSlotCache(key);
+      if (cached) {
+        return buildConcurrencyResult(s, cached);
+      }
+    }
+    if (s.localLlmConcurrencyMode === "manual" && !forceRefresh) {
+      return buildConcurrencyResult(s, key ? readValidSlotCache(key) : null);
+    }
+    if (slotProbeInflight.has(key)) {
+      const info = await slotProbeInflight.get(key);
+      return buildConcurrencyResult(s, info);
+    }
+    const probePromise = detectLocalServerSlots(host, s.endpointUrl, s.model)
+      .then((res) => {
+        const normalized = normalizeSlotProbeInfo(res) || {
+          slots: null,
+          source: "unsupported",
+          engine: "",
+          loadedModel: "",
+          reason: "server-not-reported",
+        };
+        primeLocalSlotInfo(s.endpointUrl, s.model, normalized);
+        return normalized;
+      })
+      .finally(() => {
+        if (slotProbeInflight.get(key) === probePromise) {
+          slotProbeInflight.delete(key);
+        }
+      });
+    slotProbeInflight.set(key, probePromise);
+    const info = await probePromise;
+    return buildConcurrencyResult(s, info);
+  }
+
+  function maybeTriggerJitSlotRefresh(settings) {
+    const s = normalizeSettings(settings);
+    if (
+      s.engine !== "openai-compatible" ||
+      s.localLlmConcurrencyMode !== "auto" ||
+      !s.endpointUrl
+    ) {
+      return;
+    }
+    const key = makeSlotCacheKey(s.endpointUrl, s.model);
+    if (!key) return;
+    const entry = slotProbeCache.get(key);
+    if (
+      !entry ||
+      entry.info.slots !== null ||
+      entry.info.source !== "lmstudio-v1"
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const lastRefresh = jitRefreshedKeys.get(key) || 0;
+    if (now - lastRefresh < 5000) return;
+    jitRefreshedKeys.set(key, now);
+    Promise.resolve()
+      .then(() => resolveLocalConcurrency(s, { forceRefresh: true }))
+      .catch(() => {});
+  }
+
+  async function withLocalConcurrencyLimit(settings, fn) {
+    const conc = getCachedLocalConcurrency(settings);
+    const shouldGate =
+      conc.mode === "manual" ||
+      (conc.mode === "auto" && conc.detectedSlots !== null);
+    if (!shouldGate) {
+      return fn();
+    }
+    const limit = Math.max(1, conc.effectiveSlots || 1);
+    while (activeLocalRequests >= limit) {
+      await new Promise((resolve) => {
+        localWaiters.push(resolve);
+      });
+    }
+    activeLocalRequests += 1;
+    try {
+      return await fn();
+    } finally {
+      activeLocalRequests = Math.max(0, activeLocalRequests - 1);
+      const waiters = localWaiters.splice(0, localWaiters.length);
+      for (const wake of waiters) wake();
+    }
+  }
 
   function makeCacheKey(text, settings) {
     const usesEndpoint =
@@ -771,28 +1010,61 @@ function createTranslationClient(
       };
     }
 
-    const preferDirectStream =
-      typeof onProgress === "function" &&
-      adapter.id === "openai-compatible" &&
-      typeof adapter.directTranslate === "function";
+    const executeEndpoint = async () => {
+      const preferDirectStream =
+        typeof onProgress === "function" &&
+        adapter.id === "openai-compatible" &&
+        typeof adapter.directTranslate === "function";
 
-    // When token-level progress is requested for OpenAI-compatible local LLMs,
-    // try direct SSE streaming first for low-latency first-token rendering,
-    // falling back to backend RPC if direct browser fetch is blocked.
-    if (preferDirectStream) {
-      try {
-        const translatedText = await adapter.directTranslate(text, settings, {
-          onDelta: onProgress,
-        });
-        return {
-          translatedText,
-          usedEngine: adapter.id,
-          cached: false,
-        };
-      } catch (directError) {
-        if (!(host?.server && typeof host.server.call === "function")) {
-          throw directError;
+      // When token-level progress is requested for OpenAI-compatible local LLMs,
+      // try direct SSE streaming first for low-latency first-token rendering,
+      // falling back to backend RPC if direct browser fetch is blocked.
+      if (preferDirectStream) {
+        try {
+          const translatedText = await adapter.directTranslate(text, settings, {
+            onDelta: onProgress,
+          });
+          return {
+            translatedText,
+            usedEngine: adapter.id,
+            cached: false,
+          };
+        } catch (directError) {
+          if (!(host?.server && typeof host.server.call === "function")) {
+            throw directError;
+          }
+          try {
+            const res = await withTimeout(
+              host.server.call("translate", {
+                text,
+                engine: adapter.id,
+                targetLang: settings.targetLang,
+                endpointUrl: settings.endpointUrl,
+                model: settings.model,
+              }),
+              25000,
+              "Background translation server timed out after 25s.",
+            );
+            if (!res || typeof res.translatedText !== "string") {
+              throw createCodedError(
+                Error,
+                "ERR_INVALID_SERVER_RESPONSE",
+                "Translation server returned an invalid response.",
+              );
+            }
+            return {
+              translatedText: res.translatedText,
+              usedEngine: res.usedEngine || adapter.id,
+              cached: Boolean(res.cached),
+            };
+          } catch (rpcError) {
+            throw isServerUnavailableError(rpcError) ? directError : rpcError;
+          }
         }
+      }
+
+      // 1. Prefer backend server.mjs when available (provides disk LRU cache and no browser CORS limits).
+      if (host?.server && typeof host.server.call === "function") {
         try {
           const res = await withTimeout(
             host.server.call("translate", {
@@ -806,79 +1078,189 @@ function createTranslationClient(
             "Background translation server timed out after 25s.",
           );
           if (!res || typeof res.translatedText !== "string") {
-            throw createCodedError(
-              Error,
-              "ERR_INVALID_SERVER_RESPONSE",
-              "Translation server returned an invalid response.",
-            );
+            throw new Error("Translation server returned an invalid response.");
           }
           return {
             translatedText: res.translatedText,
             usedEngine: res.usedEngine || adapter.id,
             cached: Boolean(res.cached),
           };
-        } catch (rpcError) {
-          throw isServerUnavailableError(rpcError) ? directError : rpcError;
+        } catch (error) {
+          if (!isServerUnavailableError(error)) {
+            throw error;
+          }
+          // Fall through to direct renderer adapter when backend rpc.pipe is unavailable.
         }
       }
-    }
 
-    // 1. Prefer backend server.mjs when available (provides disk LRU cache and no browser CORS limits).
-    if (host?.server && typeof host.server.call === "function") {
-      try {
-        const res = await withTimeout(
-          host.server.call("translate", {
-            text,
-            engine: adapter.id,
-            targetLang: settings.targetLang,
-            endpointUrl: settings.endpointUrl,
-            model: settings.model,
-          }),
-          25000,
-          "Background translation server timed out after 25s.",
-        );
-        if (!res || typeof res.translatedText !== "string") {
-          throw new Error("Translation server returned an invalid response.");
-        }
+      // 2. Direct renderer fallback (works on stock upstream host even without rpc.pipe or in browser).
+      if (typeof adapter.directTranslate === "function") {
+        const translatedText = await adapter.directTranslate(text, settings, {
+          onDelta: onProgress,
+        });
         return {
-          translatedText: res.translatedText,
-          usedEngine: res.usedEngine || adapter.id,
-          cached: Boolean(res.cached),
+          translatedText,
+          usedEngine: adapter.id,
+          cached: false,
         };
-      } catch (error) {
-        if (!isServerUnavailableError(error)) {
-          throw error;
-        }
-        // Fall through to direct renderer adapter when backend rpc.pipe is unavailable.
       }
+
+      throw createCodedError(
+        Error,
+        "ERR_ENGINE_UNAVAILABLE",
+        `Translation engine '${adapter.id}' is unavailable in this runtime.`,
+      );
+    };
+
+    if (adapter.id === "openai-compatible") {
+      const result = await withLocalConcurrencyLimit(settings, executeEndpoint);
+      maybeTriggerJitSlotRefresh(settings);
+      return result;
     }
 
-    // 2. Direct renderer fallback (works on stock upstream host even without rpc.pipe or in browser).
-    if (typeof adapter.directTranslate === "function") {
-      const translatedText = await adapter.directTranslate(text, settings, {
-        onDelta: onProgress,
-      });
-      return {
-        translatedText,
-        usedEngine: adapter.id,
-        cached: false,
-      };
-    }
-
-    throw createCodedError(
-      Error,
-      "ERR_ENGINE_UNAVAILABLE",
-      `Translation engine '${adapter.id}' is unavailable in this runtime.`,
-    );
+    return executeEndpoint();
   }
 
   // Fallback runs only when fallbackEngine is explicitly configured by the user (사용자 명시 설정 시에만 폴백 엔진 실행).
   async function executeTranslate(
     text,
     settings,
-    { onProgress = null, onStatus = null } = {},
+    {
+      onProgress = null,
+      onStatus = null,
+      bypassCache = false,
+      bypassSegmentSplit = false,
+    } = {},
   ) {
     try {
+      if (
+        !bypassSegmentSplit &&
+        settings.engine === "openai-compatible" &&
+        text.length >= LOCAL_LLM_PARALLEL_MIN_CHARS
+      ) {
+        const conc = await resolveLocalConcurrency(settings);
+        if (conc.effectiveSlots > 1) {
+          const segments = splitParallelLocalSegments(text, {
+            maxSegments: Math.min(
+              conc.effectiveSlots * 2,
+              MAX_LOCAL_LLM_CONCURRENCY,
+            ),
+            targetChunkChars: 750,
+            minChunkChars: 60,
+          });
+          const nonEmptyIndices = [];
+          for (let i = 0; i < segments.length; i += 1) {
+            if (segments[i].chunk.trim()) nonEmptyIndices.push(i);
+          }
+          if (nonEmptyIndices.length >= 2) {
+            const segmentResults = segments.map((s) =>
+              s.chunk.trim() ? null : s.chunk,
+            );
+            const segmentPartials = new Array(segments.length).fill("");
+            let aborted = false;
+            let usedFallback = false;
+
+            const emitOrderedProgress = () => {
+              if (aborted || typeof onProgress !== "function") return;
+              let out = "";
+              for (let i = 0; i < segments.length; i += 1) {
+                if (segmentResults[i] !== null) {
+                  out += segmentResults[i] + segments[i].sepAfter;
+                } else {
+                  if (segmentPartials[i]) {
+                    out += segmentPartials[i];
+                  }
+                  break;
+                }
+              }
+              if (out) {
+                try {
+                  onProgress(out);
+                } catch {
+                  // Ignore UI callback error
+                }
+              }
+            };
+
+            const limit = Math.min(conc.effectiveSlots, nonEmptyIndices.length);
+            let cursor = 0;
+            const worker = async () => {
+              while (!aborted) {
+                const idxPos = cursor;
+                cursor += 1;
+                if (idxPos >= nonEmptyIndices.length) break;
+                const segIdx = nonEmptyIndices[idxPos];
+                const rawSeg = segments[segIdx].chunk;
+                const leadMatch = rawSeg.match(/^(\s*)/);
+                const trailMatch = rawSeg.match(/(\s*)$/);
+                const lead = leadMatch ? leadMatch[1] : "";
+                const trail = trailMatch ? trailMatch[1] : "";
+                const core = rawSeg.trim();
+
+                const segKey = makeCacheKey(core, settings);
+                const hit = !bypassCache ? getCached(segKey) : null;
+                let translatedCore;
+                if (hit && hit.usedEngine === "openai-compatible") {
+                  translatedCore = hit.translatedText;
+                  usedFallback = usedFallback || Boolean(hit.usedFallback);
+                } else {
+                  const res = await executeSingleEngine(
+                    core,
+                    settings,
+                    "openai-compatible",
+                    {
+                      onStatus,
+                      onProgress:
+                        typeof onProgress === "function"
+                          ? (partial) => {
+                              if (aborted) return;
+                              segmentPartials[segIdx] = lead + partial;
+                              emitOrderedProgress();
+                            }
+                          : null,
+                    },
+                  );
+                  translatedCore = res.translatedText;
+                  setCached(segKey, {
+                    translatedText: translatedCore,
+                    usedEngine: res.usedEngine,
+                    usedFallback: false,
+                  });
+                }
+                if (aborted) return;
+                segmentResults[segIdx] = lead + translatedCore + trail;
+                segmentPartials[segIdx] = "";
+                emitOrderedProgress();
+              }
+            };
+
+            try {
+              await Promise.all(
+                Array.from({ length: limit }, () =>
+                  worker().catch((err) => {
+                    aborted = true;
+                    throw err;
+                  }),
+                ),
+              );
+            } catch (segErr) {
+              aborted = true;
+              throw segErr;
+            }
+
+            const joined = segments
+              .map((s, i) => (segmentResults[i] ?? "") + s.sepAfter)
+              .join("");
+            return {
+              translatedText: joined,
+              usedEngine: "openai-compatible",
+              cached: false,
+              usedFallback,
+            };
+          }
+        }
+      }
+
       const primary = await executeSingleEngine(text, settings, settings.engine, {
         onProgress,
         onStatus,
@@ -920,7 +1302,12 @@ function createTranslationClient(
   async function translate(
     text,
     rawSettings,
-    { bypassCache = false, onProgress = null, onStatus = null } = {},
+    {
+      bypassCache = false,
+      onProgress = null,
+      onStatus = null,
+      bypassSegmentSplit = false,
+    } = {},
   ) {
     const sourceText = typeof text === "string" ? text : String(text ?? "");
     if (!sourceText.trim()) {
@@ -954,6 +1341,8 @@ function createTranslationClient(
     const promise = executeTranslate(sourceText, settings, {
       onProgress,
       onStatus,
+      bypassCache,
+      bypassSegmentSplit,
     })
       .then((res) => {
         if (genAtStart === cacheGeneration) {
@@ -1020,6 +1409,9 @@ function createTranslationClient(
     clearMemoryCache,
     getMemoryCacheSize: () => memoryCache.size,
     getBergamotManager: () => bergamot,
+    resolveLocalConcurrency,
+    getCachedLocalConcurrency,
+    primeLocalSlotInfo,
     dispose: () => {
       if (bergamot && typeof bergamot.dispose === "function") {
         bergamot.dispose();
@@ -1267,6 +1659,8 @@ async function detectLocalModelsDirect(
         model: entry.model,
         label: `${item.engine} · ${entry.model}`,
         ...(entry.quantization ? { quantization: entry.quantization } : {}),
+        ...(entry.loaded ? { loaded: true } : {}),
+        ...(entry.parallelSlots ? { parallelSlots: entry.parallelSlots } : {}),
       });
     }
   }
@@ -1317,6 +1711,182 @@ async function detectLocalModels(host, customEndpointUrl = "", options = {}) {
     ...direct,
     backendUnavailable,
   };
+}
+
+async function detectLocalServerSlotsDirect(
+  endpointUrl = "",
+  model = "",
+  { fetchImpl = globalThis.fetch, timeoutMs = 1200 } = {},
+) {
+  const rawUrl = typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+  const targetModel = typeof model === "string" ? model.trim() : "";
+  if (!rawUrl) {
+    return {
+      slots: null,
+      source: "none",
+      engine: "",
+      loadedModel: "",
+      reason: "none",
+      via: "direct",
+    };
+  }
+
+  let origin;
+  try {
+    origin = resolveServerOriginUrl(rawUrl);
+  } catch {
+    return {
+      slots: null,
+      source: "none",
+      engine: "",
+      loadedModel: "",
+      reason: "invalid-url",
+      via: "direct",
+    };
+  }
+
+  if (isOllamaEndpointUrl(rawUrl)) {
+    return {
+      slots: null,
+      source: "unsupported",
+      engine: "Ollama",
+      loadedModel: "",
+      reason: "ollama-no-slot-api",
+      via: "direct",
+    };
+  }
+
+  if (typeof fetchImpl !== "function") {
+    return {
+      slots: null,
+      source: "unsupported",
+      engine: "",
+      loadedModel: "",
+      reason: "server-not-reported",
+      via: "direct",
+    };
+  }
+
+  const probeTimeoutMs = Math.min(Number(timeoutMs) || 1200, 1500);
+  const fetchSlotJson = async (targetUrl, label) => {
+    try {
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        targetUrl,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        },
+        probeTimeoutMs,
+        `${label} probe timed out`,
+      );
+      if (!res.ok) return { ok: false, status: res.status, data: null };
+      const data = await readJsonWithTimeout(
+        res,
+        probeTimeoutMs,
+        `${label} probe timed out`,
+      );
+      return { ok: true, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, data: null };
+    }
+  };
+
+  const lms = await fetchSlotJson(`${origin}/api/v1/models`, "LM Studio slots");
+  if (
+    lms.ok &&
+    lms.data &&
+    typeof lms.data === "object" &&
+    Array.isArray(lms.data.models)
+  ) {
+    const info = extractLmStudioParallelSlots(lms.data, targetModel);
+    if (info.slots !== null) {
+      return {
+        slots: info.slots,
+        source: "lmstudio-v1",
+        engine: "LM Studio",
+        loadedModel: info.loadedModel,
+        reason: "detected",
+        via: "direct",
+      };
+    }
+    return {
+      slots: null,
+      source: "lmstudio-v1",
+      engine: "LM Studio",
+      loadedModel: info.loadedModel,
+      reason:
+        info.loadedCount === 0 ? "model-not-loaded" : "target-model-not-loaded",
+      via: "direct",
+    };
+  }
+
+  const propsRes = await fetchSlotJson(`${origin}/props`, "llama.cpp props");
+  if (propsRes.ok && propsRes.data) {
+    const slots = extractLlamaCppSlotsFromProps(propsRes.data);
+    if (slots !== null) {
+      return {
+        slots,
+        source: "llamacpp-props",
+        engine: "llama.cpp",
+        loadedModel: "",
+        reason: "detected",
+        via: "direct",
+      };
+    }
+  }
+
+  const slotsRes = await fetchSlotJson(`${origin}/slots`, "llama.cpp slots");
+  if (slotsRes.ok && slotsRes.data) {
+    const slots = extractLlamaCppSlotsFromSlotsList(slotsRes.data);
+    if (slots !== null) {
+      return {
+        slots,
+        source: "llamacpp-slots",
+        engine: "llama.cpp",
+        loadedModel: "",
+        reason: "detected",
+        via: "direct",
+      };
+    }
+  }
+
+  return {
+    slots: null,
+    source: "unsupported",
+    engine: "",
+    loadedModel: "",
+    reason: "server-not-reported",
+    via: "direct",
+  };
+}
+
+async function detectLocalServerSlots(
+  host,
+  endpointUrl = "",
+  model = "",
+  options = {},
+) {
+  if (host?.server && typeof host.server.call === "function") {
+    try {
+      const res = await withTimeout(
+        host.server.call("detectLocalServerSlots", { endpointUrl, model }),
+        4000,
+        "Local server slot detection timed out.",
+      );
+      if (
+        res &&
+        typeof res === "object" &&
+        typeof res.reason === "string" &&
+        "slots" in res
+      ) {
+        return res;
+      }
+    } catch {
+      // Fall through to direct slot probe when backend RPC is unavailable or older.
+    }
+  }
+  return detectLocalServerSlotsDirect(endpointUrl, model, options);
 }
 
 function getOllamaInstallInfo(platformHint = "") {
@@ -2200,6 +2770,55 @@ function findStreamCommitBoundary(text) {
   };
 }
 
+// Extract one or more completed commit units for serial or parallel streaming dispatch
+// (단일/병렬 스트리밍 디스패치를 위한 완결 커밋 단위 추출).
+function extractStreamCommitUnits(
+  delta,
+  {
+    flush = false,
+    maxUnits = 1,
+    maxChunkChars = 900,
+    minChunkChars = 60,
+  } = {},
+) {
+  const input = typeof delta === "string" ? delta : String(delta ?? "");
+  if (!input) return { units: [], tail: "" };
+
+  const split = flush
+    ? { committed: input, sep: "", tail: "" }
+    : findStreamCommitBoundary(input);
+
+  if (!split.committed && !split.sep) {
+    return { units: [], tail: split.tail };
+  }
+
+  if (maxUnits <= 1 || !split.committed.trim()) {
+    return {
+      units: [{ raw: split.committed, sep: split.sep }],
+      tail: split.tail,
+    };
+  }
+
+  const cap = Math.max(clampLocalLlmConcurrency(maxUnits, 1) * 2, 4);
+  const segs = splitParallelLocalSegments(split.committed, {
+    maxSegments: cap,
+    targetChunkChars: maxChunkChars,
+    minChunkChars,
+  });
+  if (segs.length === 0) {
+    return {
+      units: [{ raw: split.committed, sep: split.sep }],
+      tail: split.tail,
+    };
+  }
+
+  const units = segs.map((s, idx) => ({
+    raw: s.chunk,
+    sep: idx === segs.length - 1 ? s.sepAfter + split.sep : s.sepAfter,
+  }));
+  return { units, tail: split.tail };
+}
+
 // Commit only complete sentences/paragraphs and lock translated prefixes so streaming updates
 // never re-translate already finalized text (완결된 문장·문단 단위 점진 커밋으로 중복 번역 방지).
 function createStreamSession(translationClient) {
@@ -2208,6 +2827,21 @@ function createStreamSession(translationClient) {
   let settingsSig = "";
   let lastUsedEngine = "";
   let lastUsedFallback = false;
+  let activeConcurrency = 1;
+  let activeSettings = null;
+  let activeBypassCache = false;
+  let activeOnPartial = null;
+  let pendingTail = "";
+  let sessionGen = 0;
+  let activeWorkers = 0;
+  let runningPromise = null;
+  let fatalError = null;
+  const waiters = [];
+
+  function notifyWaiters() {
+    const copy = waiters.splice(0, waiters.length);
+    for (const fn of copy) fn();
+  }
 
   function makeSig(settings) {
     const s = normalizeSettings(settings);
@@ -2215,18 +2849,230 @@ function createStreamSession(translationClient) {
   }
 
   function reset() {
+    sessionGen += 1;
     lockedPrefix = "";
     chunks = [];
     lastUsedEngine = "";
     lastUsedFallback = false;
+    activeConcurrency = 1;
+    activeSettings = null;
+    activeBypassCache = false;
+    activeOnPartial = null;
+    pendingTail = "";
+    activeWorkers = 0;
+    runningPromise = null;
+    fatalError = null;
+    notifyWaiters();
+  }
+
+  function findNonEmptyPrevChunk(beforeIndex) {
+    for (let i = beforeIndex - 1; i >= 0; i -= 1) {
+      if (chunks[i].raw.trim()) return chunks[i];
+    }
+    return null;
+  }
+
+  function enqueueUnits(units, tail) {
+    for (const unit of units) {
+      if (unit.raw.trim()) {
+        const leadingMatch = unit.raw.match(/^(\s*)/);
+        const leadingSep = leadingMatch ? leadingMatch[1] : "";
+        const trailingMatch = unit.raw.match(/(\s*)$/);
+        const trailingSep = trailingMatch ? trailingMatch[1] : "";
+        const coreText = unit.raw.trim();
+        const idx = chunks.length;
+        const prev = idx > 0 ? chunks[idx - 1] : null;
+        const hasNonEmptyPrev = Boolean(findNonEmptyPrevChunk(idx));
+        const needsBridgeSpace =
+          hasNonEmptyPrev &&
+          !leadingSep &&
+          prev &&
+          !/\s$/.test(prev.raw + prev.sep);
+        const joinPrefix = needsBridgeSpace ? " " : leadingSep;
+        chunks.push({
+          raw: unit.raw,
+          sep: unit.sep,
+          joinPrefix,
+          trailingSep,
+          coreText,
+          status: "queued",
+          translated: "",
+          partial: "",
+          usedEngine: "",
+        });
+      } else if (unit.raw || unit.sep) {
+        chunks.push({
+          raw: unit.raw,
+          sep: unit.sep,
+          joinPrefix: "",
+          trailingSep: "",
+          coreText: "",
+          status: "done",
+          translated: unit.raw,
+          partial: "",
+          usedEngine: lastUsedEngine || "none",
+        });
+      }
+      lockedPrefix += unit.raw + unit.sep;
+    }
+    pendingTail = tail;
+  }
+
+  function composeState() {
+    let committedText = "";
+    let committedSource = "";
+    let partialText = "";
+    let allDone = true;
+    const hasCommitted = chunks.some((c) => c.raw.trim().length > 0);
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const c = chunks[i];
+      if (c.status === "done") {
+        committedText += c.translated + c.sep;
+        committedSource += c.raw + c.sep;
+      } else {
+        allDone = false;
+        if (!partialText && c.status === "running" && c.partial) {
+          partialText = committedText + c.joinPrefix + c.partial;
+        }
+        break;
+      }
+    }
+
+    return {
+      translatedText: partialText || committedText,
+      committedText,
+      committedSource,
+      pendingTail,
+      hasCommitted,
+      allDone,
+    };
+  }
+
+  function launchAvailableWorkers(gen) {
+    if (gen !== sessionGen || fatalError) return;
+    while (activeWorkers < activeConcurrency) {
+      const nextChunk = chunks.find((c) => c.status === "queued");
+      if (!nextChunk) break;
+      nextChunk.status = "running";
+      activeWorkers += 1;
+      const settingsSnapshot = activeSettings;
+      const bypass = activeBypassCache;
+
+      Promise.resolve()
+        .then(() =>
+          translationClient.translate(nextChunk.coreText, settingsSnapshot, {
+            bypassCache: bypass,
+            bypassSegmentSplit: true,
+            onProgress: (partialChunk) => {
+              if (gen !== sessionGen || fatalError) return;
+              nextChunk.partial = partialChunk;
+              if (typeof activeOnPartial === "function") {
+                const composed = composeState();
+                activeOnPartial({
+                  translatedText: composed.translatedText,
+                  pendingTail: composed.pendingTail,
+                  committedText: composed.committedText,
+                  committedSource: composed.committedSource,
+                  usedEngine: lastUsedEngine || settingsSnapshot.engine,
+                  usedFallback: lastUsedFallback,
+                });
+              }
+            },
+          }),
+        )
+        .then((res) => {
+          if (gen !== sessionGen || fatalError) return;
+          nextChunk.status = "done";
+          nextChunk.partial = "";
+          nextChunk.translated =
+            nextChunk.joinPrefix + res.translatedText + nextChunk.trailingSep;
+          nextChunk.usedEngine = res.usedEngine;
+          if (res.usedEngine && res.usedEngine !== "none") {
+            lastUsedEngine = res.usedEngine;
+            lastUsedFallback = Boolean(res.usedFallback);
+          }
+          if (typeof activeOnPartial === "function") {
+            const composed = composeState();
+            if (composed.translatedText) {
+              activeOnPartial({
+                translatedText: composed.translatedText,
+                pendingTail: composed.pendingTail,
+                committedText: composed.committedText,
+                committedSource: composed.committedSource,
+                usedEngine: lastUsedEngine || settingsSnapshot.engine,
+                usedFallback: lastUsedFallback,
+              });
+            }
+          }
+        })
+        .catch((err) => {
+          if (gen !== sessionGen) return;
+          if (!fatalError) fatalError = err;
+        })
+        .finally(() => {
+          if (gen === sessionGen) {
+            activeWorkers = Math.max(0, activeWorkers - 1);
+            if (!fatalError) {
+              launchAvailableWorkers(gen);
+            }
+          }
+          notifyWaiters();
+        });
+    }
+  }
+
+  function canAcceptParallel(rawSettings) {
+    if (!runningPromise || fatalError) return false;
+    const settings = normalizeSettings(rawSettings);
+    if (settings.engine !== "openai-compatible") return false;
+    const conc = translationClient.getCachedLocalConcurrency?.(settings);
+    return (conc?.effectiveSlots || 1) > 1;
+  }
+
+  function pushInput(
+    fullText,
+    rawSettings,
+    { flush = false, onPartial = null } = {},
+  ) {
+    if (!runningPromise || fatalError) return false;
+    const input =
+      typeof fullText === "string" ? fullText : String(fullText ?? "");
+    const settings = normalizeSettings(rawSettings);
+    if (makeSig(settings) !== settingsSig) return false;
+    if (lockedPrefix && !input.startsWith(lockedPrefix)) return false;
+
+    const delta = input.slice(lockedPrefix.length);
+    if (!delta) return false;
+
+    const { units, tail } = extractStreamCommitUnits(delta, {
+      flush,
+      maxUnits: activeConcurrency,
+    });
+    if (units.length === 0) {
+      pendingTail = tail;
+      return false;
+    }
+
+    if (typeof onPartial === "function") {
+      activeOnPartial = onPartial;
+    }
+    enqueueUnits(units, tail);
+    launchAvailableWorkers(sessionGen);
+    return true;
   }
 
   async function step(
     fullText,
     rawSettings,
-    { flush = false, bypassCache = false, onPartial = null } = {},
+    { flush = false, bypassCache = false, onPartial = null, concurrency = null } = {},
   ) {
-    const input = typeof fullText === "string" ? fullText : String(fullText ?? "");
+    while (runningPromise) {
+      await runningPromise.catch(() => {});
+    }
+
+    const input =
+      typeof fullText === "string" ? fullText : String(fullText ?? "");
     const settings = normalizeSettings(rawSettings);
     const sig = makeSig(settings);
 
@@ -2239,72 +3085,191 @@ function createStreamSession(translationClient) {
       reset();
     }
 
-    const delta = input.slice(lockedPrefix.length);
-    let newChunkRaw = "";
-    let newChunkSep = "";
-    let tail = "";
-
-    if (flush) {
-      newChunkRaw = delta;
-      newChunkSep = "";
-      tail = "";
-    } else {
-      const split = findStreamCommitBoundary(delta);
-      newChunkRaw = split.committed;
-      newChunkSep = split.sep;
-      tail = split.tail;
+    let effectiveConcurrency = 1;
+    if (typeof concurrency === "number" && Number.isFinite(concurrency)) {
+      effectiveConcurrency = clampLocalLlmConcurrency(concurrency, 1);
+    } else if (settings.engine === "openai-compatible") {
+      const conc = await translationClient.resolveLocalConcurrency?.(settings);
+      effectiveConcurrency = clampLocalLlmConcurrency(
+        conc?.effectiveSlots,
+        1,
+      );
     }
 
-    if (newChunkRaw.trim()) {
-      const leadingMatch = newChunkRaw.match(/^(\s*)/);
-      const leadingSep = leadingMatch ? leadingMatch[1] : "";
-      const trailingMatch = newChunkRaw.match(/(\s*)$/);
-      const trailingSep = trailingMatch ? trailingMatch[1] : "";
-      const coreText = newChunkRaw.trim();
-      const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
-      const needsBridgeSpace =
-        Boolean(baseTranslated) &&
-        !leadingSep &&
-        !/\s$/.test(baseTranslated);
-      const joinPrefix = needsBridgeSpace ? " " : leadingSep;
-      const res = await translationClient.translate(coreText, settings, {
-        bypassCache,
-        onProgress:
-          typeof onPartial === "function"
-            ? (partialChunk) => {
-                onPartial({
-                  translatedText: baseTranslated + joinPrefix + partialChunk,
-                  pendingTail: tail,
-                  usedEngine: lastUsedEngine || settings.engine,
-                  usedFallback: lastUsedFallback,
-                });
-              }
-            : null,
-      });
-      chunks.push({
-        raw: newChunkRaw,
-        sep: newChunkSep,
-        translated: joinPrefix + res.translatedText + trailingSep,
-        usedEngine: res.usedEngine,
-      });
-      lockedPrefix += newChunkRaw + newChunkSep;
-      if (res.usedEngine && res.usedEngine !== "none") {
-        lastUsedEngine = res.usedEngine;
-        lastUsedFallback = Boolean(res.usedFallback);
+    // Preserve exact serial path when concurrency is 1.
+    if (effectiveConcurrency <= 1) {
+      const delta = input.slice(lockedPrefix.length);
+      let newChunkRaw = "";
+      let newChunkSep = "";
+      let tail = "";
+
+      if (flush) {
+        newChunkRaw = delta;
+        newChunkSep = "";
+        tail = "";
+      } else {
+        const split = findStreamCommitBoundary(delta);
+        newChunkRaw = split.committed;
+        newChunkSep = split.sep;
+        tail = split.tail;
       }
-    } else if (newChunkRaw || newChunkSep) {
-      chunks.push({
-        raw: newChunkRaw,
-        sep: newChunkSep,
-        translated: newChunkRaw,
-        usedEngine: lastUsedEngine || "none",
-      });
-      lockedPrefix += newChunkRaw + newChunkSep;
+
+      if (newChunkRaw.trim()) {
+        const leadingMatch = newChunkRaw.match(/^(\s*)/);
+        const leadingSep = leadingMatch ? leadingMatch[1] : "";
+        const trailingMatch = newChunkRaw.match(/(\s*)$/);
+        const trailingSep = trailingMatch ? trailingMatch[1] : "";
+        const coreText = newChunkRaw.trim();
+        const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
+        const needsBridgeSpace =
+          Boolean(baseTranslated) &&
+          !leadingSep &&
+          !/\s$/.test(baseTranslated);
+        const joinPrefix = needsBridgeSpace ? " " : leadingSep;
+        const res = await translationClient.translate(coreText, settings, {
+          bypassCache,
+          bypassSegmentSplit: true,
+          onProgress:
+            typeof onPartial === "function"
+              ? (partialChunk) => {
+                  onPartial({
+                    translatedText: baseTranslated + joinPrefix + partialChunk,
+                    pendingTail: tail,
+                    committedText: baseTranslated,
+                    committedSource: lockedPrefix,
+                    usedEngine: lastUsedEngine || settings.engine,
+                    usedFallback: lastUsedFallback,
+                  });
+                }
+              : null,
+        });
+        chunks.push({
+          raw: newChunkRaw,
+          sep: newChunkSep,
+          joinPrefix,
+          trailingSep,
+          coreText,
+          status: "done",
+          translated: joinPrefix + res.translatedText + trailingSep,
+          partial: "",
+          usedEngine: res.usedEngine,
+        });
+        lockedPrefix += newChunkRaw + newChunkSep;
+        if (res.usedEngine && res.usedEngine !== "none") {
+          lastUsedEngine = res.usedEngine;
+          lastUsedFallback = Boolean(res.usedFallback);
+        }
+      } else if (newChunkRaw || newChunkSep) {
+        chunks.push({
+          raw: newChunkRaw,
+          sep: newChunkSep,
+          joinPrefix: "",
+          trailingSep: "",
+          coreText: "",
+          status: "done",
+          translated: newChunkRaw,
+          partial: "",
+          usedEngine: lastUsedEngine || "none",
+        });
+        lockedPrefix += newChunkRaw + newChunkSep;
+      }
+
+      const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
+      if (fullTranslated.trim() && (flush || !tail.trim())) {
+        translationClient.primeCache?.(input, settings, {
+          translatedText: fullTranslated,
+          usedEngine: lastUsedEngine || settings.engine,
+          usedFallback: lastUsedFallback,
+        });
+      }
+
+      return {
+        translatedText: fullTranslated,
+        pendingTail: tail,
+        hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
+        completed: Boolean(flush),
+        usedEngine: lastUsedEngine || settings.engine,
+        usedFallback: lastUsedFallback,
+        committedLength: lockedPrefix.length,
+      };
+    }
+
+    const delta = input.slice(lockedPrefix.length);
+    const { units, tail } = extractStreamCommitUnits(delta, {
+      flush,
+      maxUnits: effectiveConcurrency,
+    });
+    enqueueUnits(units, tail);
+
+    if (!chunks.some((c) => c.status !== "done")) {
+      const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
+      if (fullTranslated.trim() && (flush || !pendingTail.trim())) {
+        translationClient.primeCache?.(lockedPrefix + pendingTail, settings, {
+          translatedText: fullTranslated,
+          usedEngine: lastUsedEngine || settings.engine,
+          usedFallback: lastUsedFallback,
+        });
+      }
+      return {
+        translatedText: fullTranslated,
+        pendingTail,
+        hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
+        completed: Boolean(flush),
+        usedEngine: lastUsedEngine || settings.engine,
+        usedFallback: lastUsedFallback,
+        committedLength: lockedPrefix.length,
+      };
+    }
+
+    const gen = sessionGen;
+    activeConcurrency = effectiveConcurrency;
+    activeSettings = settings;
+    activeBypassCache = bypassCache;
+    activeOnPartial = onPartial;
+    fatalError = null;
+
+    const runPromise = (async () => {
+      launchAvailableWorkers(gen);
+      while (
+        gen === sessionGen &&
+        !fatalError &&
+        (activeWorkers > 0 || chunks.some((c) => c.status === "queued"))
+      ) {
+        await new Promise((resolve) => waiters.push(resolve));
+      }
+      if (fatalError) {
+        const err = fatalError;
+        sessionGen += 1;
+        activeWorkers = 0;
+        fatalError = null;
+        // Trim any non-contiguous tail so lockedPrefix matches committed done prefix cleanly.
+        const contiguousDone = [];
+        for (const c of chunks) {
+          if (c.status === "done") {
+            contiguousDone.push(c);
+          } else {
+            break;
+          }
+        }
+        chunks = contiguousDone;
+        lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
+        throw err;
+      }
+    })();
+
+    runningPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (runningPromise === runPromise) {
+        runningPromise = null;
+        activeOnPartial = null;
+      }
     }
 
     const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
-    if (fullTranslated.trim() && (flush || !tail.trim())) {
-      translationClient.primeCache?.(input, settings, {
+    if (fullTranslated.trim() && (flush || !pendingTail.trim())) {
+      translationClient.primeCache?.(lockedPrefix + pendingTail, settings, {
         translatedText: fullTranslated,
         usedEngine: lastUsedEngine || settings.engine,
         usedFallback: lastUsedFallback,
@@ -2313,7 +3278,7 @@ function createStreamSession(translationClient) {
 
     return {
       translatedText: fullTranslated,
-      pendingTail: tail,
+      pendingTail,
       hasCommitted: chunks.some((c) => c.raw.trim().length > 0),
       completed: Boolean(flush),
       usedEngine: lastUsedEngine || settings.engine,
@@ -2324,6 +3289,8 @@ function createStreamSession(translationClient) {
 
   return {
     step,
+    pushInput,
+    canAcceptParallel,
     reset,
     getCommittedLength: () => lockedPrefix.length,
   };

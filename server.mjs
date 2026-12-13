@@ -72,6 +72,41 @@ function assertHttpUrl(rawUrl, label = "endpointUrl") {
   return parsed.toString();
 }
 
+const MIN_LOCAL_LLM_CONCURRENCY = 1;
+const MAX_LOCAL_LLM_CONCURRENCY = 16;
+const DEFAULT_LOCAL_LLM_CONCURRENCY = 2;
+
+function clampLocalLlmConcurrency(
+  value,
+  fallback = DEFAULT_LOCAL_LLM_CONCURRENCY,
+) {
+  const num =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  const truncated = Math.trunc(num);
+  if (truncated < MIN_LOCAL_LLM_CONCURRENCY) return MIN_LOCAL_LLM_CONCURRENCY;
+  if (truncated > MAX_LOCAL_LLM_CONCURRENCY) return MAX_LOCAL_LLM_CONCURRENCY;
+  return truncated;
+}
+
+function parsePositiveSlotCount(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return clampLocalLlmConcurrency(value, 1);
+  }
+  return null;
+}
+
+function resolveServerOriginUrl(rawUrl) {
+  const normalized = assertHttpUrl(rawUrl, "endpointUrl");
+  return new URL(normalized).origin;
+}
+
 function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
   const normalized = assertHttpUrl(rawUrl, label);
   const parsed = new URL(normalized);
@@ -160,9 +195,22 @@ function parseProbeModelEntries(probe, data) {
             ? item.quantization.name.trim()
             : "")
         ).trim();
+        const loadedInstances = Array.isArray(item?.loaded_instances)
+          ? item.loaded_instances.filter((inst) => inst && typeof inst === "object")
+          : [];
+        let firstValidParallel = null;
+        for (const inst of loadedInstances) {
+          const parallel = parsePositiveSlotCount(inst?.config?.parallel);
+          if (parallel !== null) {
+            firstValidParallel = parallel;
+            break;
+          }
+        }
         return {
           model: typeof item?.key === "string" ? item.key.trim() : "",
           quantization,
+          ...(loadedInstances.length > 0 ? { loaded: true } : {}),
+          ...(firstValidParallel ? { parallelSlots: firstValidParallel } : {}),
         };
       })
       .filter((entry) => Boolean(entry.model));
@@ -930,6 +978,255 @@ function buildOpenAiTranslationPayload(
     },
   };
 }
+
+// Extract parallel prediction slots explicitly exposed by LM Studio /api/v1/models
+// (LM Studio /api/v1/models가 명시한 loaded_instances[].config.parallel 슬롯 수 추출).
+function extractLmStudioParallelSlots(data, targetModel = "") {
+  if (!data || !Array.isArray(data.models)) {
+    return { slots: null, source: null, loadedModel: "", loadedCount: 0 };
+  }
+  const instances = [];
+  for (const modelItem of data.models) {
+    if (!modelItem || typeof modelItem !== "object") continue;
+    const modelKey = typeof modelItem.key === "string" ? modelItem.key.trim() : "";
+    const loadedList = Array.isArray(modelItem.loaded_instances)
+      ? modelItem.loaded_instances
+      : [];
+    for (const inst of loadedList) {
+      if (!inst || typeof inst !== "object") continue;
+      const instanceId = typeof inst.id === "string" ? inst.id.trim() : "";
+      const parallel = parsePositiveSlotCount(inst?.config?.parallel);
+      instances.push({
+        modelKey,
+        instanceId,
+        parallel,
+      });
+    }
+  }
+
+  const loadedCount = instances.length;
+  if (loadedCount === 0) {
+    return { slots: null, source: null, loadedModel: "", loadedCount: 0 };
+  }
+
+  const rawTarget = typeof targetModel === "string" ? targetModel.trim() : "";
+  if (rawTarget) {
+    const targetLower = rawTarget.toLowerCase();
+    const targetBase = targetLower.replace(/@[^@]+$/, "");
+    const matched =
+      instances.find((inst) => inst.instanceId.toLowerCase() === targetLower) ||
+      instances.find((inst) => inst.modelKey.toLowerCase() === targetLower) ||
+      instances.find(
+        (inst) =>
+          inst.instanceId.toLowerCase().replace(/@[^@]+$/, "") === targetBase ||
+          inst.modelKey.toLowerCase().replace(/@[^@]+$/, "") === targetBase,
+      );
+    if (!matched) {
+      return { slots: null, source: null, loadedModel: "", loadedCount };
+    }
+    return {
+      slots: matched.parallel,
+      source: matched.parallel ? "lmstudio-v1" : null,
+      loadedModel: matched.instanceId || matched.modelKey,
+      loadedCount,
+    };
+  }
+
+  if (loadedCount === 1) {
+    const only = instances[0];
+    return {
+      slots: only.parallel,
+      source: only.parallel ? "lmstudio-v1" : null,
+      loadedModel: only.instanceId || only.modelKey,
+      loadedCount,
+    };
+  }
+
+  return { slots: null, source: null, loadedModel: "", loadedCount };
+}
+
+// Guard against LM Studio returning HTTP 200 with { "error": "..." } on /props or /slots
+// (LM Studio가 미지원 /props·/slots에 HTTP 200 + JSON error를 반환하는 경우 차단).
+function extractLlamaCppSlotsFromProps(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.error) {
+    return null;
+  }
+  return parsePositiveSlotCount(data.total_slots);
+}
+
+function extractLlamaCppSlotsFromSlotsList(data) {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  const first = data[0];
+  if (!first || typeof first !== "object" || Array.isArray(first)) return null;
+  if (
+    "id" in first ||
+    "n_ctx" in first ||
+    "is_processing" in first ||
+    "state" in first
+  ) {
+    return clampLocalLlmConcurrency(data.length, 1);
+  }
+  return null;
+}
+
+function updateFenceStateForSegment(segment, state) {
+  const lines = String(segment ?? "").split(/\r?\n/);
+  let { inFence, fenceChar, fenceLen } = state;
+  for (const line of lines) {
+    const m = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (!m) continue;
+    const marker = m[1];
+    const rest = m[2] || "";
+    if (!inFence) {
+      if (marker[0] === "`" && rest.includes("`")) continue;
+      inFence = true;
+      fenceChar = marker[0];
+      fenceLen = marker.length;
+    } else if (
+      marker[0] === fenceChar &&
+      marker.length >= fenceLen &&
+      /^[ \t]*$/.test(rest)
+    ) {
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
+    }
+  }
+  return { inFence, fenceChar, fenceLen };
+}
+
+function splitFenceAwareParagraphs(text) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+
+  const parts = input.split(/(\n{2,})/);
+  const out = [];
+  let curRaw = "";
+  let curHasFence = false;
+  let fenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+
+  for (let i = 0; i < parts.length; i += 2) {
+    const textPart = parts[i] ?? "";
+    const sepPart = parts[i + 1] ?? "";
+    if (!textPart && !sepPart) continue;
+
+    const nextFenceState = updateFenceStateForSegment(textPart, fenceState);
+    const touchedFence =
+      fenceState.inFence ||
+      nextFenceState.inFence ||
+      textPart.includes("```") ||
+      textPart.includes("~~~");
+    curRaw += textPart;
+    if (touchedFence) curHasFence = true;
+    fenceState = nextFenceState;
+
+    if (fenceState.inFence && sepPart) {
+      curRaw += sepPart;
+      curHasFence = true;
+    } else {
+      out.push({
+        raw: curRaw,
+        sep: sepPart,
+        hasFence: curHasFence,
+      });
+      curRaw = "";
+      curHasFence = false;
+    }
+  }
+
+  if (curRaw) {
+    out.push({
+      raw: curRaw,
+      sep: "",
+      hasFence: curHasFence,
+    });
+  }
+
+  return out;
+}
+
+// Split long text into parallel-safe segments while preserving fenced code blocks and exact concatenation
+// (코드 펜스를 보호하면서 원문 재결합 불변식을 유지하는 병렬 번역용 세그먼트 분할).
+function splitParallelLocalSegments(
+  text,
+  { maxSegments = 8, targetChunkChars = 750, minChunkChars = 60 } = {},
+) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+
+  const cap = clampLocalLlmConcurrency(maxSegments, 8);
+  const target = Math.max(120, Number(targetChunkChars) || 750);
+  const minChars = Math.max(1, Number(minChunkChars) || 60);
+
+  const paragraphs = splitFenceAwareParagraphs(input);
+  const expanded = [];
+  for (const para of paragraphs) {
+    if (!para.hasFence && para.raw.length > target) {
+      const sub = splitLongPiece(para.raw, target);
+      for (let j = 0; j < sub.length; j += 1) {
+        const isLast = j === sub.length - 1;
+        expanded.push({
+          chunk: sub[j].chunk,
+          sepAfter: isLast ? para.sep : sub[j].sepAfter,
+        });
+      }
+    } else {
+      expanded.push({
+        chunk: para.raw,
+        sepAfter: para.sep,
+      });
+    }
+  }
+
+  const coalesced = [];
+  let pending = null;
+  for (let i = 0; i < expanded.length; i += 1) {
+    const piece = expanded[i];
+    const cur = pending
+      ? {
+          chunk: pending.chunk + pending.sepAfter + piece.chunk,
+          sepAfter: piece.sepAfter,
+        }
+      : { chunk: piece.chunk, sepAfter: piece.sepAfter };
+    pending = null;
+
+    const isLast = i === expanded.length - 1;
+    if (cur.chunk.trim().length < minChars) {
+      if (!isLast) {
+        pending = cur;
+      } else if (coalesced.length > 0) {
+        const prev = coalesced[coalesced.length - 1];
+        prev.chunk = prev.chunk + prev.sepAfter + cur.chunk;
+        prev.sepAfter = cur.sepAfter;
+      } else {
+        coalesced.push(cur);
+      }
+    } else {
+      coalesced.push(cur);
+    }
+  }
+
+  while (coalesced.length > cap) {
+    let bestIdx = 0;
+    let bestLen = Infinity;
+    for (let i = 0; i < coalesced.length - 1; i += 1) {
+      const combinedLen =
+        coalesced[i].chunk.length + coalesced[i + 1].chunk.length;
+      if (combinedLen < bestLen) {
+        bestLen = combinedLen;
+        bestIdx = i;
+      }
+    }
+    const left = coalesced[bestIdx];
+    const right = coalesced[bestIdx + 1];
+    coalesced.splice(bestIdx, 2, {
+      chunk: left.chunk + left.sepAfter + right.chunk,
+      sepAfter: right.sepAfter,
+    });
+  }
+
+  return coalesced;
+}
 // @sync-core:end
 
 export { splitTextSegments, splitTextChunks };
@@ -1568,6 +1865,8 @@ export function createTranslatorService({
           model: entry.model,
           label: `${item.engine} · ${entry.model}`,
           ...(entry.quantization ? { quantization: entry.quantization } : {}),
+          ...(entry.loaded ? { loaded: true } : {}),
+          ...(entry.parallelSlots ? { parallelSlots: entry.parallelSlots } : {}),
         });
       }
     }
@@ -1578,6 +1877,133 @@ export function createTranslatorService({
       via: "server",
       diagnostics,
       capabilities: { lmStudioDownload },
+    };
+  }
+
+  // Probe explicit parallel-slot metadata from LM Studio or llama.cpp without guessing
+  // (LM Studio·llama.cpp 서버의 명시적 슬롯 메타데이터만 감지하고 미제공 시 추측하지 않음).
+  async function detectLocalServerSlots(rawReq = {}) {
+    const endpointUrl =
+      typeof rawReq?.endpointUrl === "string" ? rawReq.endpointUrl.trim() : "";
+    const model = typeof rawReq?.model === "string" ? rawReq.model.trim() : "";
+    if (!endpointUrl) {
+      return {
+        slots: null,
+        source: "none",
+        engine: "",
+        loadedModel: "",
+        reason: "none",
+        via: "server",
+      };
+    }
+
+    let origin;
+    try {
+      origin = resolveServerOriginUrl(endpointUrl);
+    } catch {
+      return {
+        slots: null,
+        source: "none",
+        engine: "",
+        loadedModel: "",
+        reason: "invalid-url",
+        via: "server",
+      };
+    }
+
+    if (isOllamaEndpointUrl(endpointUrl)) {
+      return {
+        slots: null,
+        source: "unsupported",
+        engine: "Ollama",
+        loadedModel: "",
+        reason: "ollama-no-slot-api",
+        via: "server",
+      };
+    }
+
+    const fetchSlotJson = async (targetUrl, label) => {
+      try {
+        const res = await fetchImpl(targetUrl, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(1200),
+        });
+        if (!res.ok) return { ok: false, status: res.status, data: null };
+        const data = await parseJsonResponse(res, label);
+        return { ok: true, status: res.status, data };
+      } catch {
+        return { ok: false, status: 0, data: null };
+      }
+    };
+
+    const lms = await fetchSlotJson(`${origin}/api/v1/models`, "LM Studio slots");
+    if (
+      lms.ok &&
+      lms.data &&
+      typeof lms.data === "object" &&
+      Array.isArray(lms.data.models)
+    ) {
+      const info = extractLmStudioParallelSlots(lms.data, model);
+      if (info.slots !== null) {
+        return {
+          slots: info.slots,
+          source: "lmstudio-v1",
+          engine: "LM Studio",
+          loadedModel: info.loadedModel,
+          reason: "detected",
+          via: "server",
+        };
+      }
+      return {
+        slots: null,
+        source: "lmstudio-v1",
+        engine: "LM Studio",
+        loadedModel: info.loadedModel,
+        reason:
+          info.loadedCount === 0 ? "model-not-loaded" : "target-model-not-loaded",
+        via: "server",
+      };
+    }
+
+    const propsRes = await fetchSlotJson(`${origin}/props`, "llama.cpp props");
+    if (propsRes.ok && propsRes.data) {
+      const slots = extractLlamaCppSlotsFromProps(propsRes.data);
+      if (slots !== null) {
+        return {
+          slots,
+          source: "llamacpp-props",
+          engine: "llama.cpp",
+          loadedModel: "",
+          reason: "detected",
+          via: "server",
+        };
+      }
+    }
+
+    const slotsRes = await fetchSlotJson(`${origin}/slots`, "llama.cpp slots");
+    if (slotsRes.ok && slotsRes.data) {
+      const slots = extractLlamaCppSlotsFromSlotsList(slotsRes.data);
+      if (slots !== null) {
+        return {
+          slots,
+          source: "llamacpp-slots",
+          engine: "llama.cpp",
+          loadedModel: "",
+          reason: "detected",
+          via: "server",
+        };
+      }
+    }
+
+    return {
+      slots: null,
+      source: "unsupported",
+      engine: "",
+      loadedModel: "",
+      reason: "server-not-reported",
+      via: "server",
     };
   }
 
@@ -1831,6 +2257,7 @@ export function createTranslatorService({
     translate,
     clearCache,
     detectLocalModels,
+    detectLocalServerSlots,
     pullOllamaModel,
     deleteOllamaModel,
     downloadLmStudioModel,
@@ -1850,6 +2277,9 @@ export function activate(t3x) {
   t3x.handle("translate", (req) => service.translate(req));
   t3x.handle("clearCache", () => service.clearCache());
   t3x.handle("detectLocalModels", (req) => service.detectLocalModels(req));
+  t3x.handle("detectLocalServerSlots", (req) =>
+    service.detectLocalServerSlots(req),
+  );
   t3x.handle("pullOllamaModel", (req) => service.pullOllamaModel(req));
   t3x.handle("deleteOllamaModel", (req) => service.deleteOllamaModel(req));
   t3x.handle("downloadLmStudioModel", (req) =>

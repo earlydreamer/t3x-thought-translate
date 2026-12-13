@@ -573,3 +573,73 @@ function formatRecommendedOllamaDescription(
     backendUnavailable,
   });
 }
+
+function formatLocalSlotDescription(slotInfo, settings) {
+  if (settings?.localLlmConcurrencyMode === "manual") {
+    const n = clampLocalLlmConcurrency(settings.localLlmConcurrency);
+    const detectedNote =
+      slotInfo?.slots >= 1
+        ? uiLabel(
+            ` (서버 감지 슬롯: ${slotInfo.slots}개)`,
+            ` (server reported: ${slotInfo.slots} slots)`,
+            settings,
+          )
+        : "";
+    return uiLabel(
+      `수동 설정 · 로컬 LLM 동시 요청 수를 ${n}개(직렬은 1)로 직접 지정했습니다. 단일 긴 버블과 여러 버블을 최대 ${n}개까지 병렬 번역합니다.${detectedNote}`,
+      `Manual mode · Concurrency fixed to ${n} (1 = serial). Translates long bubbles and multiple bubbles in parallel up to ${n} slots.${detectedNote}`,
+      settings,
+    );
+  }
+
+  if (slotInfo?.loading) {
+    return uiLabel(
+      "서버의 활성 슬롯 수를 확인하는 중…",
+      "Checking active server slots…",
+      settings,
+    );
+  }
+
+  if (slotInfo?.slots >= 1) {
+    const engineName = slotInfo.engine || "Local LLM";
+    const modelNote = slotInfo.loadedModel ? ` (${slotInfo.loadedModel})` : "";
+    return uiLabel(
+      `자동 연동 중 · ${engineName} 활성 슬롯 ${slotInfo.slots}개 감지${modelNote}. 단일 긴 버블과 여러 버블을 최대 ${slotInfo.slots}개까지 병렬 번역합니다.`,
+      `Auto-synced · Detected ${slotInfo.slots} active slots on ${engineName}${modelNote}. Translates long bubbles and multiple bubbles in parallel up to ${slotInfo.slots}.`,
+      settings,
+    );
+  }
+
+  if (
+    slotInfo?.reason === "model-not-loaded" ||
+    slotInfo?.reason === "target-model-not-loaded"
+  ) {
+    return uiLabel(
+      "자동 모드 · LM Studio에 선택 모델이 아직 로드되지 않아 슬롯 수를 확인할 수 없습니다. 임의 추정 없이 기본 직렬로 동작하며, 첫 번역으로 모델이 로드되면 활성 슬롯을 자동으로 다시 읽어 연동합니다.",
+      "Auto mode · Selected model is not loaded in LM Studio yet, so slots cannot be read. Running conservatively in serial without guessing; active slots will auto-sync after the first translation loads the model.",
+      settings,
+    );
+  }
+
+  if (slotInfo?.reason === "ollama-no-slot-api") {
+    return uiLabel(
+      "자동 모드 · Ollama는 활성 슬롯 수 조회 API를 제공하지 않아 임의 변경 없이 기본 직렬로 유지합니다. OLLAMA_NUM_PARALLEL을 높여 실행했다면 토글을 꺼 수동으로 슬롯 수를 지정하세요.",
+      "Auto mode · Ollama does not expose active slot counts via API, so translation stays serial without guessing. Turn off auto-sync to set slots manually if you raised OLLAMA_NUM_PARALLEL.",
+      settings,
+    );
+  }
+
+  if (slotInfo?.reason === "none" || !settings?.endpointUrl) {
+    return uiLabel(
+      "자동 모드 · 엔드포인트 URL을 설정하면 서버 활성 슬롯을 읽어 연동합니다.",
+      "Auto mode · Set an Endpoint URL above to read and sync active server slots.",
+      settings,
+    );
+  }
+
+  return uiLabel(
+    "자동 모드 · 이 서버가 활성 슬롯 수를 보고하지 않아 임의 변경 없이 기본 직렬로 유지합니다. 서버가 병렬 슬롯을 지원한다면 토글을 꺼 수동으로 지정하세요.",
+    "Auto mode · Server does not report active slot count, so translation stays serial without guessing. Turn off auto-sync to set slots manually if supported.",
+    settings,
+  );
+}

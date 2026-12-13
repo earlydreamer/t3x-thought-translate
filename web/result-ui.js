@@ -330,6 +330,15 @@ async function executeBubbleStreamStep({
     state.targetLang = settings.targetLang;
     state.showingTranslation = true;
     state.error = null;
+    if (recordSnapshots && partial.committedSource && partial.committedText) {
+      recordStreamSnapshot(
+        partial.committedSource,
+        partial.committedText,
+        settings,
+        partial.usedEngine,
+        partial.usedFallback,
+      );
+    }
     syncRender(getLatestSettings());
   });
 

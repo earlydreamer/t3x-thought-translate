@@ -41,6 +41,7 @@ T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없�
 - **엔진 미감지 시 Ollama 설치 안내 & 추천 모델 미리보기**: `로컬 / 사설 LLM`을 선택했을 때 실행 중인 로컬 엔진이 없으면, OS에 맞는 설치 명령(`winget install Ollama.Ollama`, `brew install ollama`, `curl -fsSL https://ollama.com/install.sh | sh`) 복사와 공식 다운로드 페이지 링크를 표시하며 추천 경량 모델의 CLI 설치 명령(`ollama pull` / `lms get`)도 함께 안내합니다. (참고: 브라우저 직접 연결 모드에서 LM Studio 모델이 안 보이면 Developer 탭의 **Local Server 실행 + Enable CORS**를 켜 주세요.)
 - **추천 경량 번역 모델 원클릭 내려받기 (Ollama · LM Studio 0.4+)**: 로컬 Ollama 또는 LM Studio가 감지되면 모델이 0개이더라도 설정 화면에 `추천 경량 번역 모델`(`PLaMo 3 Translate 0.8B` Q4 `547 MB` / Q3 `464 MB` · `Hy-MT3 1.8B` Q4 `1.29 GB`)이 표시되어 바로 내려받아 적용할 수 있습니다(구버전 LM Studio는 `lms get` 복사 안내, Ollama는 삭제 포함). LM Studio `/api/v1/models` 조회 시 임베딩 모델은 목록에서 자동으로 제외합니다.
 - **전용 번역 프롬프트 자동 매칭**: `PLaMo 3 Translate` 또는 `Hy-MT3` 계열 모델을 선택하면 일반 LLM 프롬프트 대신 각 모델의 공식 번역 프롬프트(Ollama의 경우 `Hy-MT3` raw 템플릿 `/api/generate` 경로 포함)를 자동으로 적용합니다.
+- **동시 번역 슬롯 자동 연동 · 수동 조절**: LM Studio 0.4+(로드된 인스턴스의 `parallel` 설정)나 llama.cpp 서버가 활성 슬롯 수를 보고하면 `자동 (서버 연동)` 모드에서 해당 슬롯 수만큼 단일 긴 버블·실시간 스트리밍·대기 버블을 병렬 번역합니다. Ollama처럼 서버가 슬롯 수를 제공하지 않는 경우에는 임의로 추정하지 않고 기본 직렬로 유지하며, 서버 병렬 처리를 직접 늘린 경우 설정의 토글을 `수동`으로 바꿔 1~16 슬롯을 직접 지정할 수 있습니다.
 
 별도의 개발자 서버로 데이터를 수집하지 않습니다. MyMemory나 외부 LLM 서버를 선택한 경우에만 해당 서비스로 번역할 텍스트가 전송됩니다.
 

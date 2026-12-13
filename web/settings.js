@@ -9,6 +9,7 @@ function Settings({ ui }) {
   const pullAbortRef = React.useRef(null);
   const installingRef = React.useRef(false);
   const scanSeqRef = React.useRef(0);
+  const slotProbeSeqRef = React.useRef(0);
   const userPickedRecRef = React.useRef(false);
   React.useEffect(() => {
     mountedRef.current = true;
@@ -66,6 +67,14 @@ function Settings({ ui }) {
     capabilities: { lmStudioDownload: false },
     scanned: false,
   });
+  const [slotInfo, setSlotInfo] = React.useState({
+    loading: false,
+    slots: null,
+    source: "none",
+    engine: "",
+    loadedModel: "",
+    reason: "none",
+  });
 
   const updateSettings = (patch) => {
     const latest = normalizeSettings(
@@ -81,6 +90,51 @@ function Settings({ ui }) {
       setSelectedRecId(def.id);
     }
   }, [settings.targetLang]);
+
+  const runLocalSlotProbe = React.useCallback(async (endpointUrl, model) => {
+    const seq = ++slotProbeSeqRef.current;
+    const trimmedUrl =
+      typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+    const trimmedModel = typeof model === "string" ? model.trim() : "";
+    if (!trimmedUrl) {
+      setSlotInfo({
+        loading: false,
+        slots: null,
+        source: "none",
+        engine: "",
+        loadedModel: "",
+        reason: "none",
+      });
+      return null;
+    }
+    setSlotInfo((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await detectLocalServerSlots(host, trimmedUrl, trimmedModel);
+      if (!mountedRef.current || seq !== slotProbeSeqRef.current) return null;
+      const nextInfo = {
+        loading: false,
+        slots: parsePositiveSlotCount(res?.slots),
+        source: res?.source || "unsupported",
+        engine: res?.engine || "",
+        loadedModel: res?.loadedModel || "",
+        reason: res?.reason || "server-not-reported",
+      };
+      setSlotInfo(nextInfo);
+      translationClient.primeLocalSlotInfo?.(trimmedUrl, trimmedModel, res);
+      return nextInfo;
+    } catch {
+      if (!mountedRef.current || seq !== slotProbeSeqRef.current) return null;
+      setSlotInfo({
+        loading: false,
+        slots: null,
+        source: "unsupported",
+        engine: "",
+        loadedModel: "",
+        reason: "server-not-reported",
+      });
+      return null;
+    }
+  }, []);
 
   const runLocalModelScan = async (customEndpoint = settings.endpointUrl) => {
     const seq = ++scanSeqRef.current;
@@ -101,6 +155,12 @@ function Settings({ ui }) {
             : { lmStudioDownload: false },
         scanned: true,
       });
+      const latest = normalizeSettings(
+        host.storage.get("settings", DEFAULT_SETTINGS),
+      );
+      if (latest.endpointUrl) {
+        runLocalSlotProbe(latest.endpointUrl, latest.model);
+      }
       return res;
     } catch {
       if (!mountedRef.current || seq !== scanSeqRef.current) return null;
@@ -277,6 +337,11 @@ function Settings({ ui }) {
     };
   }, [usesLocalLlm]);
 
+  React.useEffect(() => {
+    if (!usesLocalLlm) return;
+    runLocalSlotProbe(settings.endpointUrl, settings.model);
+  }, [usesLocalLlm, settings.endpointUrl, settings.model]);
+
   const handleClearCache = async () => {
     setClearing(true);
     setCacheMessage("");
@@ -404,6 +469,14 @@ function Settings({ ui }) {
     Boolean(recInstalledEntry) &&
     normalizedEndpoint === recInstalledEntry.endpointUrl &&
     settings.model === recInstalledEntry.model;
+  const slotOptionSet = new Set([1, 2, 3, 4, 6, 8]);
+  slotOptionSet.add(settings.localLlmConcurrency);
+  if (slotInfo.slots >= 1) slotOptionSet.add(slotInfo.slots);
+  const slotOptionValues = [...slotOptionSet]
+    .filter(
+      (n) => n >= MIN_LOCAL_LLM_CONCURRENCY && n <= MAX_LOCAL_LLM_CONCURRENCY,
+    )
+    .sort((a, b) => a - b);
 
   const copyCommandWithNotice = async (cmd, setNotice) => {
     try {
@@ -1405,6 +1478,80 @@ function Settings({ ui }) {
               placeholder: "qwen2.5:7b",
               onChange: (e) => updateSettings({ model: e.target.value }),
             }),
+          })
+        : null,
+      usesLocalLlm
+        ? h(ui.Row, {
+            title: uiLabel("동시 번역 슬롯", "Concurrent translation slots", settings),
+            description: formatLocalSlotDescription(slotInfo, settings),
+            control: h(
+              "div",
+              { className: "flex flex-wrap items-center gap-2" },
+              h(ui.Switch, {
+                checked: settings.localLlmConcurrencyMode === "auto",
+                onCheckedChange: (checked) =>
+                  updateSettings({
+                    localLlmConcurrencyMode: checked ? "auto" : "manual",
+                  }),
+                "aria-label": uiLabel(
+                  "서버 슬롯 자동 연동",
+                  "Auto-sync server slots",
+                  settings,
+                ),
+              }),
+              h(
+                "span",
+                { className: "text-xs text-muted-foreground" },
+                settings.localLlmConcurrencyMode === "auto"
+                  ? uiLabel("자동 (서버 연동)", "Auto (server sync)", settings)
+                  : uiLabel("수동", "Manual", settings),
+              ),
+              settings.localLlmConcurrencyMode === "manual"
+                ? h(
+                    ui.Select,
+                    {
+                      value: String(settings.localLlmConcurrency),
+                      onValueChange: (v) => {
+                        if (v) {
+                          updateSettings({
+                            localLlmConcurrency: clampLocalLlmConcurrency(
+                              Number(v),
+                            ),
+                          });
+                        }
+                      },
+                    },
+                    h(
+                      ui.SelectTrigger,
+                      { size: "sm", className: "w-28" },
+                      h(
+                        ui.SelectValue,
+                        null,
+                        settings.localLlmConcurrency === 1
+                          ? uiLabel("1 (직렬)", "1 (Serial)", settings)
+                          : uiLabel(
+                              `${settings.localLlmConcurrency}개`,
+                              `${settings.localLlmConcurrency} slots`,
+                              settings,
+                            ),
+                      ),
+                    ),
+                    h(
+                      ui.SelectPopup,
+                      { align: "end", alignItemWithTrigger: false },
+                      slotOptionValues.map((n) =>
+                        h(
+                          ui.SelectItem,
+                          { key: String(n), value: String(n) },
+                          n === 1
+                            ? uiLabel("1 (직렬)", "1 (Serial)", settings)
+                            : uiLabel(`${n}개`, `${n} slots`, settings),
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+            ),
           })
         : null,
     ),

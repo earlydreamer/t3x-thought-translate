@@ -28,9 +28,41 @@ const queuedRows = new Set();
 const summaryQueue = [];
 const queuedSummaryRows = new Set();
 let summaryRunning = 0;
+let slotWarmupKey = "";
+let slotWarmupPromise = null;
 
 function getSettings() {
   return normalizeSettings(host.storage.get("settings", DEFAULT_SETTINGS));
+}
+
+function getAutoQueueConcurrency(settings) {
+  const s = normalizeSettings(settings);
+  const info = translationClient.getCachedLocalConcurrency?.(s);
+  if (
+    s.engine === "openai-compatible" &&
+    s.localLlmConcurrencyMode === "auto" &&
+    s.endpointUrl &&
+    info?.detectedSlots == null &&
+    info?.source === "none"
+  ) {
+    const warmupKey = `${s.endpointUrl}|${s.model}`;
+    if (slotWarmupKey !== warmupKey || !slotWarmupPromise) {
+      slotWarmupKey = warmupKey;
+      slotWarmupPromise = Promise.resolve()
+        .then(() => translationClient.resolveLocalConcurrency?.(s))
+        .then(() => {
+          if (!disposed) {
+            drainAutoQueue();
+            drainSummaryQueue();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          slotWarmupPromise = null;
+        });
+    }
+  }
+  return Math.max(1, Number(info?.queueConcurrency) || MAX_AUTO_CONCURRENCY);
 }
 
 function getBubbleState(row) {
@@ -57,6 +89,7 @@ function getBubbleState(row) {
       streamNeedsFollowup: false,
       streamNeedsFlush: false,
       streamTimer: null,
+      parallelFeedTimer: null,
       streamPendingTail: "",
       userStoppedStream: false,
       summarySource: "",
@@ -250,6 +283,10 @@ function stopStreamForBubble(state, { userStopped = false } = {}) {
     clearTimeout(state.streamTimer);
     state.streamTimer = null;
   }
+  if (state.parallelFeedTimer) {
+    clearTimeout(state.parallelFeedTimer);
+    state.parallelFeedTimer = null;
+  }
 }
 
 function scheduleStreamTick(row, delayMs, { flush = false } = {}) {
@@ -258,6 +295,30 @@ function scheduleStreamTick(row, delayMs, { flush = false } = {}) {
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
     if (flush) state.streamNeedsFlush = true;
+    const latestSettings = getSettings();
+    if (
+      state.streamSession?.canAcceptParallel?.(latestSettings) &&
+      !state.parallelFeedTimer
+    ) {
+      state.parallelFeedTimer = setTimeout(() => {
+        state.parallelFeedTimer = null;
+        if (
+          disposed ||
+          !row.isConnected ||
+          !state.streamInflight ||
+          state.userStoppedStream
+        ) {
+          return;
+        }
+        const hdr = getBubbleHeader(row);
+        const wrap = getDetailsWrap(row, hdr);
+        const latestText = extractReasoningText(wrap);
+        if (!latestText) return;
+        state.streamSession.pushInput?.(latestText, getSettings(), {
+          flush: Boolean(state.streamNeedsFlush),
+        });
+      }, STREAM_THROTTLE_MS);
+    }
     return;
   }
   if (state.streamTimer) {
@@ -414,7 +475,11 @@ function attachBubbleButton(row) {
 }
 
 function drainAutoQueue() {
-  while (autoRunning < MAX_AUTO_CONCURRENCY && autoQueue.length > 0 && !disposed) {
+  while (
+    autoRunning < getAutoQueueConcurrency(getSettings()) &&
+    autoQueue.length > 0 &&
+    !disposed
+  ) {
     const row = autoQueue.shift();
     queuedRows.delete(row);
     if (!row || !row.isConnected) continue;
@@ -563,6 +628,7 @@ function getLiveState(btn) {
       inflight: false,
       needsFollowup: false,
       timer: null,
+      parallelFeedTimer: null,
       userDismissed: false,
       autoExpandedOnce: false,
       error: null,
@@ -579,6 +645,10 @@ function cleanupLiveButton(btn) {
   if (state.timer) {
     clearTimeout(state.timer);
     state.timer = null;
+  }
+  if (state.parallelFeedTimer) {
+    clearTimeout(state.parallelFeedTimer);
+    state.parallelFeedTimer = null;
   }
   if (state.box) {
     state.box.remove();
@@ -639,6 +709,26 @@ function scheduleLiveStreamTick(btn, delayMs) {
   const state = getLiveState(btn);
   if (state.inflight) {
     state.needsFollowup = true;
+    const latestSettings = getSettings();
+    if (
+      state.session?.canAcceptParallel?.(latestSettings) &&
+      !state.parallelFeedTimer
+    ) {
+      state.parallelFeedTimer = setTimeout(() => {
+        state.parallelFeedTimer = null;
+        if (
+          disposed ||
+          !btn.isConnected ||
+          !state.inflight ||
+          state.userDismissed
+        ) {
+          return;
+        }
+        const latestText = extractLiveThoughtText(btn);
+        if (!latestText) return;
+        state.session.pushInput?.(latestText, getSettings(), { flush: false });
+      }, STREAM_THROTTLE_MS);
+    }
     return;
   }
   if (state.timer !== null) return;
@@ -759,7 +849,7 @@ function syncCollapsedSummaryRender(row, settings) {
 
 function drainSummaryQueue() {
   while (
-    summaryRunning < MAX_AUTO_CONCURRENCY &&
+    summaryRunning < getAutoQueueConcurrency(getSettings()) &&
     summaryQueue.length > 0 &&
     !disposed
   ) {
@@ -985,6 +1075,7 @@ function getStandaloneState(bodyEl) {
       streamNeedsFollowup: false,
       streamNeedsFlush: false,
       streamTimer: null,
+      parallelFeedTimer: null,
       autoTimer: null,
       lastObservedText: "",
       userStopped: false,
@@ -1024,6 +1115,10 @@ function cleanupStandaloneBody(bodyEl) {
   if (state.streamTimer) {
     clearTimeout(state.streamTimer);
     state.streamTimer = null;
+  }
+  if (state.parallelFeedTimer) {
+    clearTimeout(state.parallelFeedTimer);
+    state.parallelFeedTimer = null;
   }
   if (state.autoTimer) {
     clearTimeout(state.autoTimer);
@@ -1118,6 +1213,28 @@ function scheduleStandaloneStreamTick(bodyEl, delayMs, { flush = false } = {}) {
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
     if (flush) state.streamNeedsFlush = true;
+    const latestSettings = getSettings();
+    if (
+      state.streamSession?.canAcceptParallel?.(latestSettings) &&
+      !state.parallelFeedTimer
+    ) {
+      state.parallelFeedTimer = setTimeout(() => {
+        state.parallelFeedTimer = null;
+        if (
+          disposed ||
+          !bodyEl.isConnected ||
+          !state.streamInflight ||
+          state.userStopped
+        ) {
+          return;
+        }
+        const latestText = extractReasoningText(bodyEl);
+        if (!latestText) return;
+        state.streamSession.pushInput?.(latestText, getSettings(), {
+          flush: Boolean(state.streamNeedsFlush),
+        });
+      }, STREAM_THROTTLE_MS);
+    }
     return;
   }
   if (state.streamTimer !== null) {
@@ -1387,6 +1504,10 @@ function scanReasoningRows() {
         clearTimeout(prevState.streamTimer);
         prevState.streamTimer = null;
       }
+      if (prevState?.parallelFeedTimer) {
+        clearTimeout(prevState.parallelFeedTimer);
+        prevState.parallelFeedTimer = null;
+      }
       knownRows.delete(prevRow);
     }
   }
@@ -1530,6 +1651,8 @@ const offSettings = host.storage.subscribe("settings", () => {
     syncBubbleRender(row, settings);
     syncCollapsedSummaryRender(row, settings);
   }
+  drainAutoQueue();
+  drainSummaryQueue();
   scheduleScan();
 });
 
@@ -1567,6 +1690,10 @@ return () => {
     if (state?.streamTimer) {
       clearTimeout(state.streamTimer);
       state.streamTimer = null;
+    }
+    if (state?.parallelFeedTimer) {
+      clearTimeout(state.parallelFeedTimer);
+      state.parallelFeedTimer = null;
     }
   }
   knownRows.clear();
