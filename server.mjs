@@ -134,18 +134,59 @@ function extractOpenAiDeltaText(chunk) {
   return "";
 }
 
-function parseProbeModels(probe, data) {
-  if (probe.kind === "ollama") {
+function parseProbeModelEntries(probe, data) {
+  const kind = probe?.kind || "openai";
+  if (kind === "ollama") {
     const list = Array.isArray(data?.models) ? data.models : [];
     return list
-      .map((item) => (typeof item?.name === "string" ? item.name.trim() : ""))
-      .filter(Boolean);
+      .map((item) => ({
+        model: typeof item?.name === "string" ? item.name.trim() : "",
+        quantization: "",
+      }))
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v1") {
+    const list = Array.isArray(data?.models) ? data.models : [];
+    return list
+      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .map((item) => ({
+        model: typeof item?.key === "string" ? item.key.trim() : "",
+        quantization:
+          typeof item?.quantization?.name === "string"
+            ? item.quantization.name.trim()
+            : "",
+      }))
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v0") {
+    const list = Array.isArray(data?.data) ? data.data : [];
+    return list
+      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .map((item) => ({
+        model: typeof item?.id === "string" ? item.id.trim() : "",
+        quantization:
+          typeof item?.quantization === "string"
+            ? item.quantization.trim()
+            : "",
+      }))
+      .filter((entry) => Boolean(entry.model));
   }
   const list = Array.isArray(data?.data) ? data.data : [];
   return list
-    .filter((item) => item?.meta?.llamaswap?.type !== "alias")
-    .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
-    .filter(Boolean);
+    .filter(
+      (item) =>
+        item?.meta?.llamaswap?.type !== "alias" &&
+        !/^embed/i.test(String(item?.type ?? "")),
+    )
+    .map((item) => ({
+      model: typeof item?.id === "string" ? item.id.trim() : "",
+      quantization: "",
+    }))
+    .filter((entry) => Boolean(entry.model));
+}
+
+function parseProbeModels(probe, data) {
+  return parseProbeModelEntries(probe, data).map((entry) => entry.model);
 }
 
 function splitLongPiece(piece, maxChars) {
@@ -576,6 +617,8 @@ function looksLikeTargetLang(text, targetLang) {
 
 const LOCAL_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
 const LOCAL_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions";
+const LOCAL_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234";
+const LOCAL_LM_STUDIO_CHAT_URL = "http://127.0.0.1:1234/v1/chat/completions";
 
 const PLAMO3_TARGET_LANGS = Object.freeze([
   "ar", "bn", "de", "en", "es", "fa", "fr", "hi", "id", "it", "ja",
@@ -610,12 +653,16 @@ const LOCAL_LLM_TARGET_ENGLISH_NAMES = Object.freeze({
   ur: "Urdu",
 });
 
-// Allowlist of lightweight local translation models for one-click Ollama pull/delete
-// (로컬 Ollama 원클릭 내려받기·삭제용 경량 번역 모델 허용 목록).
+// Allowlist of lightweight local translation models for one-click Ollama/LM Studio install
+// (로컬 Ollama·LM Studio 원클릭 내려받기용 경량 번역 모델 허용 목록).
 const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "plamo-3-translate-0.8b-q4",
     ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
     family: "plamo3",
     name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
     sizeBytes: 573_126_848,
@@ -628,6 +675,10 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "plamo-3-translate-0.8b-q3",
     ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q3_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q3_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
     family: "plamo3",
     name: "PLaMo 3 Translate 0.8B (Q3_K_M · Ultra-light)",
     sizeBytes: 486_385_856,
@@ -640,6 +691,10 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "hy-mt3-1.8b-q4",
     ollamaModel: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "tencent/Hy-MT3-1.8B-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["hy-mt3-1.8b"]),
     family: "hymt3",
     name: "Hy-MT3 1.8B (Q4_K_M · Apache-2.0)",
     sizeBytes: 1_348_432_160,
@@ -650,6 +705,30 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
     supportedTargets: Object.freeze([...VALID_TARGET_LANGS]),
   }),
 ]);
+const RECOMMENDED_LOCAL_MODELS = RECOMMENDED_OLLAMA_MODELS;
+
+function matchesRecommendedLmStudioModel(spec, modelKey, quantization = "") {
+  if (!spec || !Array.isArray(spec.lmStudioKeyHints)) return false;
+  const key = typeof modelKey === "string" ? modelKey.trim().toLowerCase() : "";
+  if (!key) return false;
+  if (!spec.lmStudioKeyHints.some((hint) => key.includes(hint))) {
+    return false;
+  }
+  const suffixMatch = key.match(/@([a-z0-9_]+)/i);
+  const detectedQuant = String(quantization || suffixMatch?.[1] || "")
+    .trim()
+    .toLowerCase();
+  const expectedQuant = String(spec.lmStudioQuantization || "")
+    .trim()
+    .toLowerCase();
+  if (detectedQuant) {
+    return expectedQuant ? detectedQuant === expectedQuant : false;
+  }
+  const familyCount = RECOMMENDED_LOCAL_MODELS.filter(
+    (m) => m.family === spec.family,
+  ).length;
+  return Boolean(spec.recommended) || familyCount <= 1;
+}
 
 function getRecommendedOllamaModel(idOrModelName) {
   const key = typeof idOrModelName === "string" ? idOrModelName.trim().toLowerCase() : "";
@@ -1265,17 +1344,39 @@ export function createTranslatorService({
     const defaultProbes = [
       {
         engine: "Ollama",
-        probeUrl: "http://127.0.0.1:11434/api/tags",
-        endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        probeUrl: `${LOCAL_OLLAMA_BASE_URL}/api/tags`,
+        endpointUrl: LOCAL_OLLAMA_CHAT_URL,
         kind: "ollama",
       },
       {
         engine: "LM Studio",
-        probeUrl: "http://127.0.0.1:1234/v1/models",
-        endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
-        kind: "openai",
+        probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models`,
+        endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
+        kind: "lmstudio-v1",
+        candidates: [
+          {
+            probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models`,
+            kind: "lmstudio-v1",
+          },
+          {
+            probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v0/models`,
+            kind: "lmstudio-v0",
+          },
+          {
+            probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/v1/models`,
+            kind: "openai",
+          },
+        ],
       },
     ];
+
+    const hasExpectedPayload = (kind, data) => {
+      if (!data || typeof data !== "object") return false;
+      if (kind === "ollama" || kind === "lmstudio-v1") {
+        return Array.isArray(data.models);
+      }
+      return Array.isArray(data.data);
+    };
 
     const probes = [];
     const diagnostics = [];
@@ -1316,17 +1417,46 @@ export function createTranslatorService({
 
     const results = await Promise.all(
       probes.map(async (probe) => {
-        try {
-          const res = await fetchImpl(probe.probeUrl, {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            redirect: "error",
-            signal: AbortSignal.timeout(2500),
-          });
-          if (!res.ok) {
+        const candidates =
+          Array.isArray(probe.candidates) && probe.candidates.length > 0
+            ? probe.candidates
+            : [{ probeUrl: probe.probeUrl, kind: probe.kind }];
+
+        for (let i = 0; i < candidates.length; i += 1) {
+          const cand = candidates[i];
+          const hasNext = i < candidates.length - 1;
+          let res;
+          try {
+            res = await fetchImpl(cand.probeUrl, {
+              method: "GET",
+              headers: { Accept: "application/json" },
+              redirect: "error",
+              signal: AbortSignal.timeout(2500),
+            });
+          } catch (error) {
+            const msg = String(error?.message ?? error);
             diagnostics.push({
               engine: probe.engine,
-              probeUrl: probe.probeUrl,
+              probeUrl: cand.probeUrl,
+              endpointUrl: probe.endpointUrl,
+              custom: Boolean(probe.custom),
+              code: /timeout|aborted/i.test(msg) ? "timeout" : "cors-or-offline",
+              message: msg,
+            });
+            return null;
+          }
+
+          if (!res.ok) {
+            if (
+              res.status !== 403 &&
+              (res.status === 404 || res.status === 405) &&
+              hasNext
+            ) {
+              continue;
+            }
+            diagnostics.push({
+              engine: probe.engine,
+              probeUrl: cand.probeUrl,
               endpointUrl: probe.endpointUrl,
               custom: Boolean(probe.custom),
               code: res.status === 403 ? "http-403" : "http-error",
@@ -1334,6 +1464,7 @@ export function createTranslatorService({
             });
             return null;
           }
+
           let data;
           try {
             data = await parseJsonResponse(res, probe.engine);
@@ -1341,56 +1472,66 @@ export function createTranslatorService({
             if (/exceeded \d+ bytes/i.test(String(jsonErr?.message ?? ""))) {
               throw jsonErr;
             }
+            if (hasNext) {
+              continue;
+            }
             diagnostics.push({
               engine: probe.engine,
-              probeUrl: probe.probeUrl,
+              probeUrl: cand.probeUrl,
               endpointUrl: probe.endpointUrl,
               custom: Boolean(probe.custom),
               code: "non-json",
             });
             return null;
           }
+
+          if (hasNext && !hasExpectedPayload(cand.kind, data)) {
+            continue;
+          }
+
           return {
             engine: probe.engine,
             endpointUrl: probe.endpointUrl,
-            models: parseProbeModels(probe, data),
+            kind: cand.kind,
+            entries: parseProbeModelEntries({ ...probe, kind: cand.kind }, data),
           };
-        } catch (error) {
-          const msg = String(error?.message ?? error);
-          diagnostics.push({
-            engine: probe.engine,
-            probeUrl: probe.probeUrl,
-            endpointUrl: probe.endpointUrl,
-            custom: Boolean(probe.custom),
-            code: /timeout|aborted/i.test(msg) ? "timeout" : "cors-or-offline",
-            message: msg,
-          });
-          return null;
         }
+        return null;
       }),
     );
 
     const detectedEngines = [];
     const models = [];
     const seen = new Set();
+    let lmStudioDownload = false;
 
     for (const item of results) {
       if (!item) continue;
       detectedEngines.push(item.engine);
-      for (const model of item.models) {
-        const key = `${item.endpointUrl}|${model}`;
+      if (item.engine === "LM Studio" && item.kind === "lmstudio-v1") {
+        lmStudioDownload = true;
+      }
+      for (const entry of item.entries) {
+        const key = `${item.endpointUrl}|${entry.model}`;
         if (seen.has(key)) continue;
         seen.add(key);
         models.push({
           engine: item.engine,
           endpointUrl: item.endpointUrl,
-          model,
-          label: `${item.engine} · ${model}`,
+          model: entry.model,
+          label: `${item.engine} · ${entry.model}`,
+          ...(entry.quantization ? { quantization: entry.quantization } : {}),
         });
       }
     }
 
-    return { models, detectedEngines, via: "server", diagnostics };
+    return {
+      models,
+      detectedEngines,
+      via: "server",
+      diagnostics,
+      capabilities: { lmStudioDownload },
+    };
   }
 
   // Security: restrict Ollama pull/delete RPCs to pinned loopback endpoint and allowlisted models
@@ -1476,6 +1617,125 @@ export function createTranslatorService({
     };
   }
 
+  // Security: restrict LM Studio download/status RPCs to pinned loopback endpoint, allowlisted models, and validated jobId
+  // (보안 경계: 루프백 127.0.0.1:1234 고정, 추천 허용 목록 모델 및 jobId 형식 검증).
+  async function downloadLmStudioModel(rawReq = {}) {
+    const spec = getRecommendedOllamaModel(rawReq?.modelId || rawReq?.model);
+    if (!spec) {
+      throw createCodedError(
+        RangeError,
+        "ERR_OLLAMA_UNSUPPORTED_MODEL",
+        "Requested model is not in the recommended translation allowlist.",
+      );
+    }
+    const res = await fetchImpl(`${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+      body: JSON.stringify({
+        model: spec.lmStudioModel,
+        quantization: spec.lmStudioQuantization,
+      }),
+    });
+    if (res.status === 404 || res.status === 405) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+        `LM Studio native download API is unavailable on ${LOCAL_LM_STUDIO_BASE_URL} (HTTP ${res.status}).`,
+        { status: res.status },
+      );
+    }
+    if (!res.ok) {
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `LM Studio download returned HTTP ${res.status} for ${spec.id}`,
+        { status: res.status },
+      );
+    }
+    const data = await parseJsonResponse(res, "LM Studio download API");
+    const dlStatus = typeof data?.status === "string" ? data.status.trim() : "";
+    if (
+      dlStatus === "failed" ||
+      (typeof data?.error === "string" && data.error.trim())
+    ) {
+      const detail =
+        (typeof data?.error === "string" && data.error.trim()) || "download failed";
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download failed for ${spec.id}: ${detail}`,
+      );
+    }
+    if (dlStatus === "already_downloaded" || dlStatus === "completed") {
+      return {
+        ok: true,
+        modelId: spec.id,
+        status: dlStatus,
+        endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
+        jobId: typeof data?.job_id === "string" ? data.job_id : "",
+      };
+    }
+    return {
+      ok: true,
+      modelId: spec.id,
+      jobId: typeof data?.job_id === "string" ? data.job_id : "",
+      status: dlStatus || "downloading",
+      totalSizeBytes: Number(data?.total_size_bytes) || spec.sizeBytes,
+      endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
+    };
+  }
+
+  async function getLmStudioDownloadStatus(rawReq = {}) {
+    const jobId = typeof rawReq?.jobId === "string" ? rawReq.jobId.trim() : "";
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(jobId)) {
+      throw createCodedError(
+        RangeError,
+        "ERR_INVALID_PARAM",
+        "Invalid LM Studio download jobId.",
+      );
+    }
+    const res = await fetchImpl(
+      `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download/status/${encodeURIComponent(jobId)}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (res.status === 404 || res.status === 405) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+        `LM Studio download status API returned HTTP ${res.status} for job ${jobId}.`,
+        { status: res.status },
+      );
+    }
+    if (!res.ok) {
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `LM Studio download status returned HTTP ${res.status} for job ${jobId}`,
+        { status: res.status },
+      );
+    }
+    const data = await parseJsonResponse(res, "LM Studio download status API");
+    const dlStatus = typeof data?.status === "string" ? data.status.trim() : "";
+    return {
+      ok: true,
+      jobId: typeof data?.job_id === "string" ? data.job_id : jobId,
+      status: dlStatus || "downloading",
+      downloadedBytes: Number(data?.downloaded_bytes) || 0,
+      totalSizeBytes: Number(data?.total_size_bytes) || 0,
+      bytesPerSecond: Number(data?.bytes_per_second) || 0,
+      ...(typeof data?.error === "string" && data.error.trim()
+        ? { error: data.error.trim() }
+        : {}),
+    };
+  }
+
   async function status() {
     await ensureLoaded();
     return {
@@ -1504,6 +1764,8 @@ export function createTranslatorService({
     detectLocalModels,
     pullOllamaModel,
     deleteOllamaModel,
+    downloadLmStudioModel,
+    getLmStudioDownloadStatus,
     status,
     dispose,
     flushCacheToDisk,
@@ -1521,6 +1783,12 @@ export function activate(t3x) {
   t3x.handle("detectLocalModels", (req) => service.detectLocalModels(req));
   t3x.handle("pullOllamaModel", (req) => service.pullOllamaModel(req));
   t3x.handle("deleteOllamaModel", (req) => service.deleteOllamaModel(req));
+  t3x.handle("downloadLmStudioModel", (req) =>
+    service.downloadLmStudioModel(req),
+  );
+  t3x.handle("getLmStudioDownloadStatus", (req) =>
+    service.getLmStudioDownloadStatus(req),
+  );
   t3x.handle("status", () => service.status());
 
   return () => {

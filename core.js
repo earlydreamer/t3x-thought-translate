@@ -124,18 +124,59 @@ function extractOpenAiDeltaText(chunk) {
   return "";
 }
 
-function parseProbeModels(probe, data) {
-  if (probe.kind === "ollama") {
+function parseProbeModelEntries(probe, data) {
+  const kind = probe?.kind || "openai";
+  if (kind === "ollama") {
     const list = Array.isArray(data?.models) ? data.models : [];
     return list
-      .map((item) => (typeof item?.name === "string" ? item.name.trim() : ""))
-      .filter(Boolean);
+      .map((item) => ({
+        model: typeof item?.name === "string" ? item.name.trim() : "",
+        quantization: "",
+      }))
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v1") {
+    const list = Array.isArray(data?.models) ? data.models : [];
+    return list
+      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .map((item) => ({
+        model: typeof item?.key === "string" ? item.key.trim() : "",
+        quantization:
+          typeof item?.quantization?.name === "string"
+            ? item.quantization.name.trim()
+            : "",
+      }))
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v0") {
+    const list = Array.isArray(data?.data) ? data.data : [];
+    return list
+      .filter((item) => !/^embed/i.test(String(item?.type ?? "")))
+      .map((item) => ({
+        model: typeof item?.id === "string" ? item.id.trim() : "",
+        quantization:
+          typeof item?.quantization === "string"
+            ? item.quantization.trim()
+            : "",
+      }))
+      .filter((entry) => Boolean(entry.model));
   }
   const list = Array.isArray(data?.data) ? data.data : [];
   return list
-    .filter((item) => item?.meta?.llamaswap?.type !== "alias")
-    .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
-    .filter(Boolean);
+    .filter(
+      (item) =>
+        item?.meta?.llamaswap?.type !== "alias" &&
+        !/^embed/i.test(String(item?.type ?? "")),
+    )
+    .map((item) => ({
+      model: typeof item?.id === "string" ? item.id.trim() : "",
+      quantization: "",
+    }))
+    .filter((entry) => Boolean(entry.model));
+}
+
+function parseProbeModels(probe, data) {
+  return parseProbeModelEntries(probe, data).map((entry) => entry.model);
 }
 
 function splitLongPiece(piece, maxChars) {
@@ -566,6 +607,8 @@ function looksLikeTargetLang(text, targetLang) {
 
 const LOCAL_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
 const LOCAL_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions";
+const LOCAL_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234";
+const LOCAL_LM_STUDIO_CHAT_URL = "http://127.0.0.1:1234/v1/chat/completions";
 
 const PLAMO3_TARGET_LANGS = Object.freeze([
   "ar", "bn", "de", "en", "es", "fa", "fr", "hi", "id", "it", "ja",
@@ -600,12 +643,16 @@ const LOCAL_LLM_TARGET_ENGLISH_NAMES = Object.freeze({
   ur: "Urdu",
 });
 
-// Allowlist of lightweight local translation models for one-click Ollama pull/delete
-// (로컬 Ollama 원클릭 내려받기·삭제용 경량 번역 모델 허용 목록).
+// Allowlist of lightweight local translation models for one-click Ollama/LM Studio install
+// (로컬 Ollama·LM Studio 원클릭 내려받기용 경량 번역 모델 허용 목록).
 const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "plamo-3-translate-0.8b-q4",
     ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
     family: "plamo3",
     name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
     sizeBytes: 573_126_848,
@@ -618,6 +665,10 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "plamo-3-translate-0.8b-q3",
     ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q3_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q3_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
     family: "plamo3",
     name: "PLaMo 3 Translate 0.8B (Q3_K_M · Ultra-light)",
     sizeBytes: 486_385_856,
@@ -630,6 +681,10 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
   Object.freeze({
     id: "hy-mt3-1.8b-q4",
     ollamaModel: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "tencent/Hy-MT3-1.8B-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["hy-mt3-1.8b"]),
     family: "hymt3",
     name: "Hy-MT3 1.8B (Q4_K_M · Apache-2.0)",
     sizeBytes: 1_348_432_160,
@@ -640,6 +695,30 @@ const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
     supportedTargets: Object.freeze([...VALID_TARGET_LANGS]),
   }),
 ]);
+const RECOMMENDED_LOCAL_MODELS = RECOMMENDED_OLLAMA_MODELS;
+
+function matchesRecommendedLmStudioModel(spec, modelKey, quantization = "") {
+  if (!spec || !Array.isArray(spec.lmStudioKeyHints)) return false;
+  const key = typeof modelKey === "string" ? modelKey.trim().toLowerCase() : "";
+  if (!key) return false;
+  if (!spec.lmStudioKeyHints.some((hint) => key.includes(hint))) {
+    return false;
+  }
+  const suffixMatch = key.match(/@([a-z0-9_]+)/i);
+  const detectedQuant = String(quantization || suffixMatch?.[1] || "")
+    .trim()
+    .toLowerCase();
+  const expectedQuant = String(spec.lmStudioQuantization || "")
+    .trim()
+    .toLowerCase();
+  if (detectedQuant) {
+    return expectedQuant ? detectedQuant === expectedQuant : false;
+  }
+  const familyCount = RECOMMENDED_LOCAL_MODELS.filter(
+    (m) => m.family === spec.family,
+  ).length;
+  return Boolean(spec.recommended) || familyCount <= 1;
+}
 
 function getRecommendedOllamaModel(idOrModelName) {
   const key = typeof idOrModelName === "string" ? idOrModelName.trim().toLowerCase() : "";

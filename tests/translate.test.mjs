@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, getRecommendedOllamaModel, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, getRecommendedOllamaModel, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -757,6 +757,8 @@ test("activate registers translate, clearCache, and status RPC handlers for the 
   assert.ok(handlers.has("detectLocalModels"));
   assert.ok(handlers.has("pullOllamaModel"));
   assert.ok(handlers.has("deleteOllamaModel"));
+  assert.ok(handlers.has("downloadLmStudioModel"));
+  assert.ok(handlers.has("getLmStudioDownloadStatus"));
   assert.ok(handlers.has("status"));
 
   const st = await handlers.get("status")();
@@ -785,6 +787,9 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
           JSON.stringify({ models: [{ name: "qwen2.5:7b" }, { name: "gemma3:4b" }] }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
+      }
+      if (u.includes(":1234/api/")) {
+        return new Response("Not Found", { status: 404 });
       }
       if (u.includes(":1234/v1/models")) {
         return new Response(
@@ -835,6 +840,9 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
       const u = String(url);
       if (u.includes(":11434/api/tags")) {
         return new Response("Forbidden", { status: 403 });
+      }
+      if (u.includes(":1234/api/")) {
+        return new Response("Not Found", { status: 404 });
       }
       if (u.includes(":1234/v1/models")) {
         return new Response("<html><body>Not JSON</body></html>", {
@@ -3258,7 +3266,7 @@ test("client pullRecommendedOllamaModel handles direct NDJSON progress, 403 back
   assert.equal(delDirect.deleted, true);
 });
 
-test("Settings UI shows Ollama install guide when no engine detected, recommended models when Ollama detected, and hides both for LM Studio", async () => {
+test("Settings UI shows recommended models across unstarted/0-model/Ollama/LM Studio states and handles direct-mode CORS guidance", async () => {
   const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
   const parts = [];
   for (const rel of manifest.entries.web) {
@@ -3278,7 +3286,7 @@ test("Settings UI shows Ollama install guide when no engine detected, recommende
     Button: "Button",
   };
 
-  async function renderSettingsRows(scanResult) {
+  async function renderSettingsInfo(scanResult, { backendDown = false } = {}) {
     const store = new Map([
       [
         "settings",
@@ -3357,7 +3365,10 @@ test("Settings UI shows Ollama install guide when no engine detected, recommende
       },
       server: {
         call: async (name) => {
-          if (name === "detectLocalModels") return scanResult;
+          if (name === "detectLocalModels") {
+            if (backendDown) throw new Error("t3x: T3 后台还没准备好，稍后再试");
+            return scanResult;
+          }
           throw new Error(`Unexpected RPC ${name}`);
         },
       },
@@ -3365,6 +3376,13 @@ test("Settings UI shows Ollama install guide when no engine detected, recommende
       lang: () => "ko",
       t: (_z, e) => e,
     };
+
+    const prevFetch = globalThis.fetch;
+    if (backendDown) {
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+    }
 
     const cleanup = new Function("host", combined)(testHost);
     try {
@@ -3379,36 +3397,65 @@ test("Settings UI shows Ollama install guide when no engine detected, recommende
         const eff = pendingEffects.shift();
         eff();
       }
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 25));
       const tree = renderOnce();
-      const rowTitles = [];
+      const rows = [];
+      const collectText = (node) => {
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(collectText).join("");
+        if (node && typeof node === "object" && Array.isArray(node.children)) {
+          return node.children.map(collectText).join("");
+        }
+        return "";
+      };
+      const collectButtons = (node, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) collectButtons(item, out);
+          return out;
+        }
+        if (node.type === "Button") {
+          out.push(collectText(node.children));
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) collectButtons(ch, out);
+        }
+        return out;
+      };
       const walk = (node) => {
         if (!node || typeof node !== "object") return;
         if (node.type === "Row" && node.props?.title) {
-          rowTitles.push(node.props.title);
+          rows.push({
+            title: node.props.title,
+            description: String(node.props.description ?? ""),
+            buttons: collectButtons(node.props.control),
+          });
         }
         if (Array.isArray(node.children)) {
           for (const ch of node.children) walk(ch);
         }
       };
       walk(tree);
-      return rowTitles;
+      return rows;
     } finally {
+      globalThis.fetch = prevFetch;
       if (typeof cleanup === "function") cleanup();
     }
   }
 
-  // 1. No engine detected -> shows Ollama install guide, hides recommended models
-  const emptyRows = await renderSettingsRows({
-    models: [],
-    detectedEngines: [],
-    diagnostics: [],
-  });
-  assert.ok(emptyRows.includes("로컬 LLM 엔진 설치 (Ollama)"));
-  assert.equal(emptyRows.includes("추천 경량 번역 모델 (Ollama)"), false);
+  // 1. No engine detected (direct fallback) -> shows Ollama install guide, recommended models preview with CLI copy buttons, and Enable CORS hint
+  const emptyRows = await renderSettingsInfo(null, { backendDown: true });
+  const emptyTitles = emptyRows.map((r) => r.title);
+  assert.ok(emptyTitles.includes("로컬 LLM 엔진 설치 (Ollama)"));
+  const previewRow = emptyRows.find((r) => r.title === "추천 경량 번역 모델");
+  assert.ok(previewRow);
+  assert.ok(previewRow.buttons.includes("Ollama 명령 복사"));
+  assert.ok(previewRow.buttons.includes("LM Studio 명령 복사"));
+  const detectedEmptyRow = emptyRows.find((r) => r.title === "감지된 로컬 모델");
+  assert.ok(detectedEmptyRow.description.includes("Enable CORS"));
 
-  // 2. Ollama detected -> hides install guide, shows recommended models
-  const ollamaRows = await renderSettingsRows({
+  // 2. Ollama detected -> hides install guide, shows recommended models (Ollama)
+  const ollamaRows = await renderSettingsInfo({
     models: [
       {
         engine: "Ollama",
@@ -3420,22 +3467,379 @@ test("Settings UI shows Ollama install guide when no engine detected, recommende
     detectedEngines: ["Ollama"],
     diagnostics: [],
   });
-  assert.equal(ollamaRows.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
-  assert.ok(ollamaRows.includes("추천 경량 번역 모델 (Ollama)"));
+  const ollamaTitles = ollamaRows.map((r) => r.title);
+  assert.equal(ollamaTitles.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  assert.ok(ollamaTitles.includes("추천 경량 번역 모델 (Ollama)"));
 
-  // 3. Only LM Studio detected -> hides both Ollama install guide and Ollama recommended pull UI
-  const lmRows = await renderSettingsRows({
+  // 3. LM Studio 0.4+ detected with 0 models -> hides Ollama install guide, shows clear 0-model scan note + recommended LM Studio download row
+  const lmZeroRows = await renderSettingsInfo({
+    models: [],
+    detectedEngines: ["LM Studio"],
+    diagnostics: [],
+    capabilities: { lmStudioDownload: true },
+  });
+  const lmZeroTitles = lmZeroRows.map((r) => r.title);
+  assert.equal(lmZeroTitles.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  const lmZeroScanRow = lmZeroRows.find((r) => r.title === "감지된 로컬 모델");
+  assert.ok(lmZeroScanRow.description.includes("사용 가능한 모델 0개"));
+  const lmZeroRecRow = lmZeroRows.find((r) => r.title === "추천 경량 번역 모델 (LM Studio)");
+  assert.ok(lmZeroRecRow);
+  assert.ok(lmZeroRecRow.buttons.includes("내려받고 사용"));
+  assert.ok(lmZeroRecRow.buttons.includes("명령 복사"));
+  assert.equal(lmZeroRecRow.buttons.includes("모델 삭제"), false);
+
+  // 4. LM Studio detected with installed recommended model -> offers Use model without Delete button
+  const lmInstalledRows = await renderSettingsInfo({
     models: [
       {
         engine: "LM Studio",
         endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
-        model: "google/gemma-4-e4b",
-        label: "LM Studio · google/gemma-4-e4b",
+        model: "pfnet/plamo-3-translate-0.8b-gguf@q4_k_m",
+        label: "LM Studio · pfnet/plamo-3-translate-0.8b-gguf@q4_k_m",
+        quantization: "Q4_K_M",
       },
     ],
     detectedEngines: ["LM Studio"],
     diagnostics: [],
+    capabilities: { lmStudioDownload: false },
   });
-  assert.equal(lmRows.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
-  assert.equal(lmRows.includes("추천 경량 번역 모델 (Ollama)"), false);
+  const lmRecInstalledRow = lmInstalledRows.find(
+    (r) => r.title === "추천 경량 번역 모델 (LM Studio)",
+  );
+  assert.ok(lmRecInstalledRow);
+  assert.ok(lmRecInstalledRow.buttons.includes("이 모델 사용"));
+  assert.equal(lmRecInstalledRow.buttons.includes("모델 삭제"), false);
+});
+
+test("LM Studio native /api/v1/models excludes embeddings, extracts quantization, and falls back on 404", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const q4Spec = utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q4");
+  const q3Spec = utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q3");
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q4Spec, "plamo-3-translate-0.8b", "Q4_K_M"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "plamo-3-translate-0.8b", "Q4_K_M"),
+    false,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "pfnet/plamo-3-translate-0.8b-gguf@q3_k_m"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q4Spec, "pfnet/plamo-3-translate-0.8b-gguf"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "pfnet/plamo-3-translate-0.8b-gguf"),
+    false,
+  );
+
+  // 1. /api/v1/models filters embedding models, reads quantization.name, and reports lmStudioDownload capability
+  const v1Fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith(":11434/api/tags")) {
+      throw new TypeError("Connection refused");
+    }
+    if (u.endsWith(":1234/api/v1/models")) {
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              type: "llm",
+              key: "plamo-3-translate-0.8b",
+              quantization: { name: "Q4_K_M" },
+            },
+            {
+              type: "embedding",
+              key: "text-embedding-nomic-embed-text-v1.5",
+              quantization: { name: "F16" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const directV1 = await utils.detectLocalModelsDirect("", { fetchImpl: v1Fetch });
+  assert.deepEqual(directV1.detectedEngines, ["LM Studio"]);
+  assert.equal(directV1.capabilities.lmStudioDownload, true);
+  assert.equal(directV1.models.length, 1);
+  assert.equal(directV1.models[0].model, "plamo-3-translate-0.8b");
+  assert.equal(directV1.models[0].quantization, "Q4_K_M");
+
+  const srvV1 = createTranslatorService({ fetchImpl: v1Fetch });
+  try {
+    const resV1 = await srvV1.detectLocalModels();
+    assert.equal(resV1.capabilities.lmStudioDownload, true);
+    assert.equal(resV1.models.length, 1);
+    assert.equal(resV1.models[0].quantization, "Q4_K_M");
+  } finally {
+    await srvV1.dispose();
+  }
+
+  // 2. 404 on /api/v1/models falls back to /api/v0/models and filters embedding entries
+  const v0Fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith(":11434/api/tags")) {
+      throw new TypeError("Connection refused");
+    }
+    if (u.endsWith(":1234/api/v1/models")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.endsWith(":1234/api/v0/models")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "qwen3-4b", type: "llm", quantization: "Q4_K_M" },
+            { id: "text-embedding-nomic", type: "embeddings", quantization: "F16" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const directV0 = await utils.detectLocalModelsDirect("", { fetchImpl: v0Fetch });
+  assert.equal(directV0.capabilities.lmStudioDownload, false);
+  assert.deepEqual(
+    directV0.models.map((m) => [m.model, m.quantization]),
+    [["qwen3-4b", "Q4_K_M"]],
+  );
+});
+
+test("server downloadLmStudioModel and getLmStudioDownloadStatus validate allowlist, jobId, and states", async () => {
+  const requests = [];
+  let dlBehavior = "job";
+  let statusBehavior = "completed";
+
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      requests.push({ url: u, method: init.method, redirect: init.redirect, body: init.body });
+      if (u === "http://127.0.0.1:1234/api/v1/models/download") {
+        if (dlBehavior === "unsupported") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (dlBehavior === "already") {
+          return new Response(JSON.stringify({ status: "already_downloaded" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job_123_abc",
+            status: "downloading",
+            total_size_bytes: 573126848,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u === "http://127.0.0.1:1234/api/v1/models/download/status/job_123_abc") {
+        if (statusBehavior === "failed") {
+          return new Response(
+            JSON.stringify({ job_id: "job_123_abc", status: "failed", error: "disk full" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job_123_abc",
+            status: "completed",
+            downloaded_bytes: 573126848,
+            total_size_bytes: 573126848,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => service.downloadLmStudioModel({ modelId: "not-in-allowlist" }),
+      (err) => err instanceof RangeError && err.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+    await assert.rejects(
+      () => service.getLmStudioDownloadStatus({ jobId: "../evil" }),
+      (err) => err instanceof RangeError && err.code === "ERR_INVALID_PARAM",
+    );
+
+    const jobRes = await service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(jobRes.ok, true);
+    assert.equal(jobRes.jobId, "job_123_abc");
+    assert.equal(jobRes.status, "downloading");
+    assert.equal(requests[0].redirect, "error");
+    assert.deepEqual(JSON.parse(requests[0].body), {
+      model: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+      quantization: "Q4_K_M",
+    });
+
+    const stRes = await service.getLmStudioDownloadStatus({ jobId: "job_123_abc" });
+    assert.equal(stRes.ok, true);
+    assert.equal(stRes.status, "completed");
+    assert.equal(stRes.downloadedBytes, 573126848);
+
+    dlBehavior = "already";
+    const alreadyRes = await service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(alreadyRes.status, "already_downloaded");
+
+    dlBehavior = "unsupported";
+    await assert.rejects(
+      () => service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" }),
+      (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+    );
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("client downloadRecommendedLmStudioModel supports direct polling, CORS RPC fallback, abort, failure, and 404 unsupported", async () => {
+  const rpcCalls = [];
+  let rpcPollCount = 0;
+  const { host } = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      rpcCalls.push({ name, payload });
+      if (name === "downloadLmStudioModel") {
+        return {
+          ok: true,
+          modelId: payload.modelId,
+          jobId: "job_rpc_1",
+          status: "downloading",
+          totalSizeBytes: 1000,
+          endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        };
+      }
+      if (name === "getLmStudioDownloadStatus") {
+        rpcPollCount += 1;
+        return {
+          ok: true,
+          jobId: payload.jobId,
+          status: rpcPollCount === 1 ? "downloading" : "completed",
+          downloadedBytes: rpcPollCount === 1 ? 500 : 1000,
+          totalSizeBytes: 1000,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${name}`);
+    },
+  });
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. Direct polling with progress updates
+  let directPolls = 0;
+  const directEvents = [];
+  const directRes = await utils.downloadRecommendedLmStudioModel(
+    host,
+    "plamo-3-translate-0.8b-q4",
+    {
+      pollIntervalMs: 0,
+      onProgress: (p) => directEvents.push(p.percent),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "http://127.0.0.1:1234/api/v1/models/download") {
+          return new Response(
+            JSON.stringify({ job_id: "job_direct_1", status: "downloading", total_size_bytes: 1000 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u === "http://127.0.0.1:1234/api/v1/models/download/status/job_direct_1") {
+          directPolls += 1;
+          return new Response(
+            JSON.stringify({
+              job_id: "job_direct_1",
+              status: directPolls === 1 ? "downloading" : "completed",
+              downloaded_bytes: directPolls === 1 ? 400 : 1000,
+              total_size_bytes: 1000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+    },
+  );
+  assert.equal(directRes.via, "direct");
+  assert.equal(directRes.status, "completed");
+  assert.deepEqual(directEvents, [0, 40, 100]);
+
+  // 2. Direct CORS/network failure falls back to backend RPC polling
+  const rpcEvents = [];
+  const rpcRes = await utils.downloadRecommendedLmStudioModel(
+    host,
+    "hy-mt3-1.8b-q4",
+    {
+      pollIntervalMs: 0,
+      onProgress: (p) => rpcEvents.push([p.via, p.percent]),
+      fetchImpl: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    },
+  );
+  assert.equal(rpcRes.via, "server");
+  assert.equal(rpcRes.status, "completed");
+  assert.deepEqual(rpcEvents, [
+    ["server", 0],
+    ["server", 50],
+    ["server", 100],
+  ]);
+
+  // 3. 404 surfaces ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED without calling backend fallback
+  const callsBefore404 = rpcCalls.length;
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q3", {
+        pollIntervalMs: 0,
+        fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+  );
+  assert.equal(rpcCalls.length, callsBefore404);
+
+  // 4. Failed status surfaces ERR_LMSTUDIO_DOWNLOAD_FAILED
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q3", {
+        pollIntervalMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("/download")) {
+            return new Response(JSON.stringify({ job_id: "job_fail", status: "downloading" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({ job_id: "job_fail", status: "failed", error: "network drop" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+  );
+
+  // 5. AbortController cancels polling cleanly with ERR_LMSTUDIO_ABORTED
+  const controller = new AbortController();
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q4", {
+        pollIntervalMs: 500,
+        signal: controller.signal,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("/download")) {
+            setTimeout(() => controller.abort(), 15);
+            return new Response(JSON.stringify({ job_id: "job_abort", status: "downloading" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          throw new Error("Should abort before polling");
+        },
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_ABORTED",
+  );
 });

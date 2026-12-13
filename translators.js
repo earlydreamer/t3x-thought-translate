@@ -957,17 +957,39 @@ function createTranslationClient(
 const LOCAL_MODEL_PROBES = Object.freeze([
   Object.freeze({
     engine: "Ollama",
-    probeUrl: "http://127.0.0.1:11434/api/tags",
-    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    probeUrl: `${LOCAL_OLLAMA_BASE_URL}/api/tags`,
+    endpointUrl: LOCAL_OLLAMA_CHAT_URL,
     kind: "ollama",
   }),
   Object.freeze({
     engine: "LM Studio",
-    probeUrl: "http://127.0.0.1:1234/v1/models",
-    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
-    kind: "openai",
+    probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models`,
+    endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
+    kind: "lmstudio-v1",
+    candidates: Object.freeze([
+      Object.freeze({
+        probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models`,
+        kind: "lmstudio-v1",
+      }),
+      Object.freeze({
+        probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/api/v0/models`,
+        kind: "lmstudio-v0",
+      }),
+      Object.freeze({
+        probeUrl: `${LOCAL_LM_STUDIO_BASE_URL}/v1/models`,
+        kind: "openai",
+      }),
+    ]),
   }),
 ]);
+
+function hasExpectedProbePayloadClient(kind, data) {
+  if (!data || typeof data !== "object") return false;
+  if (kind === "ollama" || kind === "lmstudio-v1") {
+    return Array.isArray(data.models);
+  }
+  return Array.isArray(data.data);
+}
 
 async function detectLocalModelsDirect(
   customEndpointUrl = "",
@@ -990,6 +1012,7 @@ async function detectLocalModelsDirect(
           message: "fetch API is unavailable",
         },
       ],
+      capabilities: { lmStudioDownload: false },
     };
   }
 
@@ -1032,21 +1055,56 @@ async function detectLocalModelsDirect(
 
   const results = await Promise.all(
     probes.map(async (probe) => {
-      try {
-        const res = await fetchWithTimeout(
-          fetchImpl,
-          probe.probeUrl,
-          {
-            method: "GET",
-            headers: { Accept: "application/json" },
-          },
-          timeoutMs,
-          `${probe.engine} probe timed out`,
-        );
-        if (!res.ok) {
+      const candidates =
+        Array.isArray(probe.candidates) && probe.candidates.length > 0
+          ? probe.candidates
+          : [{ probeUrl: probe.probeUrl, kind: probe.kind }];
+
+      for (let i = 0; i < candidates.length; i += 1) {
+        const cand = candidates[i];
+        const hasNext = i < candidates.length - 1;
+        let res;
+        try {
+          res = await fetchWithTimeout(
+            fetchImpl,
+            cand.probeUrl,
+            {
+              method: "GET",
+              headers: { Accept: "application/json" },
+            },
+            timeoutMs,
+            `${probe.engine} probe timed out`,
+          );
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          let code = "cors-or-offline";
+          if (/timed out/i.test(msg)) {
+            code = "timeout";
+          } else if (isMixedContentUrl(cand.probeUrl, secureContext)) {
+            code = "mixed-content";
+          }
           diagnostics.push({
             engine: probe.engine,
-            probeUrl: probe.probeUrl,
+            probeUrl: cand.probeUrl,
+            endpointUrl: probe.endpointUrl,
+            custom: Boolean(probe.custom),
+            code,
+            message: msg,
+          });
+          return null;
+        }
+
+        if (!res.ok) {
+          if (
+            res.status !== 403 &&
+            (res.status === 404 || res.status === 405) &&
+            hasNext
+          ) {
+            continue;
+          }
+          diagnostics.push({
+            engine: probe.engine,
+            probeUrl: cand.probeUrl,
             endpointUrl: probe.endpointUrl,
             custom: Boolean(probe.custom),
             code: res.status === 403 ? "http-403" : "http-error",
@@ -1054,66 +1112,71 @@ async function detectLocalModelsDirect(
           });
           return null;
         }
+
         let data;
         try {
           data = await res.json();
         } catch {
+          if (hasNext) {
+            continue;
+          }
           diagnostics.push({
             engine: probe.engine,
-            probeUrl: probe.probeUrl,
+            probeUrl: cand.probeUrl,
             endpointUrl: probe.endpointUrl,
             custom: Boolean(probe.custom),
             code: "non-json",
           });
           return null;
         }
+
+        if (hasNext && !hasExpectedProbePayloadClient(cand.kind, data)) {
+          continue;
+        }
+
         return {
           engine: probe.engine,
           endpointUrl: probe.endpointUrl,
-          models: parseProbeModels(probe, data),
+          kind: cand.kind,
+          entries: parseProbeModelEntries({ ...probe, kind: cand.kind }, data),
         };
-      } catch (error) {
-        const msg = String(error?.message ?? error);
-        let code = "cors-or-offline";
-        if (/timed out/i.test(msg)) {
-          code = "timeout";
-        } else if (isMixedContentUrl(probe.probeUrl, secureContext)) {
-          code = "mixed-content";
-        }
-        diagnostics.push({
-          engine: probe.engine,
-          probeUrl: probe.probeUrl,
-          endpointUrl: probe.endpointUrl,
-          custom: Boolean(probe.custom),
-          code,
-          message: msg,
-        });
-        return null;
       }
+      return null;
     }),
   );
 
   const detectedEngines = [];
   const models = [];
   const seen = new Set();
+  let lmStudioDownload = false;
 
   for (const item of results) {
     if (!item) continue;
     detectedEngines.push(item.engine);
-    for (const model of item.models) {
-      const key = `${item.endpointUrl}|${model}`;
+    if (item.engine === "LM Studio" && item.kind === "lmstudio-v1") {
+      lmStudioDownload = true;
+    }
+    for (const entry of item.entries) {
+      const key = `${item.endpointUrl}|${entry.model}`;
       if (seen.has(key)) continue;
       seen.add(key);
       models.push({
         engine: item.engine,
         endpointUrl: item.endpointUrl,
-        model,
-        label: `${item.engine} · ${model}`,
+        model: entry.model,
+        label: `${item.engine} · ${entry.model}`,
+        ...(entry.quantization ? { quantization: entry.quantization } : {}),
       });
     }
   }
 
-  return { models, detectedEngines, via: "direct", diagnostics };
+  return {
+    models,
+    detectedEngines,
+    via: "direct",
+    diagnostics,
+    capabilities: { lmStudioDownload },
+  };
 }
 
 async function detectLocalModels(host, customEndpointUrl = "", options = {}) {
@@ -1136,6 +1199,10 @@ async function detectLocalModels(host, customEndpointUrl = "", options = {}) {
           via: "server",
           backendUnavailable: false,
           diagnostics: Array.isArray(res.diagnostics) ? res.diagnostics : [],
+          capabilities:
+            res.capabilities && typeof res.capabilities === "object"
+              ? { lmStudioDownload: Boolean(res.capabilities.lmStudioDownload) }
+              : { lmStudioDownload: false },
         };
       }
     } catch {
@@ -1483,6 +1550,354 @@ async function deleteRecommendedOllamaModel(
     );
   }
   return { ok: true, deleted: true, modelId: spec.id, model: spec.ollamaModel };
+}
+
+function waitForPollInterval(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      createCodedError(
+        Error,
+        "ERR_LMSTUDIO_ABORTED",
+        "LM Studio model download was cancelled.",
+      ),
+    );
+  }
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        createCodedError(
+          Error,
+          "ERR_LMSTUDIO_ABORTED",
+          "LM Studio model download was cancelled.",
+        ),
+      );
+    };
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+// Download an allowlisted lightweight translation model into local LM Studio 0.4+
+// (LM Studio 0.4+ 네이티브 REST API를 통한 추천 경량 모델 다운로드 — direct 우선, CORS/네트워크 실패 시 백엔드 RPC 폴백).
+async function downloadRecommendedLmStudioModel(
+  host,
+  modelId,
+  {
+    fetchImpl = globalThis.fetch,
+    onProgress = null,
+    signal = null,
+    pollIntervalMs = 800,
+    maxPollMs = 900_000,
+  } = {},
+) {
+  const spec = getRecommendedOllamaModel(modelId);
+  if (!spec) {
+    throw createCodedError(
+      RangeError,
+      "ERR_OLLAMA_UNSUPPORTED_MODEL",
+      "Requested model is not in the recommended translation allowlist.",
+    );
+  }
+  if (signal?.aborted) {
+    throw createCodedError(
+      Error,
+      "ERR_LMSTUDIO_ABORTED",
+      "LM Studio model download was cancelled.",
+    );
+  }
+
+  let via = "";
+  let initial = null;
+  let directFailure = null;
+
+  if (typeof fetchImpl === "function") {
+    try {
+      const res = await fetchImpl(`${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: spec.lmStudioModel,
+          quantization: spec.lmStudioQuantization,
+        }),
+        ...(signal ? { signal } : {}),
+      });
+      if (res.status === 404 || res.status === 405) {
+        throw createCodedError(
+          Error,
+          "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+          `LM Studio native download API is unavailable on ${LOCAL_LM_STUDIO_BASE_URL} (HTTP ${res.status}).`,
+          { status: res.status },
+        );
+      }
+      if (res.status === 403) {
+        directFailure = createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `Local server ${LOCAL_LM_STUDIO_BASE_URL} rejected the browser request (HTTP 403).`,
+          { status: 403 },
+        );
+      } else if (!res.ok) {
+        throw createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `LM Studio download returned HTTP ${res.status} for ${spec.id}`,
+          { status: res.status },
+        );
+      } else {
+        const data = await res.json();
+        const dlStatus =
+          typeof data?.status === "string" ? data.status.trim() : "";
+        if (
+          dlStatus === "failed" ||
+          (typeof data?.error === "string" && data.error.trim())
+        ) {
+          const detail =
+            (typeof data?.error === "string" && data.error.trim()) ||
+            "download failed";
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+            `LM Studio download failed for ${spec.id}: ${detail}`,
+          );
+        }
+        via = "direct";
+        initial = {
+          modelId: spec.id,
+          jobId: typeof data?.job_id === "string" ? data.job_id : "",
+          status: dlStatus || "downloading",
+          totalSizeBytes: Number(data?.total_size_bytes) || spec.sizeBytes,
+          endpointUrl: LOCAL_LM_STUDIO_CHAT_URL,
+        };
+      }
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        err?.name === "AbortError" ||
+        err?.code === "ERR_LMSTUDIO_ABORTED"
+      ) {
+        throw createCodedError(
+          Error,
+          "ERR_LMSTUDIO_ABORTED",
+          "LM Studio model download was cancelled.",
+          { cause: err },
+        );
+      }
+      if (
+        err instanceof TypeError ||
+        /failed to fetch/i.test(String(err?.message ?? ""))
+      ) {
+        directFailure = createCodedError(
+          Error,
+          "ERR_NETWORK_UNREACHABLE",
+          `Could not reach ${LOCAL_LM_STUDIO_BASE_URL} (server offline or blocked by CORS).`,
+          { cause: err },
+        );
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    directFailure = createCodedError(
+      Error,
+      "ERR_FETCH_UNAVAILABLE",
+      "fetch is unavailable for direct LM Studio model download.",
+    );
+  }
+
+  if (!initial) {
+    if (host?.server && typeof host.server.call === "function") {
+      try {
+        initial = await host.server.call("downloadLmStudioModel", {
+          modelId: spec.id,
+        });
+        via = "server";
+      } catch (rpcErr) {
+        if (!isServerUnavailableError(rpcErr)) {
+          throw rpcErr;
+        }
+      }
+    }
+    if (!initial) {
+      throw directFailure;
+    }
+  }
+
+  const initStatus = String(initial.status || "").trim();
+  const emitProgress = (payload) => {
+    if (typeof onProgress === "function") {
+      try {
+        onProgress(payload);
+      } catch {
+        // Ignore UI callback error
+      }
+    }
+  };
+
+  if (initStatus === "already_downloaded" || initStatus === "completed") {
+    emitProgress({
+      status: initStatus,
+      completed: spec.sizeBytes,
+      total: spec.sizeBytes,
+      percent: 100,
+      via,
+    });
+    return {
+      ok: true,
+      modelId: spec.id,
+      status: initStatus,
+      endpointUrl: initial.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
+      jobId: initial.jobId || "",
+      via,
+    };
+  }
+
+  const jobId = String(initial.jobId || "").trim();
+  if (!jobId) {
+    throw createCodedError(
+      Error,
+      "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+      `LM Studio download did not return a jobId for ${spec.id}.`,
+    );
+  }
+
+  const totalFallback = Number(initial.totalSizeBytes) || spec.sizeBytes;
+  emitProgress({
+    status: initStatus || "downloading",
+    completed: 0,
+    total: totalFallback,
+    percent: 0,
+    via,
+  });
+
+  const startMs = Date.now();
+  while (true) {
+    if (signal?.aborted) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_ABORTED",
+        "LM Studio model download was cancelled.",
+      );
+    }
+    if (Date.now() - startMs > maxPollMs) {
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download timed out for ${spec.id}.`,
+      );
+    }
+
+    await waitForPollInterval(pollIntervalMs, signal);
+
+    let statusData;
+    if (via === "direct") {
+      try {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          `${LOCAL_LM_STUDIO_BASE_URL}/api/v1/models/download/status/${encodeURIComponent(jobId)}`,
+          {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            ...(signal ? { signal } : {}),
+          },
+          10_000,
+          "LM Studio download status request timed out.",
+        );
+        if (res.status === 404 || res.status === 405) {
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+            `LM Studio download status API returned HTTP ${res.status} for job ${jobId}.`,
+            { status: res.status },
+          );
+        }
+        if (!res.ok) {
+          throw createCodedError(
+            Error,
+            "ERR_UPSTREAM_HTTP",
+            `LM Studio download status returned HTTP ${res.status} for job ${jobId}`,
+            { status: res.status },
+          );
+        }
+        statusData = await res.json();
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          err?.name === "AbortError" ||
+          err?.code === "ERR_LMSTUDIO_ABORTED"
+        ) {
+          throw createCodedError(
+            Error,
+            "ERR_LMSTUDIO_ABORTED",
+            "LM Studio model download was cancelled.",
+            { cause: err },
+          );
+        }
+        throw err;
+      }
+    } else {
+      statusData = await host.server.call("getLmStudioDownloadStatus", {
+        jobId,
+      });
+    }
+
+    const st = String(statusData?.status || "downloading").trim();
+    const downloaded =
+      Number(statusData?.downloadedBytes ?? statusData?.downloaded_bytes) || 0;
+    const total =
+      Number(statusData?.totalSizeBytes ?? statusData?.total_size_bytes) ||
+      totalFallback ||
+      0;
+    const bytesPerSecond =
+      Number(statusData?.bytesPerSecond ?? statusData?.bytes_per_second) || 0;
+    const percent =
+      st === "completed" || st === "already_downloaded"
+        ? 100
+        : total > 0 && downloaded > 0
+          ? Math.min(100, Math.round((downloaded / total) * 100))
+          : 0;
+
+    emitProgress({
+      status: st,
+      completed: downloaded,
+      total,
+      percent,
+      bytesPerSecond,
+      via,
+    });
+
+    if (st === "completed" || st === "already_downloaded") {
+      return {
+        ok: true,
+        modelId: spec.id,
+        status: st,
+        endpointUrl: initial.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
+        jobId,
+        via,
+      };
+    }
+
+    if (st === "failed") {
+      const detail =
+        (typeof statusData?.error === "string" && statusData.error.trim()) ||
+        "download failed";
+      throw createCodedError(
+        Error,
+        "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+        `LM Studio download failed for ${spec.id}: ${detail}`,
+      );
+    }
+  }
 }
 
 function findStreamCommitBoundary(text) {

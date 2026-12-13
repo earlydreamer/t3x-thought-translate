@@ -163,6 +163,27 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
+  if (error?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED") {
+    return uiLabel(
+      "현재 LM Studio 버전에서는 원클릭 다운로드를 지원하지 않습니다. 터미널에서 `lms get` 명령을 사용하거나 LM Studio 0.4+로 업데이트해 주세요.",
+      "This LM Studio version does not support one-click downloads. Use `lms get` in a terminal or update to LM Studio 0.4+.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED") {
+    return uiLabel(
+      `LM Studio 모델 내려받기에 실패했습니다: ${error?.message || "unknown error"}`,
+      `Failed to download LM Studio model: ${error?.message || "unknown error"}`,
+      settings,
+    );
+  }
+  if (error?.code === "ERR_LMSTUDIO_ABORTED") {
+    return uiLabel(
+      "LM Studio 모델 다운로드가 취소되었습니다.",
+      "LM Studio model download was cancelled.",
+      settings,
+    );
+  }
   if (error?.code === "ERR_TIMEOUT") {
     return uiLabel(
       `번역 요청 시간이 초과되었습니다. (${error?.message || "timeout"})`,
@@ -272,6 +293,23 @@ function formatLocalScanDescription(localScan, settings) {
     return base;
   }
 
+  if (
+    localScan.models.length === 0 &&
+    Array.isArray(localScan.detectedEngines) &&
+    localScan.detectedEngines.length > 0
+  ) {
+    const base = uiLabel(
+      `감지된 엔진: ${localScan.detectedEngines.join(", ")} (사용 가능한 모델 0개). 아래 추천 경량 번역 모델을 내려받거나 서버에 모델을 추가한 뒤 '다시 감지'를 누르세요.`,
+      `Detected: ${localScan.detectedEngines.join(", ")} (0 models available). Download a recommended lightweight translation model below or add one to your server and click Refresh.`,
+      settings,
+    );
+    if (customDiag) {
+      const note = formatSingleDiagnostic(customDiag, settings);
+      return note ? `${base} ${note}` : base;
+    }
+    return base;
+  }
+
   if (customDiag) {
     return formatSingleDiagnostic(customDiag, settings);
   }
@@ -290,8 +328,8 @@ function formatLocalScanDescription(localScan, settings) {
 
   if (localScan.via === "direct" && localScan.backendUnavailable) {
     return uiLabel(
-      "감지된 모델이 없습니다. Ollama나 LM Studio를 실행한 뒤 다시 감지하거나 아래에 직접 입력하세요. (현재 브라우저 직접 연결 모드라 Ollama는 OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*, LM Studio는 CORS 허용, 원격 서버는 HTTPS가 필요합니다.)",
-      "No models detected. Start Ollama or LM Studio and click Refresh, or enter details manually below. (In direct browser mode, Ollama needs OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*, LM Studio needs CORS enabled, and remote servers need HTTPS.)",
+      "감지된 모델이 없습니다. Ollama나 LM Studio 서버를 실행한 뒤 다시 감지하거나 아래에 직접 입력하세요. (현재 브라우저 직접 연결 모드입니다. LM Studio: Developer → Server Settings → Enable CORS 켜기, Ollama: OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* 설정 후 재시작, 또는 T3 Code 재시작이 필요합니다.)",
+      "No models detected. Start Ollama or LM Studio and click Refresh, or enter details manually below. (In direct browser mode: enable LM Studio Developer → Server Settings → Enable CORS, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* for Ollama, or restart T3 Code.)",
       settings,
     );
   }
@@ -363,28 +401,35 @@ function formatBergamotDescription(status, settings, pivotModels = []) {
   );
 }
 
-function formatRecommendedOllamaDescription(
+function formatRecommendedLocalDescription(
   spec,
   pullState,
   installed,
   settings,
-  ollamaCorsBlocked = false,
-  backendUnavailable = false,
+  {
+    mode = "ollama",
+    ollamaCorsBlocked = false,
+    backendUnavailable = false,
+    lmStudioDownloadSupported = true,
+  } = {},
 ) {
-  const modelName = spec?.name || "Ollama Model";
+  const modelName = spec?.name || "Local Translation Model";
   const licenseNote = spec
     ? uiLabel(spec.licenseNoteKo, spec.licenseNoteEn, settings)
     : "";
   const vramNote = uiLabel(
-    "이미 다른 대형 모델을 Ollama에 올려 작업 중이라면 VRAM 여유를 확인하세요.",
-    "If another large model is loaded in Ollama, ensure enough VRAM headroom to avoid model swapping.",
+    "이미 다른 대형 모델을 로컬 서버에 올려 작업 중이라면 메모리/VRAM 여유를 확인하세요.",
+    "If another large model is loaded on your local server, ensure enough memory/VRAM headroom to avoid swapping.",
     settings,
   );
   const sizePart = spec?.sizeBytes ? formatMb(spec.sizeBytes) : "";
   const isTargetPull = pullState?.modelId === spec?.id;
 
   if (pullState?.busy && isTargetPull) {
-    if (pullState.status === "backend-pulling" || pullState.percent === null) {
+    if (
+      mode === "ollama" &&
+      (pullState.status === "backend-pulling" || pullState.percent === null)
+    ) {
       return uiLabel(
         `${modelName}을(를) 로컬 백엔드(Ollama)로 내려받는 중… 완료까지 잠시 기다려 주세요.`,
         `Pulling ${modelName} via local backend (Ollama)… please wait.`,
@@ -395,6 +440,17 @@ function formatRecommendedOllamaDescription(
       pullState.total > 0
         ? ` (${formatMb(pullState.completed)} / ${formatMb(pullState.total)})`
         : "";
+    if (mode === "lmstudio") {
+      const pctPart =
+        pullState.percent !== null && pullState.percent !== undefined
+          ? ` ${pullState.percent}%`
+          : "";
+      return uiLabel(
+        `${modelName}을(를) LM Studio로 내려받는 중…${pctPart}${progressPart}`,
+        `Downloading ${modelName} into LM Studio…${pctPart}${progressPart}`,
+        settings,
+      );
+    }
     return uiLabel(
       `${modelName} 내려받는 중… ${pullState.percent ?? 0}%${progressPart}`,
       `Pulling ${modelName}… ${pullState.percent ?? 0}%${progressPart}`,
@@ -418,6 +474,29 @@ function formatRecommendedOllamaDescription(
     );
   }
 
+  if (mode === "preview") {
+    return uiLabel(
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama나 LM Studio를 실행한 뒤 '다시 감지'를 누르면 여기서 바로 내려받아 사용할 수 있습니다. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) 라이선스: ${licenseNote}`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Start Ollama or LM Studio and click Refresh to download and use it here. (Ollama: \`ollama pull ${spec?.ollamaModel || ""}\` / LM Studio: \`lms get ${spec?.lmStudioCliModel || ""}\`) License: ${licenseNote}`,
+      settings,
+    );
+  }
+
+  if (mode === "lmstudio") {
+    if (!lmStudioDownloadSupported) {
+      return uiLabel(
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. 현재 LM Studio 버전에서는 원클릭 다운로드를 지원하지 않습니다. 터미널에서 \`lms get ${spec?.lmStudioCliModel || ""}\` 를 실행한 뒤 '다시 감지'를 누르세요. 라이선스: ${licenseNote}`,
+        `${modelName}${sizePart ? ` (${sizePart})` : ""}. This LM Studio version does not support one-click downloads. Run \`lms get ${spec?.lmStudioCliModel || ""}\` in a terminal and click Refresh. License: ${licenseNote}`,
+        settings,
+      );
+    }
+    return uiLabel(
+      `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 LM Studio(0.4+)에 자동 다운로드하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})`,
+      `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Download & use to install into LM Studio (0.4+) with its official translation prompt. License: ${licenseNote} (${vramNote})`,
+      settings,
+    );
+  }
+
   if (ollamaCorsBlocked && backendUnavailable) {
     return uiLabel(
       `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama CORS 차단으로 자동 내려받기가 불가합니다. 터미널에서 \`ollama pull ${spec?.ollamaModel || ""}\` 를 실행하거나 OLLAMA_ORIGINS 설정 후 다시 감지하세요.`,
@@ -431,4 +510,19 @@ function formatRecommendedOllamaDescription(
     `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Pull & use to download into local Ollama with its official translation prompt. License: ${licenseNote} (${vramNote})`,
     settings,
   );
+}
+
+function formatRecommendedOllamaDescription(
+  spec,
+  pullState,
+  installed,
+  settings,
+  ollamaCorsBlocked = false,
+  backendUnavailable = false,
+) {
+  return formatRecommendedLocalDescription(spec, pullState, installed, settings, {
+    mode: "ollama",
+    ollamaCorsBlocked,
+    backendUnavailable,
+  });
 }

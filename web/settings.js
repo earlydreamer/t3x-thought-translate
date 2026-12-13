@@ -57,6 +57,7 @@ function Settings({ ui }) {
     diagnostics: [],
     via: "",
     backendUnavailable: false,
+    capabilities: { lmStudioDownload: false },
     scanned: false,
   });
 
@@ -68,7 +69,7 @@ function Settings({ ui }) {
     setLocalScan((prev) => ({ ...prev, loading: true }));
     try {
       const res = await detectLocalModels(host, customEndpoint);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return null;
       setLocalScan({
         loading: false,
         models: res.models || [],
@@ -76,10 +77,15 @@ function Settings({ ui }) {
         diagnostics: res.diagnostics || [],
         via: res.via || "",
         backendUnavailable: Boolean(res.backendUnavailable),
+        capabilities:
+          res.capabilities && typeof res.capabilities === "object"
+            ? { lmStudioDownload: Boolean(res.capabilities.lmStudioDownload) }
+            : { lmStudioDownload: false },
         scanned: true,
       });
+      return res;
     } catch {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return null;
       setLocalScan({
         loading: false,
         models: [],
@@ -87,8 +93,10 @@ function Settings({ ui }) {
         diagnostics: [],
         via: "",
         backendUnavailable: false,
+        capabilities: { lmStudioDownload: false },
         scanned: true,
       });
+      return null;
     }
   };
 
@@ -225,6 +233,10 @@ function Settings({ ui }) {
           diagnostics: res.diagnostics || [],
           via: res.via || "",
           backendUnavailable: Boolean(res.backendUnavailable),
+          capabilities:
+            res.capabilities && typeof res.capabilities === "object"
+              ? { lmStudioDownload: Boolean(res.capabilities.lmStudioDownload) }
+              : { lmStudioDownload: false },
           scanned: true,
         });
       })
@@ -237,6 +249,7 @@ function Settings({ ui }) {
           diagnostics: [],
           via: "",
           backendUnavailable: false,
+          capabilities: { lmStudioDownload: false },
           scanned: true,
         });
       });
@@ -319,22 +332,51 @@ function Settings({ ui }) {
     en: selectedRecSpec.name,
   };
   const ollamaDetected = localScan.detectedEngines.includes("Ollama");
+  const lmStudioDetected = localScan.detectedEngines.includes("LM Studio");
   const ollamaCorsBlocked = localScan.diagnostics.some(
     (d) => d && d.engine === "Ollama" && d.code === "http-403",
   );
+  const lmStudioCorsBlocked = localScan.diagnostics.some(
+    (d) => d && d.engine === "LM Studio" && d.code === "http-403",
+  );
+  const lmStudioDownloadSupported = Boolean(
+    localScan.capabilities?.lmStudioDownload,
+  );
+  const recommendedMode =
+    ollamaDetected || ollamaCorsBlocked
+      ? "ollama"
+      : lmStudioDetected
+        ? "lmstudio"
+        : "preview";
   const showOllamaInstallGuide =
     usesLocalLlm &&
     localScan.scanned &&
     !localScan.loading &&
     localScan.detectedEngines.length === 0 &&
     !ollamaCorsBlocked;
-  const showRecommendedOllama =
-    usesLocalLlm && (ollamaDetected || ollamaCorsBlocked);
-  const recInstalledEntry = localScan.models.find(
+  const showRecommendedLocal =
+    usesLocalLlm &&
+    ((localScan.scanned && !localScan.loading) ||
+      ollamaDetected ||
+      lmStudioDetected ||
+      ollamaCorsBlocked);
+  const recOllamaEntry = localScan.models.find(
     (m) =>
       (m.engine === "Ollama" || m.endpointUrl === LOCAL_OLLAMA_CHAT_URL) &&
       m.model.toLowerCase() === selectedRecSpec.ollamaModel.toLowerCase(),
   );
+  const recLmStudioEntry =
+    !recOllamaEntry &&
+    localScan.models.find(
+      (m) =>
+        (m.engine === "LM Studio" || m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
+        matchesRecommendedLmStudioModel(
+          selectedRecSpec,
+          m.model,
+          m.quantization || "",
+        ),
+    );
+  const recInstalledEntry = recOllamaEntry || recLmStudioEntry || null;
   const recCurrentlyActive =
     Boolean(recInstalledEntry) &&
     normalizedEndpoint === recInstalledEntry.endpointUrl &&
@@ -373,9 +415,13 @@ function Settings({ ui }) {
     }
   };
 
-  const handlePullRecommendedOllama = async () => {
+  const runRecommendedInstall = async ({
+    spec,
+    invoke,
+    abortCode,
+    onCompleted,
+  }) => {
     if (ollamaPullState.busy) return;
-    const spec = selectedRecSpec;
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     pullAbortRef.current = controller;
@@ -391,7 +437,8 @@ function Settings({ ui }) {
       error: "",
     });
     try {
-      const res = await pullRecommendedOllamaModel(host, spec.id, {
+      const res = await invoke({
+        spec,
         signal: controller?.signal || null,
         onProgress: (p) => {
           if (!mountedRef.current) return;
@@ -402,15 +449,11 @@ function Settings({ ui }) {
             completed: p.completed || 0,
             total: p.total || spec.sizeBytes,
             status: p.status || "",
-            viaBackend: p.status === "backend-pulling",
+            viaBackend: p.via === "server" || p.status === "backend-pulling",
           }));
         },
       });
       if (!mountedRef.current) return;
-      updateSettings({
-        endpointUrl: res.endpointUrl || LOCAL_OLLAMA_CHAT_URL,
-        model: res.model || spec.ollamaModel,
-      });
       setOllamaPullState({
         busy: false,
         modelId: "",
@@ -421,10 +464,10 @@ function Settings({ ui }) {
         viaBackend: false,
         error: "",
       });
-      await runLocalModelScan(res.endpointUrl || settings.endpointUrl);
+      await onCompleted(res, spec);
     } catch (error) {
       if (!mountedRef.current) return;
-      if (error?.code === "ERR_OLLAMA_ABORTED") {
+      if (error?.code === abortCode) {
         setOllamaPullState({
           busy: false,
           modelId: "",
@@ -453,6 +496,48 @@ function Settings({ ui }) {
       }
     }
   };
+
+  const handlePullRecommendedOllama = () =>
+    runRecommendedInstall({
+      spec: selectedRecSpec,
+      abortCode: "ERR_OLLAMA_ABORTED",
+      invoke: ({ spec, signal, onProgress }) =>
+        pullRecommendedOllamaModel(host, spec.id, { signal, onProgress }),
+      onCompleted: async (res, spec) => {
+        updateSettings({
+          endpointUrl: res.endpointUrl || LOCAL_OLLAMA_CHAT_URL,
+          model: res.model || spec.ollamaModel,
+        });
+        await runLocalModelScan(res.endpointUrl || settings.endpointUrl);
+      },
+    });
+
+  const handleDownloadRecommendedLmStudio = () =>
+    runRecommendedInstall({
+      spec: selectedRecSpec,
+      abortCode: "ERR_LMSTUDIO_ABORTED",
+      invoke: ({ spec, signal, onProgress }) =>
+        downloadRecommendedLmStudioModel(host, spec.id, { signal, onProgress }),
+      onCompleted: async (res, spec) => {
+        const scanRes = await runLocalModelScan(LOCAL_LM_STUDIO_CHAT_URL);
+        if (!mountedRef.current) return;
+        const hit = (scanRes?.models || []).find(
+          (m) =>
+            (m.engine === "LM Studio" ||
+              m.endpointUrl === LOCAL_LM_STUDIO_CHAT_URL) &&
+            matchesRecommendedLmStudioModel(
+              spec,
+              m.model,
+              m.quantization || "",
+            ),
+        );
+        updateSettings({
+          endpointUrl:
+            hit?.endpointUrl || res?.endpointUrl || LOCAL_LM_STUDIO_CHAT_URL,
+          model: hit?.model || spec.lmStudioCliModel,
+        });
+      },
+    });
 
   const handleCancelOllamaPull = () => {
     try {
@@ -512,6 +597,179 @@ function Settings({ ui }) {
   const displayLabel =
     DISPLAY_MODES[settings.displayMode] || DISPLAY_MODES.replace;
   const uiLangLabel = UI_LANGS[settings.uiLang] || UI_LANGS.auto;
+
+  const recommendedTitle =
+    recommendedMode === "ollama"
+      ? uiLabel(
+          "추천 경량 번역 모델 (Ollama)",
+          "Recommended Lightweight Models (Ollama)",
+          settings,
+        )
+      : recommendedMode === "lmstudio"
+        ? uiLabel(
+            "추천 경량 번역 모델 (LM Studio)",
+            "Recommended Lightweight Models (LM Studio)",
+            settings,
+          )
+        : uiLabel(
+            "추천 경량 번역 모델",
+            "Recommended Lightweight Models",
+            settings,
+          );
+
+  const renderRecommendedActionButtons = () => {
+    if (recInstalledEntry) {
+      return [
+        h(
+          ui.Button,
+          {
+            key: "use",
+            size: "xs",
+            variant: "outline",
+            disabled: recCurrentlyActive || ollamaPullState.busy,
+            onClick: () =>
+              updateSettings({
+                endpointUrl: recInstalledEntry.endpointUrl,
+                model: recInstalledEntry.model,
+              }),
+          },
+          recCurrentlyActive
+            ? uiLabel("사용 중", "Active", settings)
+            : uiLabel("이 모델 사용", "Use model", settings),
+        ),
+        recInstalledEntry.engine === "Ollama"
+          ? h(
+              ui.Button,
+              {
+                key: "delete",
+                size: "xs",
+                variant: "outline",
+                disabled: ollamaPullState.busy,
+                onClick: handleDeleteRecommendedOllama,
+              },
+              uiLabel("모델 삭제", "Remove model", settings),
+            )
+          : null,
+      ];
+    }
+
+    const isBusyHere =
+      ollamaPullState.busy && ollamaPullState.modelId === selectedRecSpec.id;
+    if (isBusyHere) {
+      return [
+        h(
+          ui.Button,
+          {
+            key: "cancel",
+            size: "xs",
+            variant: "outline",
+            disabled:
+              recommendedMode === "ollama" && ollamaPullState.viaBackend,
+            onClick: handleCancelOllamaPull,
+          },
+          uiLabel("취소", "Cancel", settings),
+        ),
+      ];
+    }
+
+    if (recommendedMode === "ollama") {
+      return [
+        !(ollamaCorsBlocked && localScan.backendUnavailable)
+          ? h(
+              ui.Button,
+              {
+                key: "pull-ollama",
+                size: "xs",
+                variant: "outline",
+                disabled: ollamaPullState.busy,
+                onClick: handlePullRecommendedOllama,
+              },
+              uiLabel("내려받고 사용", "Pull & use", settings),
+            )
+          : null,
+        h(
+          ui.Button,
+          {
+            key: "copy-ollama",
+            size: "xs",
+            variant: "outline",
+            onClick: () =>
+              copyCommandWithNotice(
+                `ollama pull ${selectedRecSpec.ollamaModel}`,
+                setRecCopyNotice,
+              ),
+          },
+          uiLabel("명령 복사", "Copy cmd", settings),
+        ),
+      ];
+    }
+
+    if (recommendedMode === "lmstudio") {
+      const canAutoDownload =
+        lmStudioDownloadSupported &&
+        !(lmStudioCorsBlocked && localScan.backendUnavailable);
+      return [
+        canAutoDownload
+          ? h(
+              ui.Button,
+              {
+                key: "dl-lms",
+                size: "xs",
+                variant: "outline",
+                disabled: ollamaPullState.busy,
+                onClick: handleDownloadRecommendedLmStudio,
+              },
+              uiLabel("내려받고 사용", "Download & use", settings),
+            )
+          : null,
+        h(
+          ui.Button,
+          {
+            key: "copy-lms",
+            size: "xs",
+            variant: "outline",
+            onClick: () =>
+              copyCommandWithNotice(
+                `lms get ${selectedRecSpec.lmStudioCliModel}`,
+                setRecCopyNotice,
+              ),
+          },
+          uiLabel("명령 복사", "Copy cmd", settings),
+        ),
+      ];
+    }
+
+    return [
+      h(
+        ui.Button,
+        {
+          key: "copy-ollama-preview",
+          size: "xs",
+          variant: "outline",
+          onClick: () =>
+            copyCommandWithNotice(
+              `ollama pull ${selectedRecSpec.ollamaModel}`,
+              setRecCopyNotice,
+            ),
+        },
+        uiLabel("Ollama 명령 복사", "Copy Ollama cmd", settings),
+      ),
+      h(
+        ui.Button,
+        {
+          key: "copy-lms-preview",
+          size: "xs",
+          variant: "outline",
+          onClick: () =>
+            copyCommandWithNotice(
+              `lms get ${selectedRecSpec.lmStudioCliModel}`,
+              setRecCopyNotice,
+            ),
+        },
+        uiLabel("LM Studio 명령 복사", "Copy LM Studio cmd", settings),
+      ),
+    ];
+  };
 
   return h(
     React.Fragment,
@@ -994,20 +1252,20 @@ function Settings({ ui }) {
             ),
           })
         : null,
-      showRecommendedOllama
+      showRecommendedLocal
         ? h(ui.Row, {
-            title: uiLabel(
-              "추천 경량 번역 모델 (Ollama)",
-              "Recommended Lightweight Models (Ollama)",
-              settings,
-            ),
-            description: `${formatRecommendedOllamaDescription(
+            title: recommendedTitle,
+            description: `${formatRecommendedLocalDescription(
               selectedRecSpec,
               ollamaPullState,
               Boolean(recInstalledEntry),
               settings,
-              ollamaCorsBlocked,
-              localScan.backendUnavailable,
+              {
+                mode: recommendedMode,
+                ollamaCorsBlocked,
+                backendUnavailable: localScan.backendUnavailable,
+                lmStudioDownloadSupported,
+              },
             )}${recCopyNotice ? ` · ${recCopyNotice}` : ""}`,
             control: h(
               "div",
@@ -1049,74 +1307,7 @@ function Settings({ ui }) {
                   }),
                 ),
               ),
-              recInstalledEntry
-                ? h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: recCurrentlyActive || ollamaPullState.busy,
-                      onClick: () =>
-                        updateSettings({
-                          endpointUrl: recInstalledEntry.endpointUrl,
-                          model: recInstalledEntry.model,
-                        }),
-                    },
-                    recCurrentlyActive
-                      ? uiLabel("사용 중", "Active", settings)
-                      : uiLabel("이 모델 사용", "Use model", settings),
-                  )
-                : null,
-              recInstalledEntry
-                ? h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      disabled: ollamaPullState.busy,
-                      onClick: handleDeleteRecommendedOllama,
-                    },
-                    uiLabel("모델 삭제", "Remove model", settings),
-                  )
-                : ollamaPullState.busy && ollamaPullState.modelId === selectedRecSpec.id
-                  ? h(
-                      ui.Button,
-                      {
-                        size: "xs",
-                        variant: "outline",
-                        disabled: ollamaPullState.viaBackend,
-                        onClick: handleCancelOllamaPull,
-                      },
-                      uiLabel("취소", "Cancel", settings),
-                    )
-                  : !(ollamaCorsBlocked && localScan.backendUnavailable)
-                    ? h(
-                        ui.Button,
-                        {
-                          size: "xs",
-                          variant: "outline",
-                          disabled: ollamaPullState.busy,
-                          onClick: handlePullRecommendedOllama,
-                        },
-                        uiLabel("내려받고 사용", "Pull & use", settings),
-                      )
-                    : null,
-              !recInstalledEntry &&
-                !(ollamaPullState.busy && ollamaPullState.modelId === selectedRecSpec.id)
-                ? h(
-                    ui.Button,
-                    {
-                      size: "xs",
-                      variant: "outline",
-                      onClick: () =>
-                        copyCommandWithNotice(
-                          `ollama pull ${selectedRecSpec.ollamaModel}`,
-                          setRecCopyNotice,
-                        ),
-                    },
-                    uiLabel("명령 복사", "Copy cmd", settings),
-                  )
-                : null,
+              ...renderRecommendedActionButtons(),
             ),
           })
         : null,
