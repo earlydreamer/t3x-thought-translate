@@ -75,8 +75,8 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
     licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
     supportedTargets: PLAMO3_SUPPORTED_TARGETS,
-    nCtx: 2048,
-    maxChunkChars: 1400,
+    nCtx: 6144,
+    maxChunkChars: 900,
   }),
   "plamo-3-translate-0.8b-q2": Object.freeze({
     id: "plamo-3-translate-0.8b-q2",
@@ -92,8 +92,8 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
     licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
     supportedTargets: PLAMO3_SUPPORTED_TARGETS,
-    nCtx: 2048,
-    maxChunkChars: 1400,
+    nCtx: 6144,
+    maxChunkChars: 900,
   }),
   "plamo-3-translate-0.8b-q4": Object.freeze({
     id: "plamo-3-translate-0.8b-q4",
@@ -109,8 +109,8 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
     licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
     supportedTargets: PLAMO3_SUPPORTED_TARGETS,
-    nCtx: 2048,
-    maxChunkChars: 1400,
+    nCtx: 6144,
+    maxChunkChars: 900,
   }),
   "hy-mt3-1.8b-q4": Object.freeze({
     id: "hy-mt3-1.8b-q4",
@@ -126,14 +126,16 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "Apache-2.0 (상업적 이용 포함 자유)",
     licenseNoteEn: "Apache-2.0 (permissive open-source license)",
     supportedTargets: HYMT3_SUPPORTED_TARGETS,
-    nCtx: 2048,
-    maxChunkChars: 1400,
+    nCtx: 4608,
+    maxChunkChars: 750,
   }),
 });
 
 const DEFAULT_WLLAMA_MODEL_ID = "plamo-3-translate-0.8b-q3";
 const VALID_WLLAMA_MODELS = new Set(Object.keys(WLLAMA_MODELS));
 const WLLAMA_MAX_CONCURRENT = 3;
+const WLLAMA_MIN_RETRY_CHUNK_CHARS = 160;
+const WLLAMA_MAX_SPLIT_DEPTH = 4;
 const WLLAMA_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 const WLLAMA_INFERENCE_TIMEOUT_MS = 180_000;
 
@@ -171,8 +173,20 @@ function toWllamaEnglishLangName(targetLang) {
 
 // Build model-specific prompt payload using each model family's official format
 // (모델별 공식 프롬프트 규격 적용 — PLaMo3 시스템 지시문·예약 토큰 이스케이프 / Hy-MT3 raw 채팅 토큰).
-function buildWllamaTranslationRequest(spec, text, targetLang) {
+function buildWllamaTranslationRequest(
+  spec,
+  text,
+  targetLang,
+  { maxConcurrent = WLLAMA_MAX_CONCURRENT } = {},
+) {
   const input = typeof text === "string" ? text : String(text ?? "");
+  const slots = Math.max(1, Number(maxConcurrent) || WLLAMA_MAX_CONCURRENT);
+  const perSlotCtx = Math.floor((Number(spec?.nCtx) || 4096) / slots);
+  const perSlotOutputCap = Math.min(2048, Math.max(256, Math.floor(perSlotCtx * 0.65)));
+  const maxTokens = Math.min(
+    perSlotOutputCap,
+    Math.max(256, Math.ceil(input.length * 1.8)),
+  );
   if (spec.family === "plamo3") {
     // PLaMo 3 chat_template.jinja throws if input contains `<|plamo:` reserved tokens.
     const safeInput = input.replace(/<\|plamo:/g, "<\\|plamo:");
@@ -191,7 +205,7 @@ function buildWllamaTranslationRequest(spec, text, targetLang) {
       ],
       params: {
         temperature: 0,
-        max_tokens: Math.min(2048, Math.max(256, Math.ceil(input.length * 2.2))),
+        max_tokens: maxTokens,
       },
     };
   }
@@ -211,10 +225,33 @@ function buildWllamaTranslationRequest(spec, text, targetLang) {
       top_p: 0.6,
       top_k: 20,
       penalty_repeat: 1.05,
-      max_tokens: Math.min(2048, Math.max(256, Math.ceil(input.length * 2.2))),
+      max_tokens: maxTokens,
       stop: ["<｜hy_place▁holder▁no▁2｜>", "<｜hy_place▁holder▁no▁8｜>"],
     },
   };
+}
+
+function isWllamaContextExceededError(err) {
+  if (err?.code === "ERR_WLLAMA_CONTEXT_EXCEEDED") return true;
+  const msg = String(err?.message ?? err ?? "");
+  return /context size has been exceeded|exceeds the available context size|exceed_context_size|kv cache.*full/i.test(
+    msg,
+  );
+}
+
+function splitWllamaSegmentForRetry(text, minChunkChars = WLLAMA_MIN_RETRY_CHUNK_CHARS) {
+  const str = typeof text === "string" ? text : String(text ?? "");
+  if (str.length <= Math.max(1, minChunkChars)) return null;
+  const targetMax = Math.max(Math.floor(minChunkChars / 2), Math.floor(str.length / 2));
+  const parts = splitTextSegments(str, targetMax);
+  if (parts.length >= 2 && parts.every((p) => p.chunk.length < str.length)) {
+    return parts;
+  }
+  const mid = Math.floor(str.length / 2);
+  return [
+    { chunk: str.slice(0, mid), sepAfter: "" },
+    { chunk: str.slice(mid), sepAfter: "" },
+  ];
 }
 
 function makeWllamaCacheKey(relPath) {
@@ -462,6 +499,7 @@ function createWllamaManager({
   let runtimeBlobUrls = [];
   let activeInstance = null; // { modelId, wllama, lastUsedAt, busyCount, runtimeBackend, lastTokPerSec }
   let switching = false;
+  let exclusiveActive = false;
   const slotWaiters = [];
   const drainWaiters = [];
   let idleTimer = null;
@@ -1091,7 +1129,7 @@ function createWllamaManager({
     if (!activeInstance || idleUnloadMs <= 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (!activeInstance || activeInstance.busyCount > 0 || switching) return;
+      if (!activeInstance || activeInstance.busyCount > 0 || switching || exclusiveActive) return;
       if (nowImpl() - activeInstance.lastUsedAt >= idleUnloadMs) {
         unloadActiveInstance().catch(() => {});
       } else {
@@ -1104,7 +1142,13 @@ function createWllamaManager({
     const id = resolveWllamaModelId(modelId);
     const spec = getWllamaModelSpec(id);
     cancelDownload(id);
-    if (activeInstance && activeInstance.modelId === id && activeInstance.busyCount === 0 && !switching) {
+    if (
+      activeInstance &&
+      activeInstance.modelId === id &&
+      activeInstance.busyCount === 0 &&
+      !switching &&
+      !exclusiveActive
+    ) {
       await unloadActiveInstance();
     }
     const probe = activeInstance?.wllama || (await instantiateWllama());
@@ -1154,11 +1198,12 @@ function createWllamaManager({
 
     const wllama = await instantiateWllama();
     try {
-      await wllama.loadModelFromUrl(spec.url, {
+      const loadParams = {
         n_ctx: spec.nCtx,
         n_parallel: effectiveMaxConcurrent,
         cont_batching: true,
         kv_unified: true,
+        cache_idle_slots: false,
         n_batch: 512,
         useCache: true,
         progressCallback: ({ loaded = 0, total = spec.size } = {}) => {
@@ -1178,7 +1223,11 @@ function createWllamaManager({
             // Ignore UI status callback error
           }
         },
-      });
+      };
+      if (spec.family === "plamo3") {
+        loadParams.swa_full = true;
+      }
+      await wllama.loadModelFromUrl(spec.url, loadParams);
     } catch (err) {
       if (typeof wllama.exit === "function") {
         await wllama.exit().catch(() => {});
@@ -1231,8 +1280,16 @@ function createWllamaManager({
     return activeInstance;
   }
 
-  async function runSingleSegment(inst, spec, segmentText, targetLang, { onDelta = null } = {}) {
-    const req = buildWllamaTranslationRequest(spec, segmentText, targetLang);
+  async function runSingleSegment(
+    inst,
+    spec,
+    segmentText,
+    targetLang,
+    { onDelta = null, maxConcurrent = effectiveMaxConcurrent } = {},
+  ) {
+    const req = buildWllamaTranslationRequest(spec, segmentText, targetLang, {
+      maxConcurrent,
+    });
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     const wantStream = typeof onDelta === "function";
@@ -1369,8 +1426,9 @@ function createWllamaManager({
 
   // Acquire an execution slot for `spec` with up to `effectiveMaxConcurrent` concurrent requests
   // on the same loaded model (continuous batching), while draining and locking during model switches
-  // (동일 모델 최대 3슬롯 연속 배치 병렬 실행 및 모델 전환 시 안전 드레인·락 보장).
-  async function acquireModelSlot(spec, { onStatus = null } = {}) {
+  // or exclusive context-overflow recovery
+  // (동일 모델 최대 3슬롯 연속 배치 병렬 실행, 모델 전환 드레인 및 컨텍스트 초과 시 단독 슬롯 락 보장).
+  async function acquireModelSlot(spec, { onStatus = null, exclusive = false } = {}) {
     while (true) {
       if (disposed) {
         throw createCodedError(
@@ -1382,20 +1440,32 @@ function createWllamaManager({
 
       if (
         !switching &&
+        !exclusiveActive &&
         activeInstance &&
-        activeInstance.modelId === spec.id &&
-        activeInstance.busyCount < effectiveMaxConcurrent
+        activeInstance.modelId === spec.id
       ) {
-        activeInstance.busyCount += 1;
-        activeInstance.lastUsedAt = nowImpl();
-        return activeInstance;
+        if (exclusive) {
+          if (activeInstance.busyCount === 0) {
+            exclusiveActive = true;
+            activeInstance.busyCount = 1;
+            activeInstance.lastUsedAt = nowImpl();
+            return activeInstance;
+          }
+        } else if (activeInstance.busyCount < effectiveMaxConcurrent) {
+          activeInstance.busyCount += 1;
+          activeInstance.lastUsedAt = nowImpl();
+          return activeInstance;
+        }
       }
 
       if (
         switching ||
+        exclusiveActive ||
         (activeInstance &&
           activeInstance.modelId === spec.id &&
-          activeInstance.busyCount >= effectiveMaxConcurrent)
+          (exclusive
+            ? activeInstance.busyCount > 0
+            : activeInstance.busyCount >= effectiveMaxConcurrent))
       ) {
         await new Promise((resolve) => slotWaiters.push(resolve));
         continue;
@@ -1426,7 +1496,10 @@ function createWllamaManager({
     }
   }
 
-  function releaseModelSlot(inst) {
+  function releaseModelSlot(inst, { exclusive = false } = {}) {
+    if (exclusive) {
+      exclusiveActive = false;
+    }
     if (inst) {
       inst.busyCount = Math.max(0, inst.busyCount - 1);
       inst.lastUsedAt = nowImpl();
@@ -1462,7 +1535,58 @@ function createWllamaManager({
       );
     }
 
-    const inst = await acquireModelSlot(spec, { onStatus });
+    const runSoloSplitAndRetry = async (
+      soloInst,
+      piece,
+      { onDelta = null, depth = 0, initialErr = null } = {},
+    ) => {
+      if (depth < WLLAMA_MAX_SPLIT_DEPTH) {
+        const subParts = splitWllamaSegmentForRetry(piece);
+        if (subParts && subParts.length >= 2) {
+          const subOut = [];
+          let localCommitted = "";
+          for (const sub of subParts) {
+            if (!sub.chunk.trim()) {
+              const rawSub = sub.chunk + sub.sepAfter;
+              subOut.push(rawSub);
+              localCommitted += rawSub;
+              continue;
+            }
+            const subOnDelta =
+              typeof onDelta === "function"
+                ? (partialSub) => onDelta(localCommitted + partialSub)
+                : null;
+            let translatedSub;
+            try {
+              translatedSub = await runSingleSegment(soloInst, spec, sub.chunk, targetLang, {
+                onDelta: subOnDelta,
+                maxConcurrent: 1,
+              });
+            } catch (subErr) {
+              if (!isWllamaContextExceededError(subErr)) throw subErr;
+              translatedSub = await runSoloSplitAndRetry(soloInst, sub.chunk, {
+                onDelta: subOnDelta,
+                depth: depth + 1,
+                initialErr: subErr,
+              });
+            }
+            const finalizedSub = translatedSub + sub.sepAfter;
+            subOut.push(finalizedSub);
+            localCommitted += finalizedSub;
+          }
+          return subOut.join("");
+        }
+      }
+      const rootErr = initialErr || new Error("Context size has been exceeded.");
+      throw createCodedError(
+        RangeError,
+        "ERR_WLLAMA_CONTEXT_EXCEEDED",
+        `Offline GGUF context window was exceeded for ${spec.name}: ${String(rootErr?.message ?? rootErr)}`,
+        { cause: rootErr, modelId: spec.id, nCtx: spec.nCtx },
+      );
+    };
+
+    let inst = await acquireModelSlot(spec, { onStatus });
     try {
       const segments = splitTextSegments(sourceText, spec.maxChunkChars);
       const out = [];
@@ -1475,14 +1599,56 @@ function createWllamaManager({
           committedPrefix += rawPiece;
           continue;
         }
-        const translatedSeg = await runSingleSegment(inst, spec, seg.chunk, targetLang, {
-          onDelta:
-            typeof onProgress === "function"
-              ? (partialSeg) => {
-                  onProgress(committedPrefix + partialSeg);
-                }
-              : null,
-        });
+        if (!inst) {
+          inst = await acquireModelSlot(spec, { onStatus });
+        }
+        const segOnDelta =
+          typeof onProgress === "function"
+            ? (partialSeg) => {
+                onProgress(committedPrefix + partialSeg);
+              }
+            : null;
+        let translatedSeg;
+        try {
+          translatedSeg = await runSingleSegment(inst, spec, seg.chunk, targetLang, {
+            onDelta: segOnDelta,
+          });
+        } catch (err) {
+          if (!isWllamaContextExceededError(err)) {
+            throw err;
+          }
+          // Release the shared slot BEFORE waiting for an exclusive slot to prevent deadlocks
+          // when multiple parallel slots hit KV overflow concurrently
+          // (병렬 슬롯 동시 초과 시 데드락 방지를 위해 공유 슬롯을 먼저 반납한 뒤 단독 슬롯 획득).
+          releaseModelSlot(inst);
+          inst = null;
+          const soloInst = await acquireModelSlot(spec, { onStatus, exclusive: true });
+          try {
+            if (seg.chunk.length <= WLLAMA_MIN_RETRY_CHUNK_CHARS) {
+              try {
+                translatedSeg = await runSingleSegment(soloInst, spec, seg.chunk, targetLang, {
+                  onDelta: segOnDelta,
+                  maxConcurrent: 1,
+                });
+              } catch (soloErr) {
+                if (!isWllamaContextExceededError(soloErr)) throw soloErr;
+                translatedSeg = await runSoloSplitAndRetry(soloInst, seg.chunk, {
+                  onDelta: segOnDelta,
+                  depth: 0,
+                  initialErr: soloErr,
+                });
+              }
+            } else {
+              translatedSeg = await runSoloSplitAndRetry(soloInst, seg.chunk, {
+                onDelta: segOnDelta,
+                depth: 0,
+                initialErr: err,
+              });
+            }
+          } finally {
+            releaseModelSlot(soloInst, { exclusive: true });
+          }
+        }
         const finalized = translatedSeg + seg.sepAfter;
         out.push(finalized);
         committedPrefix += finalized;
@@ -1490,12 +1656,15 @@ function createWllamaManager({
 
       return out.join("");
     } finally {
-      releaseModelSlot(inst);
+      if (inst) {
+        releaseModelSlot(inst);
+      }
     }
   }
 
   function dispose() {
     disposed = true;
+    exclusiveActive = false;
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;

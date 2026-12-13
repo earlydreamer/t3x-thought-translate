@@ -113,7 +113,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, wrapWllamaBundleAsIife, isAllowedHfCdnUrl, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, isWllamaContextExceededError, splitWllamaSegmentForRetry, cleanWllamaOutput, wrapWllamaBundleAsIife, isAllowedHfCdnUrl, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -2596,6 +2596,12 @@ test("internal exceptions stay English/coded and presentation formatTranslationE
   assert.match(formatTranslationError(quotaErr, { uiLang: "ko" }), /일일 무료 번역 한도/);
   assert.match(formatTranslationError(quotaErr, { uiLang: "en" }), /daily free quota/i);
 
+  const wllamaCtxErr = Object.assign(new RangeError("Offline GGUF context window was exceeded."), {
+    code: "ERR_WLLAMA_CONTEXT_EXCEEDED",
+  });
+  assert.match(formatTranslationError(wllamaCtxErr, { uiLang: "ko" }), /컨텍스트 한도를 초과/);
+  assert.match(formatTranslationError(wllamaCtxErr, { uiLang: "en" }), /context limit was exceeded/i);
+
   const sourceFiles = [
     ...manifest.entries.web,
     manifest.entries.server,
@@ -2892,8 +2898,13 @@ test("wllama model metadata, settings normalization, language mapping, and promp
     assert.match(spec.sha256, /^[0-9a-f]{64}$/);
     assert.ok(spec.size > 100_000_000);
     assert.ok(spec.url.includes(`/resolve/${spec.commit}/`));
-    assert.equal(spec.nCtx, 2048);
-    assert.equal(spec.maxChunkChars, 1400);
+    if (spec.family === "plamo3") {
+      assert.equal(spec.nCtx, 6144);
+      assert.equal(spec.maxChunkChars, 900);
+    } else {
+      assert.equal(spec.nCtx, 4608);
+      assert.equal(spec.maxChunkChars, 750);
+    }
   }
 
   const normalized = utils.normalizeSettings({
@@ -2922,9 +2933,10 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.equal(utils.isWllamaTargetSupported("hy-mt3-1.8b-q4", "pt"), true);
   assert.equal(utils.isWllamaTargetSupported("hy-mt3-1.8b-q4", "uk"), true);
 
-  // PLaMo 3 prompt escapes reserved <|plamo: tokens
+  // PLaMo 3 prompt escapes reserved <|plamo: tokens and caps max_tokens by per-slot budget
+  const plamoSpec = utils.getWllamaModelSpec("plamo-3-translate-0.8b-q4");
   const plamoReq = utils.buildWllamaTranslationRequest(
-    utils.getWllamaModelSpec("plamo-3-translate-0.8b-q4"),
+    plamoSpec,
     "Inspect <|plamo:tag|> token",
     "zh-TW",
   );
@@ -2932,10 +2944,26 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.equal(plamoReq.messages[0].role, "system");
   assert.ok(plamoReq.messages[0].content.includes("target_lang=zh-hant"));
   assert.equal(plamoReq.messages[1].content.includes("<|plamo:"), false);
+  assert.equal(plamoReq.params.max_tokens, 256);
 
-  // Hy-MT3 prompt uses raw chat tokens with full English target name and stop tokens
+  const plamoMaxReq = utils.buildWllamaTranslationRequest(
+    plamoSpec,
+    "A".repeat(900),
+    "ko",
+  );
+  assert.equal(plamoMaxReq.params.max_tokens, 1331);
+  const plamoSoloReq = utils.buildWllamaTranslationRequest(
+    plamoSpec,
+    "A".repeat(1200),
+    "ko",
+    { maxConcurrent: 1 },
+  );
+  assert.equal(plamoSoloReq.params.max_tokens, 2048);
+
+  // Hy-MT3 prompt uses raw chat tokens with full English target name, stop tokens, and per-slot cap
+  const hymtSpec = utils.getWllamaModelSpec("hy-mt3-1.8b-q4");
   const hymtReq = utils.buildWllamaTranslationRequest(
-    utils.getWllamaModelSpec("hy-mt3-1.8b-q4"),
+    hymtSpec,
     "Hello world",
     "zh-TW",
   );
@@ -2945,7 +2973,14 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.ok(hymtReq.prompt.endsWith("<｜hy_Assistant｜>"));
   assert.equal(hymtReq.params.top_p, 0.6);
   assert.equal(hymtReq.params.penalty_repeat, 1.05);
+  assert.equal(hymtReq.params.max_tokens, 256);
   assert.ok(Array.isArray(hymtReq.params.stop) && hymtReq.params.stop.length >= 2);
+  const hymtMaxReq = utils.buildWllamaTranslationRequest(
+    hymtSpec,
+    "B".repeat(750),
+    "ko",
+  );
+  assert.equal(hymtMaxReq.params.max_tokens, 998);
 
   // CSP safety: wllama.js code must never call new Function() or eval() (violates Electron CSP without 'unsafe-eval')
   const wllamaSrc = (await fs.readFile(path.join(ROOT_DIR, "wllama.js"), "utf8"))
@@ -3131,10 +3166,12 @@ test("wllama manager: streaming, continuous batching, model switching, fail-clos
   assert.ok(statuses.includes("downloading"));
   assert.ok(partials.length >= 2);
   assert.equal(partials[partials.length - 1], "[plamo3] Check server.mjs");
-  assert.equal(lastLoadParams?.n_ctx, 2048);
+  assert.equal(lastLoadParams?.n_ctx, 6144);
   assert.equal(lastLoadParams?.n_parallel, 3);
   assert.equal(lastLoadParams?.cont_batching, true);
   assert.equal(lastLoadParams?.kv_unified, true);
+  assert.equal(lastLoadParams?.cache_idle_slots, false);
+  assert.equal(lastLoadParams?.swa_full, true);
   assert.equal(lastLoadParams?.n_batch, 512);
   assert.equal(lastLoadParams?.useCache, true);
   assert.equal("flash_attn" in (lastLoadParams || {}), false);
@@ -3194,6 +3231,9 @@ test("wllama manager: streaming, continuous batching, model switching, fail-clos
   assert.equal(resHy.translatedText, "[hymt3:ok] translated");
   assert.equal(exitAfterInflight, true);
   assert.equal(mgr.getActiveModelId(), "hy-mt3-1.8b-q4");
+  assert.equal(lastLoadParams?.n_ctx, 4608);
+  assert.equal(lastLoadParams?.cache_idle_slots, false);
+  assert.equal("swa_full" in (lastLoadParams || {}), false);
 
   const stHy = await mgr.getModelStatus("hy-mt3-1.8b-q4", "pt");
   assert.equal(stHy.loaded, true);
@@ -3378,4 +3418,236 @@ test("wllama manager streams resolved signed CDN URL into canonical OPFS cache k
   assert.equal(writtenMeta.etag, "abc123");
   assert.equal(writtenBytes, 4);
   mgrMismatch.dispose();
+});
+
+test("wllama context overflow helpers detect errors and split segments deterministically", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.isWllamaContextExceededError(new Error("Context size has been exceeded.")), true);
+  assert.equal(
+    utils.isWllamaContextExceededError(new Error("request (2400 tokens) exceeds the available context size (2048 tokens)")),
+    true,
+  );
+  assert.equal(utils.isWllamaContextExceededError(Object.assign(new Error("x"), { code: "ERR_WLLAMA_CONTEXT_EXCEEDED" })), true);
+  assert.equal(utils.isWllamaContextExceededError(new Error("Network timeout")), false);
+
+  assert.equal(utils.splitWllamaSegmentForRetry("Short segment", 160), null);
+
+  const twoPara = `${"First sentence with enough length. ".repeat(6).trim()}\n\n${"Second paragraph details. ".repeat(6).trim()}`;
+  const splitPara = utils.splitWllamaSegmentForRetry(twoPara);
+  assert.ok(splitPara && splitPara.length >= 2);
+  assert.equal(splitPara.map((p) => p.chunk + p.sepAfter).join(""), twoPara);
+  assert.ok(splitPara.every((p) => p.chunk.length < twoPara.length));
+
+  const spaceless = "X".repeat(320);
+  const splitHard = utils.splitWllamaSegmentForRetry(spaceless);
+  assert.equal(splitHard.length, 2);
+  assert.equal(splitHard[0].chunk.length, 160);
+  assert.equal(splitHard[1].chunk.length, 160);
+  assert.equal(splitHard.map((p) => p.chunk + p.sepAfter).join(""), spaceless);
+});
+
+test("wllama manager recovers from long-segment Context size exceeded via exclusive slot and recursive split", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const spec = utils.getWllamaModelSpec("plamo-3-translate-0.8b-q3");
+
+  let concurrentInflight = 0;
+  let overflowSeen = false;
+  let observedMaxWhileSplitting = 0;
+  const seenLengths = [];
+  const mockWllama = {
+    cacheManager: {
+      async getNameFromURL(u) {
+        return `hash_${u.split("/").pop()}`;
+      },
+      async list() {
+        return [{
+          name: `hash_${spec.file}`,
+          size: spec.size,
+          metadata: { originalURL: spec.url, originalSize: spec.size },
+        }];
+      },
+      async getSize() {
+        return spec.size;
+      },
+    },
+    isSupportWebGPU() {
+      return true;
+    },
+    async loadModelFromUrl() {},
+    async createChatCompletion({ messages, stream, onData }) {
+      concurrentInflight += 1;
+      const userText = messages[messages.length - 1].content;
+      seenLengths.push(userText.length);
+      try {
+        await new Promise((r) => setTimeout(r, 10));
+        if (userText.length > 350) {
+          overflowSeen = true;
+          throw new Error("Context size has been exceeded.");
+        }
+        if (overflowSeen && userText.includes("sentence")) {
+          observedMaxWhileSplitting = Math.max(observedMaxWhileSplitting, concurrentInflight);
+        }
+        const out = `KO(${userText})`;
+        if (stream && typeof onData === "function") {
+          onData({ choices: [{ delta: { content: out } }] });
+          return;
+        }
+        return { choices: [{ message: { content: out } }], usage: { completion_tokens: 8 } };
+      } finally {
+        concurrentInflight -= 1;
+      }
+    },
+    async exit() {},
+  };
+
+  const mgr = utils.createWllamaManager({
+    importRuntimeImpl: async () => ({ Wllama: function Mock() {} }),
+    createWllamaImpl: () => mockWllama,
+    idleUnloadMs: 0,
+  });
+
+  const longText = `${"[SOLO-PART] Alpha sentence stays clear and concise. ".repeat(5).trim()} ` +
+    `${"Beta sentence tests progressive fallback splitting cleanly. ".repeat(5).trim()}`;
+  assert.ok(longText.length > 450 && longText.length < spec.maxChunkChars);
+
+  const partials = [];
+  const [longRes, sideRes] = await Promise.all([
+    mgr.translate(
+      longText,
+      { engine: "wllama", wllamaModel: spec.id, targetLang: "ko" },
+      { onProgress: (p) => partials.push(p) },
+    ),
+    mgr.translate(
+      "Short parallel bubble continues safely.",
+      { engine: "wllama", wllamaModel: spec.id, targetLang: "ko" },
+    ),
+  ]);
+
+  assert.equal(sideRes, "KO(Short parallel bubble continues safely.)");
+  assert.ok(seenLengths.some((len) => len > 350));
+  assert.ok(seenLengths.some((len) => len <= 350));
+  assert.equal(observedMaxWhileSplitting, 1);
+  assert.equal(longRes.replace(/KO\(/g, "").replace(/\)/g, ""), longText);
+  assert.ok(partials.length >= 2);
+  assert.equal(partials[partials.length - 1], longRes);
+
+  mgr.dispose();
+});
+
+test("wllama manager retries short concurrent KV-contention overflow in solo slot and throws ERR_WLLAMA_CONTEXT_EXCEEDED after split limit", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const spec = utils.getWllamaModelSpec("plamo-3-translate-0.8b-q3");
+
+  let concurrentInflight = 0;
+  let contentionPhaseTriggered = false;
+  let barrierRelease;
+  const bothEntered = new Promise((r) => {
+    barrierRelease = r;
+  });
+  let firstWaveCount = 0;
+  let forceAlwaysOverflow = false;
+  let soloInflightCheck = 0;
+
+  const mockWllama = {
+    cacheManager: {
+      async getNameFromURL(u) {
+        return `hash_${u.split("/").pop()}`;
+      },
+      async list() {
+        return [{
+          name: `hash_${spec.file}`,
+          size: spec.size,
+          metadata: { originalURL: spec.url, originalSize: spec.size },
+        }];
+      },
+      async getSize() {
+        return spec.size;
+      },
+    },
+    isSupportWebGPU() {
+      return true;
+    },
+    async loadModelFromUrl() {},
+    async createChatCompletion({ messages }) {
+      concurrentInflight += 1;
+      try {
+        if (forceAlwaysOverflow) {
+          throw new Error("Context size has been exceeded.");
+        }
+        if (!contentionPhaseTriggered && firstWaveCount < 2) {
+          const myIdx = ++firstWaveCount;
+          if (myIdx === 2) {
+            barrierRelease();
+          }
+          await bothEntered;
+          const peakAtBarrier = concurrentInflight;
+          await new Promise((r) => setTimeout(r, 15));
+          if (peakAtBarrier > 1) {
+            contentionPhaseTriggered = true;
+            throw new Error("Context size has been exceeded.");
+          }
+        } else {
+          soloInflightCheck = Math.max(soloInflightCheck, concurrentInflight);
+        }
+        if (concurrentInflight > 1) {
+          throw new Error("Context size has been exceeded.");
+        }
+        const userText = messages[messages.length - 1].content;
+        return {
+          choices: [{ message: { content: `SOLO:${userText}` } }],
+          usage: { completion_tokens: 5 },
+        };
+      } finally {
+        concurrentInflight -= 1;
+      }
+    },
+    async exit() {},
+  };
+
+  const mgr = utils.createWllamaManager({
+    importRuntimeImpl: async () => ({ Wllama: function Mock() {} }),
+    createWllamaImpl: () => mockWllama,
+    idleUnloadMs: 0,
+  });
+
+  // Warm load so both translate calls hit shared parallel slots together
+  contentionPhaseTriggered = true;
+  await mgr.translate("Warm", { engine: "wllama", wllamaModel: spec.id, targetLang: "ko" });
+  contentionPhaseTriggered = false;
+  soloInflightCheck = 0;
+
+  const [r1, r2] = await Promise.all([
+    mgr.translate("First short text under 160 chars.", {
+      engine: "wllama",
+      wllamaModel: spec.id,
+      targetLang: "ko",
+    }),
+    mgr.translate("Second short text under 160 chars.", {
+      engine: "wllama",
+      wllamaModel: spec.id,
+      targetLang: "ko",
+    }),
+  ]);
+  assert.equal(r1, "SOLO:First short text under 160 chars.");
+  assert.equal(r2, "SOLO:Second short text under 160 chars.");
+  assert.equal(contentionPhaseTriggered, true);
+  assert.equal(soloInflightCheck, 1);
+
+  // Unrecoverable overflow beyond split limit raises ERR_WLLAMA_CONTEXT_EXCEEDED
+  forceAlwaysOverflow = true;
+  await assert.rejects(
+    () =>
+      mgr.translate("Too dense even at minimum chunk size", {
+        engine: "wllama",
+        wllamaModel: spec.id,
+        targetLang: "ko",
+      }),
+    (err) => err?.code === "ERR_WLLAMA_CONTEXT_EXCEEDED",
+  );
+
+  mgr.dispose();
 });

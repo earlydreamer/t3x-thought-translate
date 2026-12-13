@@ -25,7 +25,7 @@
 1. **SSRF 및 URL 자격 증명 차단 (`core.js` · `server.mjs`)**: `assertHttpUrl()`은 `http:`/`https:` 외 프로토콜, `user:pass@host` 형태 자격 증명, 미지정·링크로컬 주소(`0.0.0.0`, `::`, `169.254.*`, `fe80::/10`)를 차단합니다. `server.mjs`는 `redirect: "error"`와 `readBoundedText()`(2 MB 상한)로 업스트림 응답을 제한합니다.
 2. **fail-closed 무결성 검증 (`bergamot.js` · `wllama.js` · `installer/upstream.cjs`)**: CDN 런타임·모델·OpenCC 다운로드 시 Web Crypto SHA-256 검증을 강제하며 해시 계산이 불가능하거나 불일치하면 캐시하지 않고 거부합니다. `wllama.js` 또한 `@wllama/wllama@4.0.0` JS·WASM 런타임에 SHA-256을 강제하고, Hugging Face GGUF 파일은 커밋 SHA 고정 URL과 바이트 크기 검증으로 변조를 차단합니다. 설치기 또한 최신 릴리즈 태그 조회 실패 시 `main`으로 임의 폴백하지 않고 `ERR_UPSTREAM_TAG_NOT_FOUND`로 중단하며, 추출 전 ZIP Central Directory를 검사해 `..` 경로 순회·심볼릭 링크·크기 초과를 차단합니다.
 3. **무동의 외부 폴백 금지 (`bergamot.js` · `wllama.js` · `translators.js`)**: 오프라인 Bergamot에서 미지원 언어 쌍을 만나면 `ERR_BERGAMOT_UNSUPPORTED_PAIR`를, 오프라인 wllama 모델에서 미지원 목표 언어를 만나면 `ERR_WLLAMA_UNSUPPORTED_LANG`을 반환하며, 사용자가 `fallbackEngine`을 명시적으로 설정한 경우에만 상위 어댑터가 2차 엔진을 시도합니다.
-4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js` · `wllama.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외하며, wllama 엔진은 단일 로드 인스턴스에 추론 직렬화 큐(`enqueueInference`)를 적용해 KV 캐시 경합을 방지합니다.
+4. **동시성·캐시 플러시 직렬화 (`server.mjs` · `bergamot.js` · `wllama.js`)**: 디스크 캐시 쓰기는 `flushPromise`로 직렬화하고 `dispose()`가 완료를 대기해 종료 직전 파일 쓰기와 디렉터리 삭제가 겹치지 않게 합니다. Bergamot 워커 풀은 초기화 중이거나 요청 처리 중인 busy 슬롯을 LRU 축출 대상에서 제외합니다. wllama 엔진은 `acquireModelSlot`으로 동일 모델 최대 3슬롯 연속 배치(`n_parallel: 3`, `cont_batching: true`, `kv_unified: true`)를 허용하되, 모델 전환 시에는 in-flight 슬롯 드레인 후 언로드하며, 컨텍스트 초과(`Context size has been exceeded.`) 발생 시 공유 슬롯을 먼저 반납한 뒤 단독 슬롯(`exclusive`)에서 자동 재분할·재시도를 수행합니다.
 
 ## 3. 코드 주석·예외·로그 규약
 
@@ -83,6 +83,7 @@
 | `ERR_WLLAMA_RUNTIME_LOAD` | `Error` | wllama WASM/ESM 런타임 로드 또는 초기화 실패 |
 | `ERR_WLLAMA_DOWNLOAD_FAILED` | `Error` | 오프라인 GGUF 모델 다운로드 실패 |
 | `ERR_WLLAMA_ABORTED` | `Error` | 사용자 요청에 의한 오프라인 GGUF 모델 다운로드 취소 |
+| `ERR_WLLAMA_CONTEXT_EXCEEDED` | `RangeError` | 단독 슬롯 자동 재분할 재시도 후에도 오프라인 GGUF 컨텍스트 한도 초과 |
 | `ERR_WLLAMA_INFERENCE_FAILED` | `Error` | wllama 모델 로드 또는 추론 실행 실패 |
 
 ### 4.2 Windows 설치기·업스트림 풀 (`installer/*.cjs`)

@@ -156,6 +156,13 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
+  if (error?.code === "ERR_WLLAMA_CONTEXT_EXCEEDED") {
+    return uiLabel(
+      "오프라인 GGUF 모델의 컨텍스트 한도를 초과해 일부 텍스트를 번역하지 못했습니다. 잠시 후 재번역하거나 설정에서 로컬 LLM 또는 다른 엔진을 사용해 주세요.",
+      "Offline GGUF model context limit was exceeded for this text. Retry in a moment or switch to another engine in settings.",
+      settings,
+    );
+  }
   if (error?.code === "ERR_WLLAMA_ABORTED") {
     return uiLabel(
       "오프라인 GGUF 모델 다운로드가 취소되었습니다.",
