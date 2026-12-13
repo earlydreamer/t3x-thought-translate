@@ -2904,6 +2904,52 @@ function isIncompleteFlushUnit(raw) {
   return !/[.!?。！？]$/.test(strippedTail);
 }
 
+function splitFlushIncompleteBoundary(delta) {
+  const input = typeof delta === "string" ? delta : String(delta ?? "");
+  if (!input.trim()) return null;
+  const wsMatch = input.match(/(\s+)$/);
+  const trailingWs = wsMatch ? wsMatch[1] : "";
+  const trimmedEnd = trailingWs
+    ? input.slice(0, input.length - trailingWs.length)
+    : input;
+
+  const boundary = findStreamCommitBoundary(trimmedEnd);
+  if (boundary.committed.trim() && boundary.tail.trim()) {
+    if (isIncompleteFlushUnit(boundary.tail)) {
+      return {
+        committed: boundary.committed,
+        sep: boundary.sep,
+        tail: boundary.tail + trailingWs,
+      };
+    }
+    return null;
+  }
+
+  // Fallback when a closed code fence precedes an incomplete fragment without a normal
+  // commit boundary (e.g. very short prefix before the fence or trailing newline):
+  // keep everything up to the last closed fence locked and isolate only the trailing prose.
+  if (isIncompleteFlushUnit(trimmedEnd)) {
+    const fences = computeFencedCodeRanges(trimmedEnd).filter((r) => r.closed);
+    if (fences.length > 0) {
+      const lastFenceEnd = fences[fences.length - 1].end;
+      const afterFence = trimmedEnd.slice(lastFenceEnd);
+      const sepMatch = afterFence.match(/^(\s+)/);
+      if (sepMatch && afterFence.slice(sepMatch[1].length).trim()) {
+        const sep = sepMatch[1];
+        const tail = afterFence.slice(sep.length) + trailingWs;
+        if (isIncompleteFlushUnit(tail)) {
+          return {
+            committed: trimmedEnd.slice(0, lastFenceEnd),
+            sep,
+            tail,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 // Extract one or more completed commit units for serial or parallel streaming dispatch
 // (단일/병렬 스트리밍 디스패치를 위한 완결 커밋 단위 추출).
 function extractStreamCommitUnits(
@@ -2938,12 +2984,12 @@ function extractStreamCommitUnits(
   let trailingFlushUnit = null;
 
   if (flush && input.trim()) {
-    const boundary = findStreamCommitBoundary(input);
-    if (boundary.committed && boundary.tail.trim()) {
-      workingCommitted = boundary.committed;
-      workingSep = boundary.sep;
-      trailingFlushUnit = { raw: boundary.tail, sep: "" };
-    } else if (!boundary.committed && isIncompleteFlushUnit(input)) {
+    const flushSplit = splitFlushIncompleteBoundary(input);
+    if (flushSplit) {
+      workingCommitted = flushSplit.committed;
+      workingSep = flushSplit.sep;
+      trailingFlushUnit = { raw: flushSplit.tail, sep: "" };
+    } else if (isIncompleteFlushUnit(input)) {
       return {
         units: [{ raw: input, sep: "" }],
         tail: "",
@@ -3311,21 +3357,16 @@ function createStreamSession(translationClient) {
       let tail = "";
 
       if (flush) {
-        const boundary = delta.trim() ? findStreamCommitBoundary(delta) : null;
-        if (
-          boundary &&
-          boundary.committed.trim() &&
-          boundary.tail.trim() &&
-          isIncompleteFlushUnit(boundary.tail)
-        ) {
+        const flushSplit = splitFlushIncompleteBoundary(delta);
+        if (flushSplit) {
           serialUnits.push({
-            raw: boundary.committed,
-            sep: boundary.sep,
-            pendingTailAfter: boundary.tail,
+            raw: flushSplit.committed,
+            sep: flushSplit.sep,
+            pendingTailAfter: flushSplit.tail,
             flushedIncomplete: false,
           });
           serialUnits.push({
-            raw: boundary.tail,
+            raw: flushSplit.tail,
             sep: "",
             pendingTailAfter: "",
             flushedIncomplete: true,

@@ -6529,6 +6529,35 @@ test("DeepSeek audit fixes: loading recovery, closed fence retention, parallel f
     assert.equal(shortResumed.translatedText, `[KO:${shortFence}]\n[KO:Now explain cleanly.]`);
   }
 
+  // 2d. Trailing LF/CRLF after incomplete final line preserves preceding closed fence on flush + resume
+  for (const [fenceSample, nl] of [
+    [shortFence, "\n"],
+    [closedBlock, "\r\n"],
+  ]) {
+    for (const conc of [1, 2]) {
+      fenceCalls.length = 0;
+      const sTrailingNl = utils.createStreamSession(fenceClient);
+      await sTrailingNl.step(`${fenceSample}${nl}Now explain${nl}`, errSettings, {
+        flush: true,
+        concurrency: conc,
+      });
+      const resumedNl = await sTrailingNl.step(
+        `${fenceSample}${nl}Now explain${nl}cleanly.`,
+        errSettings,
+        { flush: true, concurrency: conc },
+      );
+      assert.equal(
+        fenceCalls.filter((c) => c === fenceSample).length,
+        1,
+        `Closed fence before trailing-newline incomplete line must not re-translate (concurrency=${conc})`,
+      );
+      assert.equal(
+        resumedNl.translatedText,
+        `[KO:${fenceSample}]${nl}[KO:Now explain${nl}cleanly.]`,
+      );
+    }
+  }
+
   // 3. Long unpunctuated parallel flush rolls back as a single incomplete unit & blocks pushInput while flush runs
   const longIncomplete =
     "This long unpunctuated streaming thought keeps adding technical details across clauses without any terminal period " +
