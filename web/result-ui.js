@@ -330,6 +330,10 @@ async function executeBubbleStreamStep({
     state.targetLang = settings.targetLang;
     state.showingTranslation = true;
     state.error = null;
+    if (typeof partial.committedText === "string") {
+      state.committedTranslatedText = partial.committedText;
+      state.committedSourceText = partial.committedSource || "";
+    }
     if (recordSnapshots && partial.committedSource && partial.committedText) {
       recordStreamSnapshot(
         partial.committedSource,
@@ -353,6 +357,11 @@ async function executeBubbleStreamStep({
     state.sourceText = sourceText;
     state.sourceHash = flush ? hashText(sourceText) : "";
     state.translatedText = res.translatedText;
+    const committedSource = res.pendingTail
+      ? sourceText.slice(0, Math.max(0, sourceText.length - res.pendingTail.length))
+      : sourceText;
+    state.committedTranslatedText = res.translatedText || "";
+    state.committedSourceText = res.translatedText ? committedSource : "";
     setPendingTail(res.pendingTail);
     state.usedEngine = res.usedEngine;
     state.usedFallback = Boolean(res.usedFallback);
@@ -360,11 +369,9 @@ async function executeBubbleStreamStep({
     state.targetLang = settings.targetLang;
     state.error = null;
 
-    if (recordSnapshots && res.translatedText) {
+    if (recordSnapshots && res.translatedText && committedSource) {
       recordStreamSnapshot(
-        res.pendingTail
-          ? sourceText.slice(0, Math.max(0, sourceText.length - res.pendingTail.length))
-          : sourceText,
+        committedSource,
         res.translatedText,
         settings,
         res.usedEngine,

@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -4354,6 +4354,7 @@ test("extractLmStudioParallelSlots and llama.cpp slot extractors enforce strict 
     source: "lmstudio-v1",
     loadedModel: "plamo-3-translate-0.8b",
     loadedCount: 1,
+    matchedLoadedModel: true,
   });
   assert.deepEqual(
     utils.extractLmStudioParallelSlots(lmsPayload, "plamo-3-translate-0.8b@Q3_K_M"),
@@ -4362,6 +4363,7 @@ test("extractLmStudioParallelSlots and llama.cpp slot extractors enforce strict 
       source: "lmstudio-v1",
       loadedModel: "plamo-3-translate-0.8b",
       loadedCount: 1,
+      matchedLoadedModel: true,
     },
   );
   assert.deepEqual(utils.extractLmStudioParallelSlots(lmsPayload, ""), {
@@ -4369,6 +4371,7 @@ test("extractLmStudioParallelSlots and llama.cpp slot extractors enforce strict 
     source: "lmstudio-v1",
     loadedModel: "plamo-3-translate-0.8b",
     loadedCount: 1,
+    matchedLoadedModel: true,
   });
   // Different target model selected while another model is loaded -> never guess
   assert.deepEqual(utils.extractLmStudioParallelSlots(lmsPayload, "hy-mt3-1.8b"), {
@@ -4376,12 +4379,13 @@ test("extractLmStudioParallelSlots and llama.cpp slot extractors enforce strict 
     source: null,
     loadedModel: "",
     loadedCount: 1,
+    matchedLoadedModel: false,
   });
 
   // Unloaded LM Studio
   assert.deepEqual(
     utils.extractLmStudioParallelSlots({ models: [{ key: "m1", loaded_instances: [] }] }, "m1"),
-    { slots: null, source: null, loadedModel: "", loadedCount: 0 },
+    { slots: null, source: null, loadedModel: "", loadedCount: 0, matchedLoadedModel: false },
   );
 
   // llama.cpp extractors + LM Studio HTTP 200 JSON error defense
@@ -5189,4 +5193,256 @@ test("Settings UI renders concurrent local slot toggle, auto LM Studio/Ollama de
   assert.ok(ollamaUi.slotRow);
   assert.ok(ollamaUi.slotRow.props.description.includes("Ollama"));
   assert.ok(ollamaUi.slotRow.props.description.includes("임의 변경 없이 기본 직렬"));
+});
+
+test("findStreamCommitBoundary and splitFenceAwareParagraphs protect closed fences (```, ~~~, ````) and CRLF paragraphs", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  // 1. Closed ```js fence with internal blank lines must never cut mid-fence
+  const closedBacktick =
+    "Here is code:\n\n```js\na();\n\nb();\n```\ndone with block.";
+  const cutBacktick = utils.findStreamCommitBoundary(closedBacktick);
+  assert.equal(cutBacktick.committed, "Here is code:\n\n```js\na();\n\nb();\n```");
+  assert.equal(cutBacktick.sep, "\n");
+  assert.equal(cutBacktick.tail, "done with block.");
+
+  // 2. Closed ~~~ tilde fence with internal blank lines & periods must never cut mid-fence
+  const tildeDoc = "Intro line:\n\n~~~py\nx = 1.\n\ny = 2.\n~~~";
+  const cutTilde = utils.findStreamCommitBoundary(tildeDoc);
+  assert.equal(cutTilde.committed, "Intro line:");
+  assert.equal(cutTilde.tail, "~~~py\nx = 1.\n\ny = 2.\n~~~");
+
+  // 3. Quad backtick ```` markdown fence wrapping inner ``` blocks must never cut mid-fence
+  const quadDoc = "Doc note:\n\n````md\n```js\na();\n```\n\nStill inside outer fence.\n````\n\nTrailing prose paragraph still streaming";
+  const cutQuad = utils.findStreamCommitBoundary(quadDoc);
+  assert.equal(
+    cutQuad.committed,
+    "Doc note:\n\n````md\n```js\na();\n```\n\nStill inside outer fence.\n````",
+  );
+  assert.equal(cutQuad.tail, "Trailing prose paragraph still streaming");
+
+  // 4. Multi-step stream across closed fence keeps fence intact as one unit
+  const calls = [];
+  const customClient = {
+    async translate(text) {
+      calls.push(text);
+      return { translatedText: `[T:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 1 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 1 }),
+    primeCache() {},
+  };
+  const session = utils.createStreamSession(customClient);
+  const settings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  await session.step("Here is code:\n\n```js\na();\n\nb();\n```", settings, { flush: false });
+  await session.step(
+    "Here is code:\n\n```js\na();\n\nb();\n```\n\nThen a normal paragraph still typing",
+    settings,
+    { flush: false },
+  );
+  await session.step(
+    "Here is code:\n\n```js\na();\n\nb();\n```\n\nThen a normal paragraph finishes here.",
+    settings,
+    { flush: true },
+  );
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0], "Here is code:");
+  assert.equal(calls[1], "```js\na();\n\nb();\n```");
+  assert.equal(calls[2], "Then a normal paragraph finishes here.");
+
+  // 5. CRLF paragraph boundaries split and reconstruct losslessly across both helpers
+  const crlfText =
+    `${"Paragraph one with CRLF breaks ".repeat(3).trim()}\r\n\r\n` +
+    `${"Paragraph two with CRLF breaks ".repeat(3).trim()}`;
+  const segs = splitTextSegments(crlfText, 120);
+  assert.equal(segs.length, 2);
+  assert.equal(segs[0].sepAfter, "\r\n\r\n");
+  assert.equal(segs.map((s) => s.chunk + s.sepAfter).join(""), crlfText);
+
+  const crlfFenced = "Intro.\r\n\r\n```ts\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```\r\n\r\nOutro.";
+  const paras = utils.splitFenceAwareParagraphs(crlfFenced);
+  assert.equal(paras.length, 3);
+  assert.equal(paras[1].raw, "```ts\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```");
+  assert.equal(paras.map((p) => p.raw + p.sep).join(""), crlfFenced);
+});
+
+test("short manual translation triggers auto slot probe, stale-while-revalidate preserves semaphore after 30s TTL, and loaded model without parallel field reports server-not-reported", async () => {
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+
+  let inflightChat = 0;
+  let maxInflightChat = 0;
+  let v1Calls = 0;
+  let currentParallel = 2;
+  let includeParallelField = true;
+
+  const mock = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "http://127.0.0.1:1234/api/v1/models") {
+      v1Calls += 1;
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              type: "llm",
+              key: "plamo-3-translate-0.8b",
+              loaded_instances: [
+                {
+                  id: "plamo-3-translate-0.8b",
+                  config: includeParallelField ? { parallel: currentParallel } : {},
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u === "http://127.0.0.1:1234/v1/chat/completions") {
+      inflightChat += 1;
+      maxInflightChat = Math.max(maxInflightChat, inflightChat);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "번역됨." } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      } finally {
+        inflightChat -= 1;
+      }
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const utils = await loadTranslatorUtils(mock.host);
+    const client = utils.createTranslationClient(mock.host);
+    const settings = {
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      localLlmConcurrencyMode: "auto",
+    };
+
+    // 1. Short manual translate (<450 chars) triggers background slot probe automatically
+    await client.translate("Short bubble.", settings, { bypassCache: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(client.getCachedLocalConcurrency(settings).detectedSlots, 2);
+    assert.equal(client.getCachedLocalConcurrency(settings).effectiveSlots, 2);
+
+    // 2. Advance clock past 30s TTL -> stale-while-revalidate STILL enforces semaphore limit = 2
+    fakeNow += 35_000;
+    const staleView = client.getCachedLocalConcurrency(settings);
+    assert.equal(staleView.detectedSlots, 2);
+    assert.equal(staleView.effectiveSlots, 2);
+
+    // Fire 4 concurrent short translations right when TTL expired (semaphore must cap at 2, not unbounded 4)
+    currentParallel = 4;
+    await Promise.all([
+      client.translate("Req A", settings, { bypassCache: true }),
+      client.translate("Req B", settings, { bypassCache: true }),
+      client.translate("Req C", settings, { bypassCache: true }),
+      client.translate("Req D", settings, { bypassCache: true }),
+    ]);
+    assert.equal(maxInflightChat, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(v1Calls >= 2);
+    assert.equal(client.getCachedLocalConcurrency(settings).detectedSlots, 4);
+
+    // 3. Loaded model without config.parallel reports server-not-reported (not target-model-not-loaded)
+    includeParallelField = false;
+    const noFieldRes = await utils.detectLocalServerSlotsDirect(
+      settings.endpointUrl,
+      settings.model,
+    );
+    assert.equal(noFieldRes.slots, null);
+    assert.equal(noFieldRes.reason, "server-not-reported");
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("createStreamSession rolls back prematurely flushed incomplete fragments when streaming resumes to prevent duplicate paragraphs", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  const client = {
+    async translate(text) {
+      return {
+        translatedText: `[KO:${text}]`,
+        usedEngine: "openai-compatible",
+        usedFallback: false,
+      };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const settings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+
+  // Both parallel and serial paths rollback prematurely flushed incomplete fragment when resumed
+  for (const conc of [2, 1]) {
+    const session = utils.createStreamSession(client);
+    const para1 =
+      "First completed paragraph finishes cleanly with enough characters to stand alone.";
+    const partialPara2 =
+      "Second paragraph stops mid-sentence around stalling boundaries and par";
+    const fullPara2 =
+      "Second paragraph stops mid-sentence around stalling boundaries and parallel slots.";
+
+    const firstCommit = await session.step(`${para1}\n\n${partialPara2}`, settings, {
+      flush: false,
+      concurrency: conc,
+    });
+    assert.equal(firstCommit.translatedText, `[KO:${para1}]\n\n`);
+
+    const earlyFlush = await session.step(`${para1}\n\n${partialPara2}`, settings, {
+      flush: true,
+      concurrency: conc,
+    });
+    assert.equal(earlyFlush.translatedText, `[KO:${para1}]\n\n[KO:${partialPara2}]`);
+
+    const resumed = await session.step(`${para1}\n\n${fullPara2}`, settings, {
+      flush: true,
+      concurrency: conc,
+    });
+    assert.equal(resumed.translatedText, `[KO:${para1}]\n\n[KO:${fullPara2}]`);
+  }
+});
+
+test("detectTranslationModelFamily recognizes Hy-MT2/Hy-MT1.5/Hy-MT3 variants and cleanLocalLlmOutput strips echoed Hy-MT tags", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  assert.equal(utils.detectTranslationModelFamily("hy-mt2-7b@q4_k_m"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("hy-mt2-1.8b-heretic-i1"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("tencent/HY-MT1.5-1.8B"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M"), "hymt3");
+  assert.equal(
+    utils.cleanLocalLlmOutput(
+      "<｜hy_begin▁of▁sentence｜><｜hy_Assistant｜>번역 결과<｜hy_place▁holder▁no▁2｜>extra",
+      "hymt3",
+    ),
+    "번역 결과",
+  );
 });

@@ -771,15 +771,14 @@ function createTranslationClient(
     };
   }
 
-  function readValidSlotCache(key) {
+  function readSlotCacheEntry(key) {
     if (!key) return null;
     const entry = slotProbeCache.get(key);
     if (!entry) return null;
-    if (Date.now() > entry.expiresAt) {
-      slotProbeCache.delete(key);
-      return null;
-    }
-    return entry.info;
+    return {
+      info: entry.info,
+      stale: Date.now() > entry.expiresAt,
+    };
   }
 
   function primeLocalSlotInfo(endpointUrl, model, info) {
@@ -791,6 +790,66 @@ function createTranslationClient(
       info: normalized,
       expiresAt: Date.now() + getSlotCacheTtlMs(normalized),
     });
+  }
+
+  async function probeLocalServerSlots(
+    endpointUrl,
+    model,
+    { forceRefresh = false } = {},
+  ) {
+    const rawUrl = typeof endpointUrl === "string" ? endpointUrl.trim() : "";
+    const rawModel = typeof model === "string" ? model.trim() : "";
+    if (!rawUrl) {
+      return {
+        slots: null,
+        source: "none",
+        engine: "",
+        loadedModel: "",
+        reason: "none",
+      };
+    }
+    const key = makeSlotCacheKey(rawUrl, rawModel);
+    if (!forceRefresh && key) {
+      const cachedEntry = readSlotCacheEntry(key);
+      if (cachedEntry && !cachedEntry.stale) {
+        return cachedEntry.info;
+      }
+    }
+    if (isOllamaEndpointUrl(rawUrl)) {
+      const info = {
+        slots: null,
+        source: "unsupported",
+        engine: "Ollama",
+        loadedModel: "",
+        reason: "ollama-no-slot-api",
+      };
+      primeLocalSlotInfo(rawUrl, rawModel, info);
+      return info;
+    }
+    if (key && slotProbeInflight.has(key)) {
+      return slotProbeInflight.get(key);
+    }
+    const probePromise = detectLocalServerSlots(host, rawUrl, rawModel)
+      .then((res) => {
+        const normalized = normalizeSlotProbeInfo(res) || {
+          slots: null,
+          source: "unsupported",
+          engine: "",
+          loadedModel: "",
+          reason: "server-not-reported",
+        };
+        primeLocalSlotInfo(rawUrl, rawModel, normalized);
+        return normalized;
+      })
+      .finally(() => {
+        if (key && slotProbeInflight.get(key) === probePromise) {
+          slotProbeInflight.delete(key);
+        }
+      });
+    if (key) {
+      slotProbeInflight.set(key, probePromise);
+    }
+    return probePromise;
   }
 
   function buildConcurrencyResult(settings, cached) {
@@ -849,8 +908,29 @@ function createTranslationClient(
   function getCachedLocalConcurrency(rawSettings) {
     const s = normalizeSettings(rawSettings);
     const key = makeSlotCacheKey(s.endpointUrl, s.model);
-    const cached = key ? readValidSlotCache(key) : null;
-    return buildConcurrencyResult(s, cached);
+    const cachedEntry = key ? readSlotCacheEntry(key) : null;
+    if (
+      cachedEntry?.stale &&
+      s.engine === "openai-compatible" &&
+      s.localLlmConcurrencyMode === "auto" &&
+      s.endpointUrl &&
+      key &&
+      !slotProbeInflight.has(key)
+    ) {
+      const now = Date.now();
+      const lastRefresh = jitRefreshedKeys.get(key) || 0;
+      if (now - lastRefresh >= 5000) {
+        jitRefreshedKeys.set(key, now);
+        Promise.resolve()
+          .then(() =>
+            probeLocalServerSlots(s.endpointUrl, s.model, {
+              forceRefresh: true,
+            }),
+          )
+          .catch(() => {});
+      }
+    }
+    return buildConcurrencyResult(s, cachedEntry ? cachedEntry.info : null);
   }
 
   async function resolveLocalConcurrency(
@@ -862,42 +942,17 @@ function createTranslationClient(
       return buildConcurrencyResult(s, null);
     }
     const key = makeSlotCacheKey(s.endpointUrl, s.model);
-    if (!forceRefresh && key) {
-      const cached = readValidSlotCache(key);
-      if (cached) {
-        return buildConcurrencyResult(s, cached);
-      }
-    }
     if (s.localLlmConcurrencyMode === "manual" && !forceRefresh) {
-      return buildConcurrencyResult(s, key ? readValidSlotCache(key) : null);
+      const cachedEntry = key ? readSlotCacheEntry(key) : null;
+      return buildConcurrencyResult(s, cachedEntry ? cachedEntry.info : null);
     }
-    if (slotProbeInflight.has(key)) {
-      const info = await slotProbeInflight.get(key);
-      return buildConcurrencyResult(s, info);
-    }
-    const probePromise = detectLocalServerSlots(host, s.endpointUrl, s.model)
-      .then((res) => {
-        const normalized = normalizeSlotProbeInfo(res) || {
-          slots: null,
-          source: "unsupported",
-          engine: "",
-          loadedModel: "",
-          reason: "server-not-reported",
-        };
-        primeLocalSlotInfo(s.endpointUrl, s.model, normalized);
-        return normalized;
-      })
-      .finally(() => {
-        if (slotProbeInflight.get(key) === probePromise) {
-          slotProbeInflight.delete(key);
-        }
-      });
-    slotProbeInflight.set(key, probePromise);
-    const info = await probePromise;
+    const info = await probeLocalServerSlots(s.endpointUrl, s.model, {
+      forceRefresh,
+    });
     return buildConcurrencyResult(s, info);
   }
 
-  function maybeTriggerJitSlotRefresh(settings) {
+  function maybeTriggerBackgroundSlotProbe(settings) {
     const s = normalizeSettings(settings);
     if (
       s.engine !== "openai-compatible" ||
@@ -908,12 +963,12 @@ function createTranslationClient(
     }
     const key = makeSlotCacheKey(s.endpointUrl, s.model);
     if (!key) return;
-    const entry = slotProbeCache.get(key);
-    if (
+    const entry = readSlotCacheEntry(key);
+    const shouldRefresh =
       !entry ||
-      entry.info.slots !== null ||
-      entry.info.source !== "lmstudio-v1"
-    ) {
+      entry.stale ||
+      (entry.info.slots === null && entry.info.source === "lmstudio-v1");
+    if (!shouldRefresh) {
       return;
     }
     const now = Date.now();
@@ -921,7 +976,9 @@ function createTranslationClient(
     if (now - lastRefresh < 5000) return;
     jitRefreshedKeys.set(key, now);
     Promise.resolve()
-      .then(() => resolveLocalConcurrency(s, { forceRefresh: true }))
+      .then(() =>
+        probeLocalServerSlots(s.endpointUrl, s.model, { forceRefresh: true }),
+      )
       .catch(() => {});
   }
 
@@ -1114,7 +1171,7 @@ function createTranslationClient(
 
     if (adapter.id === "openai-compatible") {
       const result = await withLocalConcurrencyLimit(settings, executeEndpoint);
-      maybeTriggerJitSlotRefresh(settings);
+      maybeTriggerBackgroundSlotProbe(settings);
       return result;
     }
 
@@ -1145,7 +1202,7 @@ function createTranslationClient(
               conc.effectiveSlots * 2,
               MAX_LOCAL_LLM_CONCURRENCY,
             ),
-            targetChunkChars: 750,
+            targetChunkChars: 520,
             minChunkChars: 60,
           });
           const nonEmptyIndices = [];
@@ -1412,6 +1469,7 @@ function createTranslationClient(
     resolveLocalConcurrency,
     getCachedLocalConcurrency,
     primeLocalSlotInfo,
+    probeLocalServerSlots,
     dispose: () => {
       if (bergamot && typeof bergamot.dispose === "function") {
         bergamot.dispose();
@@ -1816,7 +1874,11 @@ async function detectLocalServerSlotsDirect(
       engine: "LM Studio",
       loadedModel: info.loadedModel,
       reason:
-        info.loadedCount === 0 ? "model-not-loaded" : "target-model-not-loaded",
+        info.loadedCount === 0
+          ? "model-not-loaded"
+          : info.matchedLoadedModel
+            ? "server-not-reported"
+            : "target-model-not-loaded",
       via: "direct",
     };
   }
@@ -1871,7 +1933,7 @@ async function detectLocalServerSlots(
     try {
       const res = await withTimeout(
         host.server.call("detectLocalServerSlots", { endpointUrl, model }),
-        4000,
+        5500,
         "Local server slot detection timed out.",
       );
       if (
@@ -2706,12 +2768,13 @@ function findStreamCommitBoundary(text) {
   const input = typeof text === "string" ? text : String(text ?? "");
   if (!input) return { committed: "", sep: "", tail: "" };
 
-  // Avoid splitting inside an unclosed fenced code block (```).
-  const fenceMatches = [...input.matchAll(/```/g)];
-  let searchEnd = input.length;
-  if (fenceMatches.length % 2 === 1) {
-    searchEnd = fenceMatches[fenceMatches.length - 1].index;
-  }
+  // Track fenced code blocks (` ``` ` / `~~~` / extended backticks) so neither open nor closed
+  // fences are split across incremental streaming commits (열린·닫힌 코드 펜스 내부 분할 전면 차단).
+  const fenceRanges = computeFencedCodeRanges(input);
+  const openFence = fenceRanges.find((r) => !r.closed);
+  const searchEnd = openFence ? openFence.start : input.length;
+  const isInsideFence = (pos) =>
+    fenceRanges.some((r) => r.closed && pos > r.start && pos < r.end);
 
   const searchable = input.slice(0, searchEnd);
   if (!searchable) {
@@ -2721,23 +2784,28 @@ function findStreamCommitBoundary(text) {
   let cut = -1;
   let sepLen = 0;
 
-  const paraMatches = [...searchable.matchAll(/\n{2,}/g)];
-  if (paraMatches.length > 0) {
-    const last = paraMatches[paraMatches.length - 1];
-    if (searchable.slice(0, last.index).trim().length > 0) {
-      cut = last.index;
-      sepLen = last[0].length;
+  const paraMatches = [...searchable.matchAll(/(?:\r?\n){2,}/g)];
+  for (let i = paraMatches.length - 1; i >= 0; i -= 1) {
+    const m = paraMatches[i];
+    if (isInsideFence(m.index)) continue;
+    if (searchable.slice(0, m.index).trim().length > 0) {
+      cut = m.index;
+      sepLen = m[0].length;
+      break;
     }
   }
 
   const afterPara = cut >= 0 ? cut + sepLen : 0;
   const remainder = searchable.slice(afterPara);
-  const lineMatches = [...remainder.matchAll(/\n+/g)];
-  if (lineMatches.length > 0) {
-    const lastLine = lineMatches[lineMatches.length - 1];
-    if (remainder.slice(0, lastLine.index).trim().length >= 16) {
-      cut = afterPara + lastLine.index;
-      sepLen = lastLine[0].length;
+  const lineMatches = [...remainder.matchAll(/(?:\r?\n)+/g)];
+  for (let i = lineMatches.length - 1; i >= 0; i -= 1) {
+    const m = lineMatches[i];
+    const absPos = afterPara + m.index;
+    if (isInsideFence(absPos)) continue;
+    if (remainder.slice(0, m.index).trim().length >= 16) {
+      cut = absPos;
+      sepLen = m[0].length;
+      break;
     }
   }
 
@@ -2747,13 +2815,15 @@ function findStreamCommitBoundary(text) {
   for (let i = sentenceMatches.length - 1; i >= 0; i -= 1) {
     const m = sentenceMatches[i];
     const endPos = m.index + m[1].length;
+    const absEnd = afterLine + endPos;
+    if (isInsideFence(absEnd)) continue;
     const before = lineRem.slice(0, endPos);
     const minLen = m[2].length > 0 ? 16 : 20;
     if (
       before.trim().length >= minLen &&
       !/\b(?:e\.g|i\.e|vs|etc|Mr|Ms|Dr)\.$/i.test(before)
     ) {
-      cut = afterLine + endPos;
+      cut = absEnd;
       sepLen = m[2].length;
       break;
     }
@@ -2777,7 +2847,7 @@ function extractStreamCommitUnits(
   {
     flush = false,
     maxUnits = 1,
-    maxChunkChars = 900,
+    maxChunkChars = 380,
     minChunkChars = 60,
   } = {},
 ) {
@@ -2872,8 +2942,17 @@ function createStreamSession(translationClient) {
     return null;
   }
 
-  function enqueueUnits(units, tail) {
-    for (const unit of units) {
+  function isIncompleteFlushUnit(raw, sep) {
+    if (sep) return false;
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) return false;
+    return !/[.!?。！？]["')\]]?\s*$/.test(trimmed);
+  }
+
+  function enqueueUnits(units, tail, { flush = false } = {}) {
+    for (let i = 0; i < units.length; i += 1) {
+      const unit = units[i];
+      const isLastUnit = i === units.length - 1;
       if (unit.raw.trim()) {
         const leadingMatch = unit.raw.match(/^(\s*)/);
         const leadingSep = leadingMatch ? leadingMatch[1] : "";
@@ -2899,6 +2978,9 @@ function createStreamSession(translationClient) {
           translated: "",
           partial: "",
           usedEngine: "",
+          flushedIncomplete: Boolean(
+            flush && isLastUnit && isIncompleteFlushUnit(unit.raw, unit.sep),
+          ),
         });
       } else if (unit.raw || unit.sep) {
         chunks.push({
@@ -2911,6 +2993,7 @@ function createStreamSession(translationClient) {
           translated: unit.raw,
           partial: "",
           usedEngine: lastUsedEngine || "none",
+          flushedIncomplete: false,
         });
       }
       lockedPrefix += unit.raw + unit.sep;
@@ -3057,7 +3140,7 @@ function createStreamSession(translationClient) {
     if (typeof onPartial === "function") {
       activeOnPartial = onPartial;
     }
-    enqueueUnits(units, tail);
+    enqueueUnits(units, tail, { flush });
     launchAvailableWorkers(sessionGen);
     return true;
   }
@@ -3083,6 +3166,18 @@ function createStreamSession(translationClient) {
 
     if (lockedPrefix && !input.startsWith(lockedPrefix)) {
       reset();
+    }
+
+    // Roll back a prematurely flushed incomplete fragment when the stream resumes and appends more text
+    // (조기 flush로 확정됐던 미완성 문장 이후 스트림이 재개되면 해당 조각을 되돌려 중복 블럭을 방지).
+    if (
+      chunks.length > 0 &&
+      chunks[chunks.length - 1].status === "done" &&
+      chunks[chunks.length - 1].flushedIncomplete &&
+      input.length > lockedPrefix.length
+    ) {
+      chunks.pop();
+      lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
     }
 
     let effectiveConcurrency = 1;
@@ -3153,6 +3248,9 @@ function createStreamSession(translationClient) {
           translated: joinPrefix + res.translatedText + trailingSep,
           partial: "",
           usedEngine: res.usedEngine,
+          flushedIncomplete: Boolean(
+            flush && isIncompleteFlushUnit(newChunkRaw, newChunkSep),
+          ),
         });
         lockedPrefix += newChunkRaw + newChunkSep;
         if (res.usedEngine && res.usedEngine !== "none") {
@@ -3199,7 +3297,7 @@ function createStreamSession(translationClient) {
       flush,
       maxUnits: effectiveConcurrency,
     });
-    enqueueUnits(units, tail);
+    enqueueUnits(units, tail, { flush });
 
     if (!chunks.some((c) => c.status !== "done")) {
       const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");

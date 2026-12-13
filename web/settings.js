@@ -10,6 +10,7 @@ function Settings({ ui }) {
   const installingRef = React.useRef(false);
   const scanSeqRef = React.useRef(0);
   const slotProbeSeqRef = React.useRef(0);
+  const slotDebounceFirstRef = React.useRef(true);
   const userPickedRecRef = React.useRef(false);
   React.useEffect(() => {
     mountedRef.current = true;
@@ -109,7 +110,14 @@ function Settings({ ui }) {
     }
     setSlotInfo((prev) => ({ ...prev, loading: true }));
     try {
-      const res = await detectLocalServerSlots(host, trimmedUrl, trimmedModel);
+      const res =
+        typeof translationClient?.probeLocalServerSlots === "function"
+          ? await translationClient.probeLocalServerSlots(
+              trimmedUrl,
+              trimmedModel,
+              { forceRefresh: true },
+            )
+          : await detectLocalServerSlots(host, trimmedUrl, trimmedModel);
       if (!mountedRef.current || seq !== slotProbeSeqRef.current) return null;
       const nextInfo = {
         loading: false,
@@ -338,8 +346,19 @@ function Settings({ ui }) {
   }, [usesLocalLlm]);
 
   React.useEffect(() => {
-    if (!usesLocalLlm) return;
-    runLocalSlotProbe(settings.endpointUrl, settings.model);
+    if (!usesLocalLlm) {
+      slotDebounceFirstRef.current = true;
+      return;
+    }
+    if (slotDebounceFirstRef.current) {
+      slotDebounceFirstRef.current = false;
+      runLocalSlotProbe(settings.endpointUrl, settings.model);
+      return;
+    }
+    const timer = setTimeout(() => {
+      runLocalSlotProbe(settings.endpointUrl, settings.model);
+    }, 300);
+    return () => clearTimeout(timer);
   }, [usesLocalLlm, settings.endpointUrl, settings.model]);
 
   const handleClearCache = async () => {

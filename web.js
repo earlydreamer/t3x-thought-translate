@@ -28,41 +28,75 @@ const queuedRows = new Set();
 const summaryQueue = [];
 const queuedSummaryRows = new Set();
 let summaryRunning = 0;
-let slotWarmupKey = "";
-let slotWarmupPromise = null;
+const slotWarmupInflight = new Map();
 
 function getSettings() {
   return normalizeSettings(host.storage.get("settings", DEFAULT_SETTINGS));
 }
 
+function maybeWarmupLocalSlots(settings) {
+  const s = normalizeSettings(settings);
+  if (
+    s.engine !== "openai-compatible" ||
+    s.localLlmConcurrencyMode !== "auto" ||
+    !s.endpointUrl
+  ) {
+    return;
+  }
+  const info = translationClient.getCachedLocalConcurrency?.(s);
+  if (info?.detectedSlots != null || info?.source !== "none") {
+    return;
+  }
+  const key = `${s.endpointUrl}|${s.model}`;
+  if (slotWarmupInflight.has(key)) return;
+  const p = Promise.resolve()
+    .then(() => translationClient.resolveLocalConcurrency?.(s))
+    .then(() => {
+      if (!disposed) {
+        drainAutoQueue();
+        drainSummaryQueue();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (slotWarmupInflight.get(key) === p) {
+        slotWarmupInflight.delete(key);
+      }
+    });
+  slotWarmupInflight.set(key, p);
+}
+
 function getAutoQueueConcurrency(settings) {
   const s = normalizeSettings(settings);
   const info = translationClient.getCachedLocalConcurrency?.(s);
-  if (
-    s.engine === "openai-compatible" &&
-    s.localLlmConcurrencyMode === "auto" &&
-    s.endpointUrl &&
-    info?.detectedSlots == null &&
-    info?.source === "none"
-  ) {
-    const warmupKey = `${s.endpointUrl}|${s.model}`;
-    if (slotWarmupKey !== warmupKey || !slotWarmupPromise) {
-      slotWarmupKey = warmupKey;
-      slotWarmupPromise = Promise.resolve()
-        .then(() => translationClient.resolveLocalConcurrency?.(s))
-        .then(() => {
-          if (!disposed) {
-            drainAutoQueue();
-            drainSummaryQueue();
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          slotWarmupPromise = null;
-        });
-    }
-  }
   return Math.max(1, Number(info?.queueConcurrency) || MAX_AUTO_CONCURRENCY);
+}
+
+// Inject newly completed paragraphs into an active parallel stream session without premature flush
+// (진행 중 병렬 스트림 세션에 새 완성 문단만 안전 투입 — 성급한 flush 금지).
+function scheduleParallelStreamFeed(
+  state,
+  { isTargetAlive, isStopped, getSession, extractText },
+) {
+  const latestSettings = getSettings();
+  const session = getSession();
+  if (!session?.canAcceptParallel?.(latestSettings) || state.parallelFeedTimer) {
+    return;
+  }
+  state.parallelFeedTimer = setTimeout(() => {
+    state.parallelFeedTimer = null;
+    if (
+      disposed ||
+      !isTargetAlive() ||
+      isStopped() ||
+      !(state.streamInflight ?? state.inflight)
+    ) {
+      return;
+    }
+    const latestText = extractText();
+    if (!latestText) return;
+    getSession()?.pushInput?.(latestText, getSettings(), { flush: false });
+  }, STREAM_THROTTLE_MS);
 }
 
 function getBubbleState(row) {
@@ -73,6 +107,8 @@ function getBubbleState(row) {
       sourceText: "",
       sourceHash: "",
       translatedText: "",
+      committedTranslatedText: "",
+      committedSourceText: "",
       usedEngine: "",
       usedFallback: false,
       requestedEngine: "",
@@ -218,6 +254,7 @@ function syncBubbleRender(row, settings) {
 async function runTranslation(row, { force = false } = {}) {
   if (disposed || !row || !row.isConnected) return;
   const settings = getSettings();
+  maybeWarmupLocalSlots(settings);
   const state = getBubbleState(row);
   if (state.loading) return;
 
@@ -278,6 +315,8 @@ function stopStreamForBubble(state, { userStopped = false } = {}) {
   state.streamNeedsFollowup = false;
   state.streamNeedsFlush = false;
   state.streamPendingTail = "";
+  state.committedTranslatedText = "";
+  state.committedSourceText = "";
   if (userStopped) state.userStoppedStream = true;
   if (state.streamTimer) {
     clearTimeout(state.streamTimer);
@@ -295,30 +334,16 @@ function scheduleStreamTick(row, delayMs, { flush = false } = {}) {
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
     if (flush) state.streamNeedsFlush = true;
-    const latestSettings = getSettings();
-    if (
-      state.streamSession?.canAcceptParallel?.(latestSettings) &&
-      !state.parallelFeedTimer
-    ) {
-      state.parallelFeedTimer = setTimeout(() => {
-        state.parallelFeedTimer = null;
-        if (
-          disposed ||
-          !row.isConnected ||
-          !state.streamInflight ||
-          state.userStoppedStream
-        ) {
-          return;
-        }
+    scheduleParallelStreamFeed(state, {
+      isTargetAlive: () => row.isConnected,
+      isStopped: () => state.userStoppedStream,
+      getSession: () => state.streamSession,
+      extractText: () => {
         const hdr = getBubbleHeader(row);
         const wrap = getDetailsWrap(row, hdr);
-        const latestText = extractReasoningText(wrap);
-        if (!latestText) return;
-        state.streamSession.pushInput?.(latestText, getSettings(), {
-          flush: Boolean(state.streamNeedsFlush),
-        });
-      }, STREAM_THROTTLE_MS);
-    }
+        return extractReasoningText(wrap);
+      },
+    });
     return;
   }
   if (state.streamTimer) {
@@ -475,6 +500,7 @@ function attachBubbleButton(row) {
 }
 
 function drainAutoQueue() {
+  maybeWarmupLocalSlots(getSettings());
   while (
     autoRunning < getAutoQueueConcurrency(getSettings()) &&
     autoQueue.length > 0 &&
@@ -709,26 +735,12 @@ function scheduleLiveStreamTick(btn, delayMs) {
   const state = getLiveState(btn);
   if (state.inflight) {
     state.needsFollowup = true;
-    const latestSettings = getSettings();
-    if (
-      state.session?.canAcceptParallel?.(latestSettings) &&
-      !state.parallelFeedTimer
-    ) {
-      state.parallelFeedTimer = setTimeout(() => {
-        state.parallelFeedTimer = null;
-        if (
-          disposed ||
-          !btn.isConnected ||
-          !state.inflight ||
-          state.userDismissed
-        ) {
-          return;
-        }
-        const latestText = extractLiveThoughtText(btn);
-        if (!latestText) return;
-        state.session.pushInput?.(latestText, getSettings(), { flush: false });
-      }, STREAM_THROTTLE_MS);
-    }
+    scheduleParallelStreamFeed(state, {
+      isTargetAlive: () => btn.isConnected,
+      isStopped: () => state.userDismissed,
+      getSession: () => state.session,
+      extractText: () => extractLiveThoughtText(btn),
+    });
     return;
   }
   if (state.timer !== null) return;
@@ -848,6 +860,7 @@ function syncCollapsedSummaryRender(row, settings) {
 }
 
 function drainSummaryQueue() {
+  maybeWarmupLocalSlots(getSettings());
   while (
     summaryRunning < getAutoQueueConcurrency(getSettings()) &&
     summaryQueue.length > 0 &&
@@ -1061,6 +1074,8 @@ function getStandaloneState(bodyEl) {
       sourceText: "",
       sourceHash: "",
       translatedText: "",
+      committedTranslatedText: "",
+      committedSourceText: "",
       pendingTail: "",
       usedEngine: "",
       usedFallback: false,
@@ -1089,28 +1104,29 @@ function getStandaloneState(bodyEl) {
 function cleanupStandaloneBody(bodyEl) {
   const state = standaloneStates.get(bodyEl);
   if (!state) return;
-  if (state.translatedText && state.sourceText) {
-    const settings = getSettings();
-    const committedSrc = state.pendingTail
-      ? state.sourceText.slice(
-          0,
-          Math.max(0, state.sourceText.length - state.pendingTail.length),
-        )
-      : state.sourceText;
+  const settings = getSettings();
+  if (state.committedTranslatedText && state.committedSourceText) {
     recordStreamSnapshot(
-      committedSrc,
-      state.translatedText,
+      state.committedSourceText,
+      state.committedTranslatedText,
       settings,
       state.usedEngine,
       state.usedFallback,
     );
-    if (!state.pendingTail) {
-      translationClient.primeCache?.(state.sourceText, settings, {
-        translatedText: state.translatedText,
-        usedEngine: state.usedEngine,
-        usedFallback: state.usedFallback,
-      });
-    }
+  }
+  if (
+    !state.streamInflight &&
+    !state.loading &&
+    !state.pendingTail &&
+    state.sourceHash &&
+    state.translatedText &&
+    state.sourceText
+  ) {
+    translationClient.primeCache?.(state.sourceText, settings, {
+      translatedText: state.translatedText,
+      usedEngine: state.usedEngine,
+      usedFallback: state.usedFallback,
+    });
   }
   if (state.streamTimer) {
     clearTimeout(state.streamTimer);
@@ -1199,6 +1215,8 @@ function syncStandaloneRender(bodyEl, state, settings) {
     },
     onRetry: () => {
       state.userStopped = false;
+      state.committedTranslatedText = "";
+      state.committedSourceText = "";
       state.streamSession?.reset();
       runStandaloneTranslate(bodyEl, { force: true });
     },
@@ -1213,28 +1231,12 @@ function scheduleStandaloneStreamTick(bodyEl, delayMs, { flush = false } = {}) {
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
     if (flush) state.streamNeedsFlush = true;
-    const latestSettings = getSettings();
-    if (
-      state.streamSession?.canAcceptParallel?.(latestSettings) &&
-      !state.parallelFeedTimer
-    ) {
-      state.parallelFeedTimer = setTimeout(() => {
-        state.parallelFeedTimer = null;
-        if (
-          disposed ||
-          !bodyEl.isConnected ||
-          !state.streamInflight ||
-          state.userStopped
-        ) {
-          return;
-        }
-        const latestText = extractReasoningText(bodyEl);
-        if (!latestText) return;
-        state.streamSession.pushInput?.(latestText, getSettings(), {
-          flush: Boolean(state.streamNeedsFlush),
-        });
-      }, STREAM_THROTTLE_MS);
-    }
+    scheduleParallelStreamFeed(state, {
+      isTargetAlive: () => bodyEl.isConnected,
+      isStopped: () => state.userStopped,
+      getSession: () => state.streamSession,
+      extractText: () => extractReasoningText(bodyEl),
+    });
     return;
   }
   if (state.streamTimer !== null) {
@@ -1295,6 +1297,7 @@ async function runStandaloneStreamStep(bodyEl, { flush = false } = {}) {
 async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
   if (disposed || !bodyEl || !bodyEl.isConnected) return;
   const settings = getSettings();
+  maybeWarmupLocalSlots(settings);
   const state = getStandaloneState(bodyEl);
   if (state.loading) return;
 
@@ -1680,6 +1683,7 @@ return () => {
   queuedRows.clear();
   summaryQueue.length = 0;
   queuedSummaryRows.clear();
+  slotWarmupInflight.clear();
 
   for (const row of knownRows) {
     const state = bubbleStates.get(row);

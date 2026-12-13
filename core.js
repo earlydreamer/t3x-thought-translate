@@ -255,7 +255,7 @@ function splitLongPiece(piece, maxChars) {
     if (lastNewline >= Math.floor(maxChars * 0.4)) {
       splitAt = lastNewline;
     } else {
-      const sentenceMatches = [...slice.matchAll(/[.!?]\s+/g)];
+      const sentenceMatches = [...slice.matchAll(/[.!?]\s+|[。！？]\s*/g)];
       const lastSentence = sentenceMatches.at(-1);
       if (lastSentence && lastSentence.index >= Math.floor(maxChars * 0.4)) {
         splitAt = lastSentence.index + 1;
@@ -290,7 +290,7 @@ function splitTextSegments(text, maxChars = 1800) {
   if (!input) return [];
   if (input.length <= maxChars) return [{ chunk: input, sepAfter: "" }];
 
-  const parts = input.split(/(\n{2,})/);
+  const parts = input.split(/((?:\r?\n){2,})/);
   const tokens = [];
   for (let i = 0; i < parts.length; i += 2) {
     tokens.push({
@@ -301,14 +301,18 @@ function splitTextSegments(text, maxChars = 1800) {
 
   const out = [];
   let current = "";
+  let pendingSep = "";
+  let hasCurrent = false;
 
   for (const token of tokens) {
     if (!token.text && !token.sep) continue;
 
     if (token.text.length > maxChars) {
-      if (current) {
-        out.push({ chunk: current, sepAfter: "\n\n" });
+      if (hasCurrent) {
+        out.push({ chunk: current, sepAfter: pendingSep });
         current = "";
+        pendingSep = "";
+        hasCurrent = false;
       }
       const sub = splitLongPiece(token.text, maxChars);
       for (let j = 0; j < sub.length; j += 1) {
@@ -321,17 +325,25 @@ function splitTextSegments(text, maxChars = 1800) {
       continue;
     }
 
-    const candidate = current ? `${current}\n\n${token.text}` : token.text;
-    if (candidate.length > maxChars && current) {
-      out.push({ chunk: current, sepAfter: "\n\n" });
+    if (!hasCurrent) {
       current = token.text;
+      pendingSep = token.sep;
+      hasCurrent = true;
     } else {
-      current = candidate;
+      const candidate = current + pendingSep + token.text;
+      if (candidate.length > maxChars) {
+        out.push({ chunk: current, sepAfter: pendingSep });
+        current = token.text;
+        pendingSep = token.sep;
+      } else {
+        current = candidate;
+        pendingSep = token.sep;
+      }
     }
   }
 
-  if (current) {
-    out.push({ chunk: current, sepAfter: "" });
+  if (hasCurrent) {
+    out.push({ chunk: current, sepAfter: pendingSep });
   }
 
   return out;
@@ -814,7 +826,7 @@ function detectTranslationModelFamily(modelName) {
   if (/plamo[-_.\s]?3[-_.\s]?translate|plamo3[-_.\s]?translate/i.test(raw)) {
     return "plamo3";
   }
-  if (/hy[-_.\s]?mt[-_.\s]?3|hunyuan[-_.\s]?mt/i.test(raw)) {
+  if (/hy[-_.\s]?mt(?:[-_.\s]?(?:1\.5|2|3))?(?:$|[-_.\s@:/])|hunyuan[-_.\s]?mt/i.test(raw)) {
     return "hymt3";
   }
   return "generic";
@@ -839,7 +851,8 @@ function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) 
   if (family === "hymt3") {
     out = out
       .replace(/<｜hy_place▁holder▁no▁2｜>[\s\S]*$/g, "")
-      .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "");
+      .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "")
+      .replace(/<｜hy_(?:begin▁of▁sentence|User|Assistant|place▁holder▁no▁3)｜>/g, "");
   } else if (family === "plamo3") {
     out = out.replace(/<\|plamo:(?:op|tag|bos)\|>/g, "");
   }
@@ -973,7 +986,13 @@ function buildOpenAiTranslationPayload(
 // (LM Studio /api/v1/models가 명시한 loaded_instances[].config.parallel 슬롯 수 추출).
 function extractLmStudioParallelSlots(data, targetModel = "") {
   if (!data || !Array.isArray(data.models)) {
-    return { slots: null, source: null, loadedModel: "", loadedCount: 0 };
+    return {
+      slots: null,
+      source: null,
+      loadedModel: "",
+      loadedCount: 0,
+      matchedLoadedModel: false,
+    };
   }
   const instances = [];
   for (const modelItem of data.models) {
@@ -996,7 +1015,13 @@ function extractLmStudioParallelSlots(data, targetModel = "") {
 
   const loadedCount = instances.length;
   if (loadedCount === 0) {
-    return { slots: null, source: null, loadedModel: "", loadedCount: 0 };
+    return {
+      slots: null,
+      source: null,
+      loadedModel: "",
+      loadedCount: 0,
+      matchedLoadedModel: false,
+    };
   }
 
   const rawTarget = typeof targetModel === "string" ? targetModel.trim() : "";
@@ -1012,13 +1037,20 @@ function extractLmStudioParallelSlots(data, targetModel = "") {
           inst.modelKey.toLowerCase().replace(/@[^@]+$/, "") === targetBase,
       );
     if (!matched) {
-      return { slots: null, source: null, loadedModel: "", loadedCount };
+      return {
+        slots: null,
+        source: null,
+        loadedModel: "",
+        loadedCount,
+        matchedLoadedModel: false,
+      };
     }
     return {
       slots: matched.parallel,
       source: matched.parallel ? "lmstudio-v1" : null,
       loadedModel: matched.instanceId || matched.modelKey,
       loadedCount,
+      matchedLoadedModel: true,
     };
   }
 
@@ -1029,10 +1061,17 @@ function extractLmStudioParallelSlots(data, targetModel = "") {
       source: only.parallel ? "lmstudio-v1" : null,
       loadedModel: only.instanceId || only.modelKey,
       loadedCount,
+      matchedLoadedModel: true,
     };
   }
 
-  return { slots: null, source: null, loadedModel: "", loadedCount };
+  return {
+    slots: null,
+    source: null,
+    loadedModel: "",
+    loadedCount,
+    matchedLoadedModel: false,
+  };
 }
 
 // Guard against LM Studio returning HTTP 200 with { "error": "..." } on /props or /slots
@@ -1057,6 +1096,68 @@ function extractLlamaCppSlotsFromSlotsList(data) {
     return clampLocalLlmConcurrency(data.length, 1);
   }
   return null;
+}
+
+// Track CommonMark fenced code block character ranges (` ``` ` / `~~~`, including nested lengths)
+// (스트리밍 커밋 및 분할에서 코드 펜스 내부를 보호하기 위한 펜스 구간 계산).
+function computeFencedCodeRanges(text) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+  const ranges = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceStart = 0;
+
+  const lineRe = /[^\r\n]*(?:\r?\n|$)/g;
+  let match;
+  while ((match = lineRe.exec(input)) !== null) {
+    const lineWithEol = match[0];
+    if (!lineWithEol) {
+      if (lineRe.lastIndex >= input.length) break;
+      lineRe.lastIndex += 1;
+      continue;
+    }
+    const lineStart = match.index;
+    const line = lineWithEol.replace(/\r?\n$/, "");
+    const fm = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (fm) {
+      const marker = fm[1];
+      const rest = fm[2] || "";
+      if (!inFence) {
+        if (!(marker[0] === "`" && rest.includes("`"))) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          fenceStart = lineStart;
+        }
+      } else if (
+        marker[0] === fenceChar &&
+        marker.length >= fenceLen &&
+        /^[ \t]*$/.test(rest)
+      ) {
+        ranges.push({
+          start: fenceStart,
+          end: lineStart + line.length,
+          closed: true,
+        });
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        fenceStart = 0;
+      }
+    }
+    if (lineRe.lastIndex >= input.length) break;
+  }
+
+  if (inFence) {
+    ranges.push({
+      start: fenceStart,
+      end: input.length,
+      closed: false,
+    });
+  }
+  return ranges;
 }
 
 function updateFenceStateForSegment(segment, state) {
@@ -1089,7 +1190,7 @@ function splitFenceAwareParagraphs(text) {
   const input = typeof text === "string" ? text : String(text ?? "");
   if (!input) return [];
 
-  const parts = input.split(/(\n{2,})/);
+  const parts = input.split(/((?:\r?\n){2,})/);
   const out = [];
   let curRaw = "";
   let curHasFence = false;
