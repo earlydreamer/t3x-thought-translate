@@ -38,19 +38,26 @@ function isBlockedAddressHost(hostname) {
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
-    .replace(/%(?:25)?[^%]+$/, "");
+    .replace(/%.*$/, "");
   if (!h) return true;
-  if (h === "0.0.0.0" || h === "::") return true;
+  if (
+    h === "::" ||
+    h === "fd00:ec2::254" ||
+    /^0(?:\.\d{1,3}){3}$/.test(h) ||
+    /^64:ff9b(?::1)?::$/.test(h)
+  ) {
+    return true;
+  }
   if (/^169\.254\./.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
   const v4DottedMatch = h.match(
-    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b::)(\d{1,3}(?:\.\d{1,3}){3})$/,
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b(?::1)?::|::)(\d{1,3}(?:\.\d{1,3}){3})$/,
   );
   if (v4DottedMatch) {
     return isBlockedAddressHost(v4DottedMatch[1]);
   }
   const v4HexMatch = h.match(
-    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b(?::1)?::|::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
   );
   if (v4HexMatch) {
     const hi = parseInt(v4HexMatch[1], 16);

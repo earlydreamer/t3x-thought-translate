@@ -265,6 +265,7 @@ async function runTranslation(row, { force = false } = {}) {
     clearCommitted: true,
     bumpGen: true,
   });
+  const startGen = state.streamRunGen || 0;
 
   let header = getBubbleHeader(row);
   if (!header) return;
@@ -283,7 +284,9 @@ async function runTranslation(row, { force = false } = {}) {
       state.loading = false;
       state.loadingOwner = null;
     }
-    if (disposed || !row.isConnected) return;
+    if (disposed || !row.isConnected || (state.streamRunGen || 0) !== startGen) {
+      return;
+    }
     if (!loaded) {
       state.error = uiLabel(
         "추론 본문을 불러오지 못했습니다.",
@@ -299,7 +302,7 @@ async function runTranslation(row, { force = false } = {}) {
   const detailsWrap = getDetailsWrap(row, header);
   const sourceText = extractReasoningText(detailsWrap);
   if (!sourceText) {
-    state.loading = false;
+    if (!state.loadingOwner) state.loading = false;
     state.error = uiLabel(
       "번역할 추론 텍스트가 아직 없습니다.",
       "No reasoning text available to translate yet.",
@@ -413,6 +416,7 @@ async function runStreamStep(row, { flush = false } = {}) {
   const settings = getSettings();
   const state = getBubbleState(row);
   if (state.userStoppedStream || state.loading) return;
+  const startGen = state.streamRunGen || 0;
 
   if (state.streamInflight) {
     state.streamNeedsFollowup = true;
@@ -441,7 +445,14 @@ async function runStreamStep(row, { flush = false } = {}) {
     if (state.streamLoadingOwner === expandToken) {
       state.streamLoadingOwner = null;
     }
-    if (disposed || !row.isConnected || state.userStoppedStream) return;
+    if (
+      disposed ||
+      !row.isConnected ||
+      state.userStoppedStream ||
+      (state.streamRunGen || 0) !== startGen
+    ) {
+      return;
+    }
     if (!loaded) {
       stopStreamForBubble(state);
       syncBubbleRender(row, getSettings());
@@ -453,7 +464,8 @@ async function runStreamStep(row, { flush = false } = {}) {
   const detailsWrap = getDetailsWrap(row, header);
   const sourceText = extractReasoningText(detailsWrap);
   if (!sourceText) {
-    state.loading = false;
+    if ((state.streamRunGen || 0) !== startGen) return;
+    if (!state.loadingOwner) state.loading = false;
     if (flush) stopStreamForBubble(state);
     syncBubbleRender(row, getSettings());
     return;
@@ -850,6 +862,7 @@ async function runLiveStreamStep(btn) {
   const sourceText = extractLiveThoughtText(btn);
   if (!sourceText) return;
   if (
+    !state.translatedText &&
     settings.skipAlreadyTarget &&
     looksLikeTargetLang(sourceText, settings.targetLang)
   ) {
@@ -1159,6 +1172,7 @@ function scanLiveWorkRows(settings) {
     const state = getLiveState(btn);
     if (state.userDismissed) continue;
     if (
+      !state.translatedText &&
       settings.skipAlreadyTarget &&
       looksLikeTargetLang(text, settings.targetLang)
     ) {
@@ -1261,6 +1275,8 @@ function cleanupStandaloneBody(bodyEl) {
     const res = bodyEl.querySelector(':scope > [data-t3x-tt="result"]');
     if (res) res.remove();
   }
+  state.streamSession?.reset?.();
+  standaloneStates.delete(bodyEl);
   knownStandaloneBodies.delete(bodyEl);
 }
 

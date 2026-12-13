@@ -523,6 +523,14 @@ async function translateWithOpenAiDirect(
     stream: wantStream,
   });
   let activeUrl = new URL(payload.url);
+  const deadlineAt = Date.now() + timeoutMs;
+  const getRemainingTimeoutMs = (message) => {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      throw createCodedError(Error, "ERR_TIMEOUT", message);
+    }
+    return remaining;
+  };
 
   const sendPost = async (targetUrl, bodyObj) => {
     const parsedTarget = new URL(targetUrl);
@@ -539,7 +547,7 @@ async function translateWithOpenAiDirect(
           headers,
           body: JSON.stringify(bodyObj),
         },
-        timeoutMs,
+        getRemainingTimeoutMs("Local/private LLM endpoint timed out."),
         "Local/private LLM endpoint timed out.",
       );
     } catch (error) {
@@ -628,7 +636,7 @@ async function translateWithOpenAiDirect(
         signal: streamController?.signal,
         family: payload.family,
       }),
-      timeoutMs,
+      getRemainingTimeoutMs("Local/private LLM stream timed out."),
       "Local/private LLM stream timed out.",
       streamController,
     );
@@ -657,7 +665,7 @@ async function translateWithOpenAiDirect(
         signal: streamController?.signal,
         family: payload.family,
       }),
-      timeoutMs,
+      getRemainingTimeoutMs("Local/private LLM stream timed out."),
       "Local/private LLM stream timed out.",
       streamController,
     );
@@ -671,7 +679,11 @@ async function translateWithOpenAiDirect(
     return streamed;
   }
 
-  const data = await res.json();
+  const data = await readJsonWithTimeout(
+    res,
+    getRemainingTimeoutMs("Local/private LLM endpoint timed out."),
+    "Local/private LLM endpoint timed out.",
+  );
   const rawOutput =
     payload.protocol === "ollama-generate-raw" && !usedChatFallback
       ? typeof data?.response === "string"
@@ -2119,6 +2131,7 @@ async function pullRecommendedOllamaModel(
           }
         };
 
+        let streamFinished = false;
         try {
           while (true) {
             if (signal?.aborted) {
@@ -2129,7 +2142,10 @@ async function pullRecommendedOllamaModel(
               );
             }
             const { value, done } = await reader.read();
-            if (done) break;
+            if (done) {
+              streamFinished = true;
+              break;
+            }
             buffer += decoder.decode(value, { stream: true });
             let nlIdx;
             while ((nlIdx = buffer.indexOf("\n")) >= 0) {
@@ -2148,7 +2164,7 @@ async function pullRecommendedOllamaModel(
           if (signal && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", onAbort);
           }
-          if (signal?.aborted) {
+          if (signal?.aborted || !streamFinished) {
             await reader.cancel().catch(() => {});
           }
           try {
@@ -2221,6 +2237,13 @@ async function pullRecommendedOllamaModel(
   }
 
   if (host?.server && typeof host.server.call === "function") {
+    if (signal?.aborted) {
+      throw createCodedError(
+        Error,
+        "ERR_OLLAMA_ABORTED",
+        "Ollama model download was cancelled.",
+      );
+    }
     if (typeof onProgress === "function") {
       try {
         onProgress({
@@ -2234,12 +2257,23 @@ async function pullRecommendedOllamaModel(
       }
     }
     try {
-      const res = await host.server.call("pullOllamaModel", { modelId: spec.id });
+      const res = await raceWithAbort(
+        host.server.call("pullOllamaModel", { modelId: spec.id }),
+        signal,
+      );
       return {
         ...res,
         via: "server",
       };
     } catch (rpcErr) {
+      if (signal?.aborted || rpcErr?.name === "AbortError") {
+        throw createCodedError(
+          Error,
+          "ERR_OLLAMA_ABORTED",
+          "Ollama model download was cancelled.",
+          { cause: rpcErr },
+        );
+      }
       if (!isServerUnavailableError(rpcErr)) {
         throw rpcErr;
       }
@@ -2593,11 +2627,16 @@ async function downloadRecommendedLmStudioModel(
   }
 
   const jobId = String(initial.jobId || "").trim();
-  if (!jobId) {
+  if (
+    !jobId ||
+    jobId === "." ||
+    jobId === ".." ||
+    !/^[a-zA-Z0-9._:-]{1,128}$/.test(jobId)
+  ) {
     throw createCodedError(
       Error,
       "ERR_LMSTUDIO_DOWNLOAD_FAILED",
-      `LM Studio download did not return a jobId for ${spec.id}.`,
+      `LM Studio download returned an invalid jobId for ${spec.id}.`,
     );
   }
 
@@ -3267,7 +3306,13 @@ function createStreamSession(translationClient) {
   }
 
   function canAcceptParallel(rawSettings) {
-    if (!runningPromise || fatalError || activeFlush || hasPendingIncompleteFlush()) {
+    if (
+      !runningPromise ||
+      fatalError ||
+      activeFlush ||
+      activeConcurrency <= 1 ||
+      hasPendingIncompleteFlush()
+    ) {
       return false;
     }
     const settings = normalizeSettings(rawSettings);
@@ -3281,7 +3326,13 @@ function createStreamSession(translationClient) {
     rawSettings,
     { flush = false, onPartial = null } = {},
   ) {
-    if (!runningPromise || fatalError || activeFlush || hasPendingIncompleteFlush()) {
+    if (
+      !runningPromise ||
+      fatalError ||
+      activeFlush ||
+      activeConcurrency <= 1 ||
+      hasPendingIncompleteFlush()
+    ) {
       return false;
     }
     const input =
@@ -3349,9 +3400,10 @@ function createStreamSession(translationClient) {
       );
     }
 
-    // Preserve exact serial path when concurrency is 1, while isolating any trailing
-    // incomplete fragment on flush so already-completed prefixes/fences are never rolled back.
+    // Preserve exact serial path when concurrency is 1, while locking the session
+    // and checking sessionGen so reset() discards stale in-flight chunks cleanly.
     if (effectiveConcurrency <= 1) {
+      const gen = sessionGen;
       const delta = input.slice(lockedPrefix.length);
       const serialUnits = [];
       let tail = "";
@@ -3393,70 +3445,110 @@ function createStreamSession(translationClient) {
         tail = split.tail;
       }
 
-      for (const unit of serialUnits) {
-        const newChunkRaw = unit.raw;
-        const newChunkSep = unit.sep;
-        if (newChunkRaw.trim()) {
-          const leadingMatch = newChunkRaw.match(/^(\s*)/);
-          const leadingSep = leadingMatch ? leadingMatch[1] : "";
-          const trailingMatch = newChunkRaw.match(/(\s*)$/);
-          const trailingSep = trailingMatch ? trailingMatch[1] : "";
-          const coreText = newChunkRaw.trim();
-          const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
-          const needsBridgeSpace =
-            Boolean(baseTranslated) &&
-            !leadingSep &&
-            !/\s$/.test(baseTranslated);
-          const joinPrefix = needsBridgeSpace ? " " : leadingSep;
-          const res = await translationClient.translate(coreText, settings, {
-            bypassCache,
-            bypassSegmentSplit: true,
-            onProgress:
-              typeof onPartial === "function"
-                ? (partialChunk) => {
-                    onPartial({
-                      translatedText: baseTranslated + joinPrefix + partialChunk,
-                      pendingTail: unit.pendingTailAfter,
-                      committedText: baseTranslated,
-                      committedSource: lockedPrefix,
-                      usedEngine: lastUsedEngine || settings.engine,
-                      usedFallback: lastUsedFallback,
-                    });
-                  }
-                : null,
-          });
-          chunks.push({
-            raw: newChunkRaw,
-            sep: newChunkSep,
-            joinPrefix,
-            trailingSep,
-            coreText,
-            status: "done",
-            translated: joinPrefix + res.translatedText + trailingSep,
-            partial: "",
-            usedEngine: res.usedEngine,
-            flushedIncomplete: Boolean(unit.flushedIncomplete),
-          });
-          lockedPrefix += newChunkRaw + newChunkSep;
-          if (res.usedEngine && res.usedEngine !== "none") {
-            lastUsedEngine = res.usedEngine;
-            lastUsedFallback = Boolean(res.usedFallback);
+      if (serialUnits.length > 0) {
+        let runSettled = false;
+        let runPromise = null;
+        activeConcurrency = 1;
+        activeFlush = Boolean(flush);
+        runPromise = (async () => {
+          try {
+            for (const unit of serialUnits) {
+              if (gen !== sessionGen) return;
+              const newChunkRaw = unit.raw;
+              const newChunkSep = unit.sep;
+              if (newChunkRaw.trim()) {
+                const leadingMatch = newChunkRaw.match(/^(\s*)/);
+                const leadingSep = leadingMatch ? leadingMatch[1] : "";
+                const trailingMatch = newChunkRaw.match(/(\s*)$/);
+                const trailingSep = trailingMatch ? trailingMatch[1] : "";
+                const coreText = newChunkRaw.trim();
+                const baseTranslated = chunks.map((c) => c.translated + c.sep).join("");
+                const needsBridgeSpace =
+                  Boolean(baseTranslated) &&
+                  !leadingSep &&
+                  !/\s$/.test(baseTranslated);
+                const joinPrefix = needsBridgeSpace ? " " : leadingSep;
+                const res = await translationClient.translate(coreText, settings, {
+                  bypassCache,
+                  bypassSegmentSplit: true,
+                  onProgress:
+                    typeof onPartial === "function"
+                      ? (partialChunk) => {
+                          if (gen !== sessionGen) return;
+                          onPartial({
+                            translatedText: baseTranslated + joinPrefix + partialChunk,
+                            pendingTail: unit.pendingTailAfter,
+                            committedText: baseTranslated,
+                            committedSource: lockedPrefix,
+                            usedEngine: lastUsedEngine || settings.engine,
+                            usedFallback: lastUsedFallback,
+                          });
+                        }
+                      : null,
+                });
+                if (gen !== sessionGen) return;
+                chunks.push({
+                  raw: newChunkRaw,
+                  sep: newChunkSep,
+                  joinPrefix,
+                  trailingSep,
+                  coreText,
+                  status: "done",
+                  translated: joinPrefix + res.translatedText + trailingSep,
+                  partial: "",
+                  usedEngine: res.usedEngine,
+                  flushedIncomplete: Boolean(unit.flushedIncomplete),
+                });
+                lockedPrefix += newChunkRaw + newChunkSep;
+                if (res.usedEngine && res.usedEngine !== "none") {
+                  lastUsedEngine = res.usedEngine;
+                  lastUsedFallback = Boolean(res.usedFallback);
+                }
+              } else if (newChunkRaw || newChunkSep) {
+                chunks.push({
+                  raw: newChunkRaw,
+                  sep: newChunkSep,
+                  joinPrefix: "",
+                  trailingSep: "",
+                  coreText: "",
+                  status: "done",
+                  translated: newChunkRaw,
+                  partial: "",
+                  usedEngine: lastUsedEngine || "none",
+                  flushedIncomplete: false,
+                });
+                lockedPrefix += newChunkRaw + newChunkSep;
+              }
+            }
+          } finally {
+            runSettled = true;
+            if (runningPromise === runPromise) {
+              runningPromise = null;
+              activeFlush = false;
+            }
           }
-        } else if (newChunkRaw || newChunkSep) {
-          chunks.push({
-            raw: newChunkRaw,
-            sep: newChunkSep,
-            joinPrefix: "",
-            trailingSep: "",
-            coreText: "",
-            status: "done",
-            translated: newChunkRaw,
-            partial: "",
-            usedEngine: lastUsedEngine || "none",
-            flushedIncomplete: false,
-          });
-          lockedPrefix += newChunkRaw + newChunkSep;
+        })();
+
+        if (!runSettled) {
+          runningPromise = runPromise;
+        } else {
+          activeFlush = false;
         }
+        await runPromise;
+      }
+
+      if (gen !== sessionGen) {
+        return {
+          translatedText: "",
+          pendingTail: "",
+          committedSource: "",
+          sourceText: "",
+          hasCommitted: false,
+          completed: false,
+          usedEngine: settings.engine,
+          usedFallback: false,
+          committedLength: 0,
+        };
       }
 
       pendingTail = tail;

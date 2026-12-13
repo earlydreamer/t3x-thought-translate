@@ -198,7 +198,11 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
-  if (error?.code === "ERR_TIMEOUT") {
+  if (
+    error?.code === "ERR_TIMEOUT" ||
+    error?.name === "TimeoutError" ||
+    /aborted due to timeout/i.test(String(error?.message || ""))
+  ) {
     return uiLabel(
       `번역 요청 시간이 초과되었습니다. (${error?.message || "timeout"})`,
       String(error?.message || "Translation request timed out."),

@@ -6713,3 +6713,337 @@ test("DeepSeek audit fixes: loading recovery, closed fence retention, parallel f
     Date.now = origDateNow;
   }
 });
+
+test("final branch audit fixes: serial sessionGen reset guard, stream expand stop/restart race, SSRF/deadline/cancel/locale edges", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. [Medium-1] Serial createStreamSession.step checks sessionGen after await so reset() discards stale chunks
+  let releaseFirstSerial;
+  const serialCalls = [];
+  const serialPrimeCalls = [];
+  const serialClient = {
+    async translate(text) {
+      serialCalls.push(text);
+      if (text === "First sentence.") {
+        return await new Promise((resolve) => {
+          releaseFirstSerial = resolve;
+        });
+      }
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 1 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 1 }),
+    primeCache(input, _s, res) {
+      serialPrimeCalls.push({ input, translatedText: res.translatedText });
+    },
+  };
+  const serialSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  const sSerial = utils.createStreamSession(serialClient);
+  const pOldSerial = sSerial.step("First sentence.\n\nTrailing tail", serialSettings, {
+    flush: true,
+    concurrency: 1,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  sSerial.reset();
+  const resNewSerial = await sSerial.step("Brand new.", serialSettings, {
+    flush: true,
+    concurrency: 1,
+  });
+  assert.equal(resNewSerial.translatedText, "[KO:Brand new.]");
+  releaseFirstSerial?.({ translatedText: "[STALE]", usedEngine: "openai-compatible", usedFallback: false });
+  const resOldSerial = await pOldSerial;
+  assert.equal(resOldSerial.translatedText, "");
+  assert.equal(serialCalls.includes("Trailing tail"), false, "Reset must abort remaining serial units");
+  assert.equal(serialPrimeCalls.length, 1);
+  assert.equal(serialPrimeCalls[0].input, "Brand new.");
+
+  // 2. [Medium-2] Stopping and restarting while collapsed header awaits waitForBubbleContent ignores stale waiter
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combinedWeb = (
+    await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))
+  ).join("\n;\n");
+
+  const rpcPayloads = [];
+  const raceHost = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      if (name === "detectLocalServerSlots") {
+        return { slots: null, source: "unsupported", reason: "ollama-no-slot-api" };
+      }
+      if (name === "translate") {
+        rpcPayloads.push(payload.text);
+        return { translatedText: `[KO:${payload.text}]`, usedEngine: "openai-compatible", cached: false };
+      }
+      throw new Error(`Unexpected RPC ${name}`);
+    },
+  });
+  await raceHost.host.storage.set("settings", {
+    uiLang: "ko",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+    streamTranslate: true,
+    autoTranslate: false,
+  });
+
+  const makeMockEl = (tag) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attributes: new Map(),
+    children: [],
+    childNodes: [],
+    listeners: {},
+    className: "",
+    hidden: false,
+    textContent: "",
+    title: "",
+    parentElement: null,
+    isConnected: true,
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    },
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    },
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    },
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      this.childNodes.push(child);
+      return child;
+    },
+    insertAdjacentElement() {},
+    querySelector(sel) {
+      const matchesSimple = (node, s) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (s.startsWith(".")) {
+          return String(node.className || "").split(/\s+/).includes(s.slice(1));
+        }
+        const m = s.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+        if (m) {
+          return m[2] !== undefined
+            ? node.getAttribute?.(m[1]) === m[2]
+            : Boolean(node.hasAttribute?.(m[1]));
+        }
+        return false;
+      };
+      if (sel.startsWith(":scope > ")) {
+        const inner = sel.slice(":scope > ".length);
+        return this.children.find((c) => matchesSimple(c, inner)) || null;
+      }
+      for (const ch of this.children) {
+        if (matchesSimple(ch, sel)) return ch;
+        const nested = ch.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    remove() {},
+  });
+
+  const delayedP = makeMockEl("P");
+  delayedP.childNodes = [{ nodeType: 3, nodeValue: "Delayed expanded thought." }];
+  const raceDetails = makeMockEl("DIV");
+  const raceHeader = makeMockEl("DIV");
+  raceHeader.setAttribute("aria-expanded", "false");
+  raceHeader.setAttribute("aria-label", "Thinking");
+  raceHeader.nextElementSibling = raceDetails;
+  let headerClickCount = 0;
+  raceHeader.click = () => {
+    headerClickCount += 1;
+    if (headerClickCount === 1) {
+      setTimeout(() => {
+        raceHeader.setAttribute("aria-expanded", "true");
+        raceDetails.appendChild(delayedP);
+      }, 45);
+    }
+  };
+  const raceRow = makeMockEl("DIV");
+  raceRow.matches = (sel) => sel === 'div[data-v2-item-type="reasoning"]';
+  raceRow.appendChild(raceHeader);
+  raceRow.appendChild(raceDetails);
+  raceRow.getBoundingClientRect = () => ({ width: 200, height: 40, top: 20, bottom: 60 });
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMo = globalThis.MutationObserver;
+  const prevFetch = globalThis.fetch;
+  let webObserverCb = null;
+  globalThis.fetch = async () => {
+    throw new TypeError("CORS");
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      if (!webObserverCb) webObserverCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { lang: "ko" },
+    body: { tagName: "BODY" },
+    createElement: makeMockEl,
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [raceRow];
+      return [];
+    },
+  };
+
+  let cleanupRaceWeb = null;
+  try {
+    cleanupRaceWeb = new Function("host", combinedWeb)(raceHost.host);
+    const btn = raceHeader.querySelector(':scope > [data-t3x-tt="btn"]');
+    const fireClick = () => {
+      for (const h of btn.listeners.click || []) {
+        void h({ preventDefault() {}, stopPropagation() {} });
+      }
+    };
+    fireClick(); // Start expand + waitForBubbleContent (gen=0)
+    await new Promise((r) => setTimeout(r, 10));
+    fireClick(); // Stop stream while waiting (gen=1)
+    await new Promise((r) => setTimeout(r, 10));
+    fireClick(); // Restart stream immediately while still waiting (gen=1)
+
+    await new Promise((r) => setTimeout(r, 140));
+    raceHeader.setAttribute("aria-label", "Thought");
+    webObserverCb?.([{ type: "childList", target: raceDetails, addedNodes: [raceRow] }]);
+    await new Promise((r) => setTimeout(r, 250));
+
+    assert.equal(rpcPayloads.length, 1, `Expected stale expand waiter to be ignored so text translates once, got ${rpcPayloads.length}`);
+    assert.equal(rpcPayloads[0], "Delayed expanded thought.");
+  } finally {
+    cleanupRaceWeb?.();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMo;
+    globalThis.fetch = prevFetch;
+  }
+
+  // 3. [Low-1] Extended SSRF IPv6 / 0.0.0.0/8 / AWS IMDS / multi-% zone-ID checks
+  for (const blocked of [
+    "0.1.2.3",
+    "[::169.254.169.254]",
+    "[::a9fe:a9fe]",
+    "[64:ff9b:1::169.254.169.254]",
+    "[64:ff9b::]",
+    "[fd00:ec2::254]",
+    "[::ffff:169.254.169.254%25eth0%1]",
+  ]) {
+    assert.equal(utils.isBlockedAddressHost(blocked), true, `Expected ${blocked} to be blocked`);
+  }
+  assert.equal(utils.isBlockedAddressHost("[fd00::1]"), false);
+  assert.equal(utils.isBlockedAddressHost("[::1]"), false);
+
+  // 4. [Low-2] Direct OpenAI-compatible shares single deadline across thinking-suppress fallback
+  const origDateNow2 = Date.now;
+  let directClock = 0;
+  let directFetchCount = 0;
+  Date.now = () => {
+    directClock += 1;
+    if (directClock === 1) return 1_000; // deadlineAt = 2_000
+    if (directClock === 2) return 1_500; // first sendPost has 500ms
+    return 2_500; // retry expired
+  };
+  try {
+    await assert.rejects(
+      () =>
+        utils.translateWithOpenAiDirect(
+          "Hello",
+          {
+            endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+            model: "qwen2.5:7b",
+            targetLang: "ko",
+          },
+          {
+            fetchImpl: async () => {
+              directFetchCount += 1;
+              return { ok: false, status: 400, headers: new Map(), json: async () => ({}) };
+            },
+            timeoutMs: 1_000,
+          },
+        ),
+      (err) => err?.code === "ERR_TIMEOUT",
+    );
+    assert.equal(directFetchCount, 1);
+  } finally {
+    Date.now = origDateNow2;
+  }
+
+  // 5. [Low-3] TimeoutError DOMException localizes cleanly in Korean UI
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { formatTranslationError } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { formatTranslationError };`,
+  )(host);
+  const koTimeoutMsg = formatTranslationError(
+    new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    { uiLang: "ko" },
+  );
+  assert.match(koTimeoutMsg, /번역 요청 시간이 초과되었습니다\./);
+
+  // 6. [Low-4/5] Aborted signal skips Ollama RPC fallback; invalid LM Studio jobId rejected
+  let ollamaRpcCalls = 0;
+  const abortController = new AbortController();
+  abortController.abort();
+  const rpcAbortHost = createMockHost({
+    serverCallImpl: async () => {
+      ollamaRpcCalls += 1;
+      return { ok: true };
+    },
+  });
+  await assert.rejects(
+    () =>
+      utils.pullRecommendedOllamaModel(rpcAbortHost.host, "plamo-3-translate-0.8b-q4", {
+        fetchImpl: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+        signal: abortController.signal,
+      }),
+    (err) => err?.code === "ERR_OLLAMA_ABORTED",
+  );
+  assert.equal(ollamaRpcCalls, 0);
+
+  for (const badJobId of ["../evil", "bad/id"]) {
+    await assert.rejects(
+      () =>
+        utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q4", {
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({ status: "downloading", job_id: badJobId }),
+          }),
+        }),
+      (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+    );
+  }
+});

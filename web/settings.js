@@ -495,8 +495,10 @@ function Settings({ ui }) {
         : recOllamaEntry || recLmStudioEntry || null;
   const recCurrentlyActive =
     Boolean(recInstalledEntry) &&
-    normalizedEndpoint === recInstalledEntry.endpointUrl &&
-    settings.model === recInstalledEntry.model;
+    normalizedEndpoint.toLowerCase() ===
+      String(recInstalledEntry.endpointUrl || "").toLowerCase() &&
+    settings.model.trim().toLowerCase() ===
+      String(recInstalledEntry.model || "").trim().toLowerCase();
   const slotOptionSet = new Set([1, 2, 3, 4, 6, 8]);
   slotOptionSet.add(settings.localLlmConcurrency);
   if (slotInfo.slots >= 1) slotOptionSet.add(slotInfo.slots);
@@ -707,7 +709,8 @@ function Settings({ ui }) {
   };
 
   const handleDeleteRecommendedOllama = async () => {
-    if (ollamaPullState.busy) return;
+    if (installingRef.current || ollamaPullState.busy) return;
+    installingRef.current = true;
     const spec = selectedRecSpec;
     setRecCopyNotice("");
     setOllamaPullState({
@@ -751,6 +754,8 @@ function Settings({ ui }) {
         viaBackend: false,
         error: formatTranslationError(error, settings),
       });
+    } finally {
+      installingRef.current = false;
     }
   };
   const displayLabel =
