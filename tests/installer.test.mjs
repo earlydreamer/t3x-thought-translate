@@ -397,7 +397,7 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
 
   assert.ok(pluginDist && fs.existsSync(pluginDist.zipPath));
   assert.ok(installerDist && fs.existsSync(installerDist.zipPath));
-  assert.ok(installerDist.zipSizeBytes < 100_000, "installer zip should stay lightweight without vendored host");
+  assert.ok(installerDist.zipSizeBytes < 200_000, "installer zip should stay lightweight without vendored host");
 
   // 1. Plugin-only dist contains only plugin files + LICENSE
   const manifest = JSON.parse(

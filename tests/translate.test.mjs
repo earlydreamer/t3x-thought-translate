@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, getRecommendedOllamaModel, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -755,6 +755,8 @@ test("activate registers translate, clearCache, and status RPC handlers for the 
   assert.ok(handlers.has("translate"));
   assert.ok(handlers.has("clearCache"));
   assert.ok(handlers.has("detectLocalModels"));
+  assert.ok(handlers.has("pullOllamaModel"));
+  assert.ok(handlers.has("deleteOllamaModel"));
   assert.ok(handlers.has("status"));
 
   const st = await handlers.get("status")();
@@ -2593,6 +2595,24 @@ test("internal exceptions stay English/coded and presentation formatTranslationE
   assert.match(formatTranslationError(quotaErr, { uiLang: "ko" }), /일일 무료 번역 한도/);
   assert.match(formatTranslationError(quotaErr, { uiLang: "en" }), /daily free quota/i);
 
+  const unsupportedOllamaErr = Object.assign(new RangeError("Not allowlisted"), {
+    code: "ERR_OLLAMA_UNSUPPORTED_MODEL",
+  });
+  assert.match(formatTranslationError(unsupportedOllamaErr, { uiLang: "ko" }), /추천 Ollama/);
+  assert.match(formatTranslationError(unsupportedOllamaErr, { uiLang: "en" }), /allowlist/i);
+
+  const abortedOllamaErr = Object.assign(new Error("Cancelled"), {
+    code: "ERR_OLLAMA_ABORTED",
+  });
+  assert.match(formatTranslationError(abortedOllamaErr, { uiLang: "ko" }), /취소/);
+  assert.match(formatTranslationError(abortedOllamaErr, { uiLang: "en" }), /cancelled/i);
+
+  const pullFailedErr = Object.assign(new Error("HTTP 500"), {
+    code: "ERR_OLLAMA_PULL_FAILED",
+  });
+  assert.match(formatTranslationError(pullFailedErr, { uiLang: "ko" }), /내려받기에 실패.*HTTP 500/);
+  assert.match(formatTranslationError(pullFailedErr, { uiLang: "en" }), /Failed to pull.*HTTP 500/);
+
   const sourceFiles = [
     ...manifest.entries.web,
     manifest.entries.server,
@@ -2862,4 +2882,560 @@ test("non-Latin segments with English technical terms stay on document pivot ins
     URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
   }
+});
+
+test("recommended Ollama allowlist, model family detection, and official translation prompt builders work", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.RECOMMENDED_OLLAMA_MODELS.length, 3);
+  assert.equal(
+    utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q4")?.ollamaModel,
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+  );
+  assert.equal(
+    utils.getRecommendedOllamaModel("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M")?.id,
+    "hy-mt3-1.8b-q4",
+  );
+  assert.equal(utils.getRecommendedOllamaModel("llama3:latest"), null);
+
+  assert.equal(utils.detectTranslationModelFamily("hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M"), "plamo3");
+  assert.equal(utils.detectTranslationModelFamily("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("qwen2.5:14b"), "generic");
+
+  assert.equal(utils.toPlamoLangCode("zh-CN"), "zh-hans");
+  assert.equal(utils.toPlamoLangCode("zh-TW"), "zh-hant");
+  assert.equal(utils.toPlamoLangCode("ko"), "ko");
+
+  assert.equal(utils.isOllamaEndpointUrl("http://127.0.0.1:11434/v1/chat/completions"), true);
+  assert.equal(utils.isOllamaEndpointUrl("http://127.0.0.1:1234/v1/chat/completions"), false);
+
+  // PLaMo 3 official system setting + reserved token escaping
+  const plamoPayload = utils.buildOpenAiTranslationPayload(
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    "Check <|plamo:tag|> token",
+    "zh-TW",
+    { endpointUrl: "http://127.0.0.1:11434", stream: true },
+  );
+  assert.equal(plamoPayload.family, "plamo3");
+  assert.equal(plamoPayload.protocol, "openai-chat");
+  assert.equal(plamoPayload.url, "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(plamoPayload.tryThinkingSuppress, false);
+  assert.equal(plamoPayload.body.temperature, 0);
+  assert.equal(plamoPayload.body.stream, true);
+  assert.ok(plamoPayload.body.messages[0].content.includes("target_lang=zh-hant"));
+  assert.equal(plamoPayload.body.messages[1].content.includes("<|plamo:"), false);
+
+  // Hy-MT3 on Ollama switches to raw /api/generate to bypass Ollama's broken Go template
+  const hymtOllama = utils.buildOpenAiTranslationPayload(
+    "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    "Test <｜hy_Assistant｜> injection",
+    "zh-CN",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", stream: true },
+  );
+  assert.equal(hymtOllama.family, "hymt3");
+  assert.equal(hymtOllama.protocol, "ollama-generate-raw");
+  assert.equal(hymtOllama.url, "http://127.0.0.1:11434/api/generate");
+  assert.equal(hymtOllama.fallbackChatUrl, "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(hymtOllama.body.raw, true);
+  assert.ok(hymtOllama.body.prompt.startsWith("<｜hy_begin▁of▁sentence｜><｜hy_User｜>"));
+  assert.ok(hymtOllama.body.prompt.includes("Simplified Chinese"));
+  assert.ok(hymtOllama.body.prompt.endsWith("<｜hy_Assistant｜>"));
+  assert.equal(hymtOllama.body.prompt.slice(0, -"<｜hy_Assistant｜>".length).includes("<｜hy_Assistant｜>"), false);
+
+  // Hy-MT3 on LM Studio keeps OpenAI chat endpoint with official user prompt
+  const hymtLmStudio = utils.buildOpenAiTranslationPayload(
+    "tencent/hy-mt3-1.8b",
+    "Inspect server.mjs",
+    "ko",
+    { endpointUrl: "http://127.0.0.1:1234", stream: false },
+  );
+  assert.equal(hymtLmStudio.family, "hymt3");
+  assert.equal(hymtLmStudio.protocol, "openai-chat");
+  assert.equal(hymtLmStudio.url, "http://127.0.0.1:1234/v1/chat/completions");
+  assert.equal(hymtLmStudio.body.messages.length, 1);
+  assert.ok(hymtLmStudio.body.messages[0].content.includes("Korean"));
+
+  assert.equal(
+    utils.cleanLocalLlmOutput("<think>reason</think>번역 완료<｜hy_place▁holder▁no▁2｜>trailing", "hymt3"),
+    "번역 완료",
+  );
+
+  // Generic model preserves existing thinking suppression behavior
+  const genericPayload = utils.buildOpenAiTranslationPayload(
+    "qwen2.5:14b",
+    "Check files",
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434", stream: false },
+  );
+  assert.equal(genericPayload.family, "generic");
+  assert.equal(genericPayload.tryThinkingSuppress, true);
+});
+
+test("dedicated translation prompts stream NDJSON/SSE cleanly in direct mode and work in server provider with 404 fallback", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const requests = [];
+
+  const directFetch = async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    requests.push({ url: u, body });
+
+    if (u.endsWith("/api/generate") && body.model.includes("Hy-MT3") && body.stream) {
+      const enc = new TextEncoder();
+      const lines = [
+        JSON.stringify({ response: "번역된 ", done: false }) + "\n",
+        JSON.stringify({ response: "결과<｜hy_place▁holder▁no▁2｜>ignored", done: true }) + "\n",
+      ];
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const l of lines) ctrl.enqueue(enc.encode(l));
+          ctrl.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    }
+
+    if (u.endsWith("/api/generate") && body.prompt.includes("TRIGGER_404")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.endsWith("/v1/chat/completions") && body.model.includes("Hy-MT3")) {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "폴백 채팅 번역 결과" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("/v1/chat/completions") && body.model.includes("plamo-3")) {
+      assert.equal(body.chat_template_kwargs, undefined);
+      assert.equal(body.reasoning_effort, undefined);
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "PLaMo 서버 번역" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  // 1. Direct client NDJSON streaming for Hy-MT3 on Ollama
+  const deltas = [];
+  const hymtStream = await utils.translateWithOpenAiDirect(
+    "Check server.mjs",
+    {
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    },
+    { fetchImpl: directFetch, onDelta: (p) => deltas.push(p) },
+  );
+  assert.equal(hymtStream, "번역된 결과");
+  assert.deepEqual(deltas, ["번역된 ", "번역된 결과"]);
+
+  // 2. Direct client falls back from /api/generate 404 to /v1/chat/completions
+  const fallbackOut = await utils.translateWithOpenAiDirect(
+    "TRIGGER_404 fallback check",
+    {
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    },
+    { fetchImpl: directFetch },
+  );
+  assert.equal(fallbackOut, "폴백 채팅 번역 결과");
+
+  // 3. Server provider runs PLaMo 3 official prompt without thinking-suppress fields and Hy-MT3 raw
+  const serverRequests = [];
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      const body = JSON.parse(init.body);
+      serverRequests.push({ url: u, body });
+      if (u.endsWith("/api/generate")) {
+        return new Response(JSON.stringify({ response: "서버 Hy-MT3 raw 번역" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return directFetch(url, init);
+    },
+  });
+
+  try {
+    const rPlamo = await service.translate({
+      text: "Check server.mjs",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434",
+      model: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+      targetLang: "ko",
+    });
+    assert.equal(rPlamo.translatedText, "PLaMo 서버 번역");
+    assert.ok(serverRequests[0].body.messages[0].content.startsWith("[plamo-translate]"));
+
+    const rHy = await service.translate({
+      text: "Check server.mjs",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    });
+    assert.equal(rHy.translatedText, "서버 Hy-MT3 raw 번역");
+    assert.equal(serverRequests[1].url, "http://127.0.0.1:11434/api/generate");
+    assert.equal(serverRequests[1].body.raw, true);
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("server pullOllamaModel and deleteOllamaModel enforce allowlist, pinned loopback URL, and error handling", async () => {
+  const calls = [];
+  let pullMode = "ok";
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), method: init.method, redirect: init.redirect, body: JSON.parse(init.body) });
+      if (String(url).endsWith("/api/pull")) {
+        if (pullMode === "upstream-error") {
+          return new Response(JSON.stringify({ error: "pull manifest failed" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ status: "success" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (String(url).endsWith("/api/delete")) {
+        if (calls.filter((c) => c.url.endsWith("/api/delete")).length >= 2) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => service.pullOllamaModel({ modelId: "arbitrary-unlisted:70b" }),
+      (err) => err?.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+    await assert.rejects(
+      () => service.deleteOllamaModel({ modelId: "arbitrary-unlisted:70b" }),
+      (err) => err?.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+
+    const pullRes = await service.pullOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(pullRes.ok, true);
+    assert.equal(pullRes.model, "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M");
+    assert.equal(pullRes.endpointUrl, "http://127.0.0.1:11434/v1/chat/completions");
+    assert.equal(calls[0].url, "http://127.0.0.1:11434/api/pull");
+    assert.equal(calls[0].redirect, "error");
+    assert.equal(calls[0].body.stream, false);
+
+    pullMode = "upstream-error";
+    await assert.rejects(
+      () => service.pullOllamaModel({ modelId: "plamo-3-translate-0.8b-q3" }),
+      (err) => err?.code === "ERR_OLLAMA_PULL_FAILED",
+    );
+
+    const delOk = await service.deleteOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(delOk.ok, true);
+    assert.equal(delOk.deleted, true);
+
+    const delMissing = await service.deleteOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(delMissing.ok, true);
+    assert.equal(delMissing.deleted, false);
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("client pullRecommendedOllamaModel handles direct NDJSON progress, 403 backend fallback, abort, and delete", async () => {
+  const backendCalls = [];
+  const { host } = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      backendCalls.push({ name, payload });
+      if (name === "pullOllamaModel") {
+        return {
+          ok: true,
+          modelId: payload.modelId,
+          model: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+          endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+          status: "success",
+        };
+      }
+      if (name === "deleteOllamaModel") {
+        return { ok: true, deleted: true, modelId: payload.modelId };
+      }
+      throw new Error(`Unexpected RPC: ${name}`);
+    },
+  });
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.getOllamaInstallInfo("Win32").command, "winget install Ollama.Ollama");
+  assert.equal(utils.getOllamaInstallInfo("MacIntel").command, "brew install ollama");
+  assert.equal(
+    utils.getOllamaInstallInfo("Linux x86_64").command,
+    "curl -fsSL https://ollama.com/install.sh | sh",
+  );
+
+  // 1. Direct NDJSON progress streaming
+  const progressEvents = [];
+  const directOk = await utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4", {
+    onProgress: (p) => progressEvents.push(p),
+    fetchImpl: async (url) => {
+      assert.equal(url, "http://127.0.0.1:11434/api/pull");
+      const enc = new TextEncoder();
+      const lines = [
+        JSON.stringify({ status: "downloading", completed: 250, total: 1000 }) + "\n",
+        JSON.stringify({ status: "verifying", completed: 1000, total: 1000 }) + "\n",
+        JSON.stringify({ status: "success" }) + "\n",
+      ];
+      return new Response(
+        new ReadableStream({
+          start(ctrl) {
+            for (const l of lines) ctrl.enqueue(enc.encode(l));
+            ctrl.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+      );
+    },
+  });
+  assert.equal(directOk.via, "direct");
+  assert.equal(progressEvents[0].percent, 25);
+  assert.equal(progressEvents[1].percent, 100);
+  assert.equal(backendCalls.length, 0);
+
+  // 2. Direct HTTP 403 falls back cleanly to backend RPC
+  const fbProgress = [];
+  const fbRes = await utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q3", {
+    onProgress: (p) => fbProgress.push(p.status),
+    fetchImpl: async () => new Response("Forbidden", { status: 403 }),
+  });
+  assert.equal(fbRes.via, "server");
+  assert.equal(fbProgress[0], "backend-pulling");
+  assert.equal(backendCalls.length, 1);
+
+  // 3. User abort raises ERR_OLLAMA_ABORTED without invoking backend fallback
+  const controller = new AbortController();
+  await assert.rejects(
+    () =>
+      utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4", {
+        signal: controller.signal,
+        fetchImpl: async () => {
+          controller.abort();
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          throw e;
+        },
+      }),
+    (err) => err?.code === "ERR_OLLAMA_ABORTED",
+  );
+  assert.equal(backendCalls.length, 1);
+
+  // 4. Delete uses backend RPC and falls back to direct DELETE when backend unavailable
+  const delRpc = await utils.deleteRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4");
+  assert.equal(delRpc.deleted, true);
+
+  const mockNoRpc = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+  let directDeleteMethod = "";
+  const delDirect = await utils.deleteRecommendedOllamaModel(mockNoRpc.host, "plamo-3-translate-0.8b-q4", {
+    fetchImpl: async (url, init) => {
+      directDeleteMethod = init.method;
+      assert.equal(url, "http://127.0.0.1:11434/api/delete");
+      return new Response("", { status: 200 });
+    },
+  });
+  assert.equal(directDeleteMethod, "DELETE");
+  assert.equal(delDirect.deleted, true);
+});
+
+test("Settings UI shows Ollama install guide when no engine detected, recommended models when Ollama detected, and hides both for LM Studio", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
+  const ui = {
+    Section: "Section",
+    Row: "Row",
+    Select: "Select",
+    SelectTrigger: "SelectTrigger",
+    SelectValue: "SelectValue",
+    SelectPopup: "SelectPopup",
+    SelectItem: "SelectItem",
+    Switch: "Switch",
+    Input: "Input",
+    Button: "Button",
+  };
+
+  async function renderSettingsRows(scanResult) {
+    const store = new Map([
+      [
+        "settings",
+        {
+          uiLang: "ko",
+          engine: "openai-compatible",
+          fallbackEngine: "none",
+          targetLang: "ko",
+        },
+      ],
+    ]);
+    const states = [];
+    const refs = [];
+    const pendingEffects = [];
+    let stateCursor = 0;
+    let refCursor = 0;
+    let effectCursor = 0;
+    const prevEffectsDeps = [];
+
+    const statefulReact = {
+      Fragment: Symbol.for("react.fragment"),
+      createElement(type, props, ...children) {
+        return { type, props: props ?? null, children };
+      },
+      useState(init) {
+        const idx = stateCursor++;
+        if (idx >= states.length) {
+          states.push(typeof init === "function" ? init() : init);
+        }
+        return [
+          states[idx],
+          (upd) => {
+            states[idx] = typeof upd === "function" ? upd(states[idx]) : upd;
+          },
+        ];
+      },
+      useRef(init) {
+        const idx = refCursor++;
+        if (idx >= refs.length) refs.push({ current: init });
+        return refs[idx];
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useEffect(fn, deps) {
+        const idx = effectCursor++;
+        const prev = prevEffectsDeps[idx];
+        const changed =
+          !deps ||
+          !prev ||
+          deps.length !== prev.length ||
+          deps.some((d, i) => !Object.is(d, prev[i]));
+        prevEffectsDeps[idx] = deps;
+        if (changed) pendingEffects.push(fn);
+      },
+    };
+
+    let settingsComponent = null;
+    const testHost = {
+      React: statefulReact,
+      h: statefulReact.createElement,
+      register() {
+        return () => {};
+      },
+      settings(Comp) {
+        settingsComponent = Comp;
+      },
+      storage: {
+        get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+        set: (k, v) => {
+          store.set(k, v);
+          return Promise.resolve();
+        },
+        subscribe: () => () => {},
+        use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      },
+      server: {
+        call: async (name) => {
+          if (name === "detectLocalModels") return scanResult;
+          throw new Error(`Unexpected RPC ${name}`);
+        },
+      },
+      useLang: () => "ko",
+      lang: () => "ko",
+      t: (_z, e) => e,
+    };
+
+    const cleanup = new Function("host", combined)(testHost);
+    try {
+      const renderOnce = () => {
+        stateCursor = 0;
+        refCursor = 0;
+        effectCursor = 0;
+        return settingsComponent({ ui });
+      };
+      renderOnce();
+      while (pendingEffects.length > 0) {
+        const eff = pendingEffects.shift();
+        eff();
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      const tree = renderOnce();
+      const rowTitles = [];
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "Row" && node.props?.title) {
+          rowTitles.push(node.props.title);
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) walk(ch);
+        }
+      };
+      walk(tree);
+      return rowTitles;
+    } finally {
+      if (typeof cleanup === "function") cleanup();
+    }
+  }
+
+  // 1. No engine detected -> shows Ollama install guide, hides recommended models
+  const emptyRows = await renderSettingsRows({
+    models: [],
+    detectedEngines: [],
+    diagnostics: [],
+  });
+  assert.ok(emptyRows.includes("로컬 LLM 엔진 설치 (Ollama)"));
+  assert.equal(emptyRows.includes("추천 경량 번역 모델 (Ollama)"), false);
+
+  // 2. Ollama detected -> hides install guide, shows recommended models
+  const ollamaRows = await renderSettingsRows({
+    models: [
+      {
+        engine: "Ollama",
+        endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        model: "qwen2.5:14b",
+        label: "Ollama · qwen2.5:14b",
+      },
+    ],
+    detectedEngines: ["Ollama"],
+    diagnostics: [],
+  });
+  assert.equal(ollamaRows.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  assert.ok(ollamaRows.includes("추천 경량 번역 모델 (Ollama)"));
+
+  // 3. Only LM Studio detected -> hides both Ollama install guide and Ollama recommended pull UI
+  const lmRows = await renderSettingsRows({
+    models: [
+      {
+        engine: "LM Studio",
+        endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        model: "google/gemma-4-e4b",
+        label: "LM Studio · google/gemma-4-e4b",
+      },
+    ],
+    detectedEngines: ["LM Studio"],
+    diagnostics: [],
+  });
+  assert.equal(lmRows.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  assert.equal(lmRows.includes("추천 경량 번역 모델 (Ollama)"), false);
 });

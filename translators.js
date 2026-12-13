@@ -227,7 +227,7 @@ async function translateWithMyMemoryDirect(
 
 // Cancel the underlying stream immediately when AbortController fires so timed-out local LLM
 // generations cannot keep streaming stale deltas (타임아웃 시 SSE 스트림 즉시 중단 및 stale 델타 차단).
-async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
+async function readOpenAiSseStream(res, onDelta, { signal = null, family = "generic" } = {}) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
@@ -264,7 +264,7 @@ async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
     const piece = extractOpenAiDeltaText(parsed);
     if (!piece) return;
     rawAccum += piece;
-    const clean = stripThinkPrefix(rawAccum);
+    const clean = cleanLocalLlmOutput(rawAccum, family, { trim: false });
     if (clean && clean !== lastEmitted && !signal?.aborted) {
       lastEmitted = clean;
       try {
@@ -310,7 +310,103 @@ async function readOpenAiSseStream(res, onDelta, { signal = null } = {}) {
     }
   }
 
-  return stripThinkPrefix(rawAccum).trim();
+  return cleanLocalLlmOutput(rawAccum, family);
+}
+
+async function readOllamaNdjsonStream(res, onDelta, { signal = null, family = "generic" } = {}) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let rawAccum = "";
+  let lastEmitted = "";
+
+  const onAbort = () => {
+    try {
+      reader.cancel(signal?.reason).catch(() => {});
+    } catch {
+      // Ignore cancel error
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  const processLine = (line) => {
+    if (signal?.aborted) return;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (typeof parsed?.error === "string" && parsed.error.trim()) {
+      throw createCodedError(
+        Error,
+        "ERR_UPSTREAM_HTTP",
+        `Ollama stream error: ${parsed.error.trim()}`,
+      );
+    }
+    const piece =
+      typeof parsed?.response === "string"
+        ? parsed.response
+        : typeof parsed?.message?.content === "string"
+          ? parsed.message.content
+          : "";
+    if (!piece) return;
+    rawAccum += piece;
+    const clean = cleanLocalLlmOutput(rawAccum, family, { trim: false });
+    if (clean && clean !== lastEmitted && !signal?.aborted) {
+      lastEmitted = clean;
+      try {
+        onDelta(clean);
+      } catch {
+        // Ignore UI callback errors while reading NDJSON stream
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) break;
+      const { value, done } = await reader.read();
+      if (done || signal?.aborted) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx;
+      while ((nlIdx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        processLine(line);
+      }
+    }
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
+      }
+    }
+  } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock?.();
+    } catch {
+      // Ignore release errors
+    }
+  }
+
+  return cleanLocalLlmOutput(rawAccum, family);
 }
 
 async function translateWithOpenAiDirect(
@@ -325,7 +421,6 @@ async function translateWithOpenAiDirect(
       "fetch is unavailable for direct OpenAI-compatible translation.",
     );
   }
-  const parsedUrl = new URL(resolveOpenAiChatUrl(settings.endpointUrl, "endpointUrl"));
   const model = typeof settings.model === "string" ? settings.model.trim() : "";
   if (!model) {
     throw createCodedError(
@@ -336,34 +431,22 @@ async function translateWithOpenAiDirect(
   }
 
   const wantStream = typeof onDelta === "function";
-  const headers = { "Content-Type": "application/json" };
-  if (wantStream) {
-    headers.Accept = "text/event-stream, application/json";
-  }
-  const baseBody = {
-    model,
-    temperature: 0.1,
-    ...(wantStream ? { stream: true } : {}),
-    messages: [
-      {
-        role: "system",
-        content:
-          `Translate the following reasoning/thought text into ${settings.targetLang}. ` +
-          `Preserve file paths, CLI commands, code identifiers, error messages, and Markdown formatting verbatim. ` +
-          `Output only the translated text with no extra commentary.`,
-      },
-      {
-        role: "user",
-        content: text,
-      },
-    ],
-  };
+  const payload = buildOpenAiTranslationPayload(model, text, settings.targetLang, {
+    endpointUrl: settings.endpointUrl,
+    stream: wantStream,
+  });
+  let activeUrl = new URL(payload.url);
 
-  const sendPost = async (bodyObj) => {
+  const sendPost = async (targetUrl, bodyObj) => {
+    const parsedTarget = new URL(targetUrl);
+    const headers = { "Content-Type": "application/json" };
+    if (wantStream) {
+      headers.Accept = "text/event-stream, application/x-ndjson, application/json";
+    }
     try {
       return await fetchWithTimeout(
         fetchImpl,
-        parsedUrl.toString(),
+        targetUrl,
         {
           method: "POST",
           headers,
@@ -374,20 +457,20 @@ async function translateWithOpenAiDirect(
       );
     } catch (error) {
       if (error instanceof TypeError || /failed to fetch/i.test(String(error?.message ?? ""))) {
-        if (isMixedContentUrl(parsedUrl.toString())) {
+        if (isMixedContentUrl(targetUrl)) {
           throw createCodedError(
             Error,
             "ERR_MIXED_CONTENT",
-            `Blocked by browser Mixed Content policy for plain HTTP (${parsedUrl.origin}). ` +
+            `Blocked by browser Mixed Content policy for plain HTTP (${parsedTarget.origin}). ` +
               `Use an HTTPS URL (e.g. via tailscale serve) or ensure the t3x-server backend is active.`,
             { cause: error },
           );
         }
-        if (isLocalHostname(parsedUrl.hostname)) {
+        if (isLocalHostname(parsedTarget.hostname)) {
           throw createCodedError(
             Error,
             "ERR_NETWORK_UNREACHABLE",
-            `Could not reach ${parsedUrl.origin} (server offline or blocked by CORS). ` +
+            `Could not reach ${parsedTarget.origin} (server offline or blocked by CORS). ` +
               `Make sure the local server is running and allows CORS (for Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:*).`,
             { cause: error },
           );
@@ -395,7 +478,7 @@ async function translateWithOpenAiDirect(
         throw createCodedError(
           Error,
           "ERR_NETWORK_UNREACHABLE",
-          `Could not reach ${parsedUrl.origin} (network error or blocked by browser CORS).`,
+          `Could not reach ${parsedTarget.origin} (network error or blocked by browser CORS).`,
           { cause: error },
         );
       }
@@ -403,21 +486,34 @@ async function translateWithOpenAiDirect(
     }
   };
 
-  // Disable thinking/CoT tokens on reasoning-capable local models (llama.cpp/vLLM + LM Studio/Ollama) for fast translation.
-  let res = await sendPost({
-    ...baseBody,
-    chat_template_kwargs: { enable_thinking: false },
-    reasoning_effort: "none",
-  });
-  if (res.status === 400 || res.status === 422) {
-    res = await sendPost(baseBody);
+  let res;
+  let usedChatFallback = false;
+  if (payload.protocol === "ollama-generate-raw") {
+    res = await sendPost(payload.url, payload.body);
+    if (res.status === 404 && payload.fallbackChatUrl) {
+      usedChatFallback = true;
+      activeUrl = new URL(payload.fallbackChatUrl);
+      res = await sendPost(payload.fallbackChatUrl, payload.fallbackChatBody);
+    }
+  } else if (payload.tryThinkingSuppress) {
+    // Disable thinking/CoT tokens on reasoning-capable local models (llama.cpp/vLLM + LM Studio/Ollama) for fast translation.
+    res = await sendPost(payload.url, {
+      ...payload.body,
+      chat_template_kwargs: { enable_thinking: false },
+      reasoning_effort: "none",
+    });
+    if (res.status === 400 || res.status === 422) {
+      res = await sendPost(payload.url, payload.body);
+    }
+  } else {
+    res = await sendPost(payload.url, payload.body);
   }
 
-  if (res.status === 403 && isLocalHostname(parsedUrl.hostname)) {
+  if (res.status === 403 && isLocalHostname(activeUrl.hostname)) {
     throw createCodedError(
       Error,
       "ERR_UPSTREAM_HTTP",
-      `Local server ${parsedUrl.origin} rejected the browser request (HTTP 403). ` +
+      `Local server ${activeUrl.origin} rejected the browser request (HTTP 403). ` +
         `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
       { status: res.status },
     );
@@ -441,7 +537,10 @@ async function translateWithOpenAiDirect(
     const streamController =
       typeof AbortController === "function" ? new AbortController() : null;
     const streamed = await withTimeout(
-      readOpenAiSseStream(res, onDelta, { signal: streamController?.signal }),
+      readOpenAiSseStream(res, onDelta, {
+        signal: streamController?.signal,
+        family: payload.family,
+      }),
       timeoutMs,
       "Local/private LLM stream timed out.",
       streamController,
@@ -456,8 +555,43 @@ async function translateWithOpenAiDirect(
     return streamed;
   }
 
+  if (
+    wantStream &&
+    payload.protocol === "ollama-generate-raw" &&
+    !usedChatFallback &&
+    res.body &&
+    typeof res.body.getReader === "function" &&
+    (contentType.includes("ndjson") || contentType.includes("stream"))
+  ) {
+    const streamController =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const streamed = await withTimeout(
+      readOllamaNdjsonStream(res, onDelta, {
+        signal: streamController?.signal,
+        family: payload.family,
+      }),
+      timeoutMs,
+      "Local/private LLM stream timed out.",
+      streamController,
+    );
+    if (!streamed) {
+      throw createCodedError(
+        Error,
+        "ERR_EMPTY_RESPONSE",
+        "Ollama endpoint returned empty stream.",
+      );
+    }
+    return streamed;
+  }
+
   const data = await res.json();
-  const translated = extractOpenAiContent(data);
+  const rawOutput =
+    payload.protocol === "ollama-generate-raw" && !usedChatFallback
+      ? typeof data?.response === "string"
+        ? data.response
+        : extractOpenAiContent(data)
+      : extractOpenAiContent(data);
+  const translated = cleanLocalLlmOutput(rawOutput, payload.family);
   if (!translated) {
     throw createCodedError(
       Error,
@@ -1015,6 +1149,340 @@ async function detectLocalModels(host, customEndpointUrl = "", options = {}) {
     ...direct,
     backendUnavailable,
   };
+}
+
+function getOllamaInstallInfo(platformHint = "") {
+  const hint =
+    String(
+      platformHint ||
+        (typeof navigator !== "undefined"
+          ? navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || ""
+          : ""),
+    ).trim();
+  if (/mac/i.test(hint)) {
+    return {
+      os: "macos",
+      command: "brew install ollama",
+      downloadUrl: "https://ollama.com/download",
+    };
+  }
+  if (/linux/i.test(hint) && !/android/i.test(hint)) {
+    return {
+      os: "linux",
+      command: "curl -fsSL https://ollama.com/install.sh | sh",
+      downloadUrl: "https://ollama.com/download",
+    };
+  }
+  return {
+    os: "windows",
+    command: "winget install Ollama.Ollama",
+    downloadUrl: "https://ollama.com/download",
+  };
+}
+
+// Pull an allowlisted translation model from local Ollama (direct NDJSON stream first, backend RPC fallback on 403/CORS)
+// (로컬 Ollama 허용 모델 내려받기 — 1차 direct NDJSON 진행률 스트리밍, 403/CORS 차단 시 백엔드 RPC 폴백).
+async function pullRecommendedOllamaModel(
+  host,
+  modelId,
+  { fetchImpl = globalThis.fetch, onProgress = null, signal = null } = {},
+) {
+  const spec = getRecommendedOllamaModel(modelId);
+  if (!spec) {
+    throw createCodedError(
+      RangeError,
+      "ERR_OLLAMA_UNSUPPORTED_MODEL",
+      "Requested model is not in the recommended Ollama allowlist.",
+    );
+  }
+  if (signal?.aborted) {
+    throw createCodedError(
+      Error,
+      "ERR_OLLAMA_ABORTED",
+      "Ollama model download was cancelled.",
+    );
+  }
+
+  let directFailure = null;
+  if (typeof fetchImpl === "function") {
+    try {
+      const res = await fetchImpl(`${LOCAL_OLLAMA_BASE_URL}/api/pull`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: spec.ollamaModel, stream: true }),
+        ...(signal ? { signal } : {}),
+      });
+      if (res.status === 403) {
+        directFailure = createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `Local server ${LOCAL_OLLAMA_BASE_URL} rejected the browser request (HTTP 403). ` +
+            `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
+          { status: 403 },
+        );
+      } else if (!res.ok) {
+        throw createCodedError(
+          Error,
+          "ERR_UPSTREAM_HTTP",
+          `Ollama pull returned HTTP ${res.status} for ${spec.ollamaModel}`,
+          { status: res.status },
+        );
+      } else if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let lastStatus = "success";
+
+        const onAbort = () => {
+          try {
+            reader.cancel(signal?.reason).catch(() => {});
+          } catch {
+            // Ignore cancel error
+          }
+        };
+        if (signal && typeof signal.addEventListener === "function") {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        const handlePullLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let parsed;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            return;
+          }
+          if (typeof parsed?.error === "string" && parsed.error.trim()) {
+            throw createCodedError(
+              Error,
+              "ERR_OLLAMA_PULL_FAILED",
+              `Ollama pull failed for ${spec.ollamaModel}: ${parsed.error.trim()}`,
+            );
+          }
+          const completed = Number(parsed?.completed) || 0;
+          const total = Number(parsed?.total) || spec.sizeBytes || 0;
+          const percent =
+            total > 0 && completed > 0
+              ? Math.min(100, Math.round((completed / total) * 100))
+              : null;
+          lastStatus = typeof parsed?.status === "string" ? parsed.status : lastStatus;
+          if (typeof onProgress === "function") {
+            try {
+              onProgress({ status: lastStatus, completed, total, percent });
+            } catch {
+              // Ignore UI progress error
+            }
+          }
+        };
+
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              throw createCodedError(
+                Error,
+                "ERR_OLLAMA_ABORTED",
+                "Ollama model download was cancelled.",
+              );
+            }
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nlIdx;
+            while ((nlIdx = buffer.indexOf("\n")) >= 0) {
+              const line = buffer.slice(0, nlIdx);
+              buffer = buffer.slice(nlIdx + 1);
+              handlePullLine(line);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const line of buffer.split(/\r?\n/)) {
+              handlePullLine(line);
+            }
+          }
+        } finally {
+          if (signal && typeof signal.removeEventListener === "function") {
+            signal.removeEventListener("abort", onAbort);
+          }
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+          }
+          try {
+            reader.releaseLock?.();
+          } catch {
+            // Ignore release error
+          }
+        }
+
+        if (signal?.aborted) {
+          throw createCodedError(
+            Error,
+            "ERR_OLLAMA_ABORTED",
+            "Ollama model download was cancelled.",
+          );
+        }
+        return {
+          ok: true,
+          modelId: spec.id,
+          model: spec.ollamaModel,
+          endpointUrl: LOCAL_OLLAMA_CHAT_URL,
+          status: lastStatus,
+          via: "direct",
+        };
+      } else {
+        const data = await res.json();
+        if (typeof data?.error === "string" && data.error.trim()) {
+          throw createCodedError(
+            Error,
+            "ERR_OLLAMA_PULL_FAILED",
+            `Ollama pull failed for ${spec.ollamaModel}: ${data.error.trim()}`,
+          );
+        }
+        return {
+          ok: true,
+          modelId: spec.id,
+          model: spec.ollamaModel,
+          endpointUrl: LOCAL_OLLAMA_CHAT_URL,
+          status: typeof data?.status === "string" ? data.status : "success",
+          via: "direct",
+        };
+      }
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError" || err?.code === "ERR_OLLAMA_ABORTED") {
+        throw createCodedError(
+          Error,
+          "ERR_OLLAMA_ABORTED",
+          "Ollama model download was cancelled.",
+          { cause: err },
+        );
+      }
+      if (err instanceof TypeError || /failed to fetch/i.test(String(err?.message ?? ""))) {
+        directFailure = createCodedError(
+          Error,
+          "ERR_NETWORK_UNREACHABLE",
+          `Could not reach ${LOCAL_OLLAMA_BASE_URL} (server offline or blocked by CORS). ` +
+            `For Ollama, set OLLAMA_ORIGINS=t3code://app,http://127.0.0.1:* and restart Ollama.`,
+          { cause: err },
+        );
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    directFailure = createCodedError(
+      Error,
+      "ERR_FETCH_UNAVAILABLE",
+      "fetch is unavailable for direct Ollama model pull.",
+    );
+  }
+
+  if (host?.server && typeof host.server.call === "function") {
+    if (typeof onProgress === "function") {
+      try {
+        onProgress({
+          status: "backend-pulling",
+          completed: 0,
+          total: spec.sizeBytes,
+          percent: null,
+        });
+      } catch {
+        // Ignore UI callback error
+      }
+    }
+    try {
+      const res = await host.server.call("pullOllamaModel", { modelId: spec.id });
+      return {
+        ...res,
+        via: "server",
+      };
+    } catch (rpcErr) {
+      if (!isServerUnavailableError(rpcErr)) {
+        throw rpcErr;
+      }
+    }
+  }
+
+  throw directFailure;
+}
+
+async function deleteRecommendedOllamaModel(
+  host,
+  modelId,
+  { fetchImpl = globalThis.fetch } = {},
+) {
+  const spec = getRecommendedOllamaModel(modelId);
+  if (!spec) {
+    throw createCodedError(
+      RangeError,
+      "ERR_OLLAMA_UNSUPPORTED_MODEL",
+      "Requested model is not in the recommended Ollama allowlist.",
+    );
+  }
+
+  if (host?.server && typeof host.server.call === "function") {
+    try {
+      return await host.server.call("deleteOllamaModel", { modelId: spec.id });
+    } catch (rpcErr) {
+      if (!isServerUnavailableError(rpcErr)) {
+        throw rpcErr;
+      }
+    }
+  }
+
+  if (typeof fetchImpl !== "function") {
+    throw createCodedError(
+      Error,
+      "ERR_FETCH_UNAVAILABLE",
+      "fetch is unavailable for direct Ollama model deletion.",
+    );
+  }
+
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      fetchImpl,
+      `${LOCAL_OLLAMA_BASE_URL}/api/delete`,
+      {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: spec.ollamaModel }),
+      },
+      15000,
+      "Ollama delete request timed out.",
+    );
+  } catch (err) {
+    if (err instanceof TypeError || /failed to fetch/i.test(String(err?.message ?? ""))) {
+      throw createCodedError(
+        Error,
+        "ERR_NETWORK_UNREACHABLE",
+        `Could not reach ${LOCAL_OLLAMA_BASE_URL} (server offline or blocked by CORS).`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+
+  if (res.status === 404) {
+    return { ok: true, deleted: false, modelId: spec.id, model: spec.ollamaModel };
+  }
+  if (res.status === 403) {
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_HTTP",
+      `Local server ${LOCAL_OLLAMA_BASE_URL} rejected the browser request (HTTP 403).`,
+      { status: 403 },
+    );
+  }
+  if (!res.ok) {
+    throw createCodedError(
+      Error,
+      "ERR_UPSTREAM_HTTP",
+      `Ollama delete returned HTTP ${res.status} for ${spec.ollamaModel}`,
+      { status: res.status },
+    );
+  }
+  return { ok: true, deleted: true, modelId: spec.id, model: spec.ollamaModel };
 }
 
 function findStreamCommitBoundary(text) {

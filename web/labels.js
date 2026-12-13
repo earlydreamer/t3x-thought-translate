@@ -41,6 +41,21 @@ const FALLBACK_ENGINE_LABELS = {
   },
 };
 
+const RECOMMENDED_OLLAMA_LABELS = {
+  "plamo-3-translate-0.8b-q4": {
+    ko: "PLaMo 3 0.8B (Q4 · 547 MB · 추천)",
+    en: "PLaMo 3 0.8B (Q4 · 547 MB · Recommended)",
+  },
+  "plamo-3-translate-0.8b-q3": {
+    ko: "PLaMo 3 0.8B (Q3 · 464 MB · 초경량)",
+    en: "PLaMo 3 0.8B (Q3 · 464 MB · Ultra-light)",
+  },
+  "hy-mt3-1.8b-q4": {
+    ko: "Hy-MT3 1.8B (Q4 · 1.29 GB · 102언어)",
+    en: "Hy-MT3 1.8B (Q4 · 1.29 GB · 102 langs)",
+  },
+};
+
 // Keep language selector entries in each language's native endonym (각 언어의 자국어 표기 유지).
 const TARGET_LANGS = [
   { id: "ko", label: "한국어 (ko)" },
@@ -124,6 +139,27 @@ function formatTranslationError(error, settings) {
     return uiLabel(
       "MyMemory 일일 무료 번역 한도를 초과했습니다. 설정에서 로컬 LLM 또는 오프라인 Bergamot 엔진으로 전환해 주세요.",
       "MyMemory daily free quota finished. Switch engine to Local LLM or offline Bergamot in settings.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_OLLAMA_UNSUPPORTED_MODEL") {
+    return uiLabel(
+      "허용된 추천 Ollama 번역 모델 목록에 없는 모델입니다.",
+      "Requested model is not in the recommended Ollama translation allowlist.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_OLLAMA_ABORTED") {
+    return uiLabel(
+      "Ollama 모델 다운로드가 취소되었습니다.",
+      "Ollama model download was cancelled.",
+      settings,
+    );
+  }
+  if (error?.code === "ERR_OLLAMA_PULL_FAILED") {
+    return uiLabel(
+      `Ollama 모델 내려받기에 실패했습니다: ${error?.message || "unknown error"}`,
+      `Failed to pull Ollama model: ${error?.message || "unknown error"}`,
       settings,
     );
   }
@@ -323,6 +359,76 @@ function formatBergamotDescription(status, settings, pivotModels = []) {
   return uiLabel(
     `${pairLabel} 모델이 설치되지 않았습니다. 최초 1회 jsDelivr CDN에서 Mozilla Bergamot 오프라인 모델을 내려받으며(약 48~52 MB · MPL-2.0), 비영어 원문은 필요 시 출발어→en 모델을 자동 캐시해 중역합니다.${pivotSummary}`,
     `${pairLabel} model is not installed yet. Downloads once from jsDelivr CDN (Mozilla Bergamot · ~48-52 MB · MPL-2.0); non-English sources auto-cache source→en on demand for offline pivot translation.${pivotSummary}`,
+    settings,
+  );
+}
+
+function formatRecommendedOllamaDescription(
+  spec,
+  pullState,
+  installed,
+  settings,
+  ollamaCorsBlocked = false,
+  backendUnavailable = false,
+) {
+  const modelName = spec?.name || "Ollama Model";
+  const licenseNote = spec
+    ? uiLabel(spec.licenseNoteKo, spec.licenseNoteEn, settings)
+    : "";
+  const vramNote = uiLabel(
+    "이미 다른 대형 모델을 Ollama에 올려 작업 중이라면 VRAM 여유를 확인하세요.",
+    "If another large model is loaded in Ollama, ensure enough VRAM headroom to avoid model swapping.",
+    settings,
+  );
+  const sizePart = spec?.sizeBytes ? formatMb(spec.sizeBytes) : "";
+  const isTargetPull = pullState?.modelId === spec?.id;
+
+  if (pullState?.busy && isTargetPull) {
+    if (pullState.status === "backend-pulling" || pullState.percent === null) {
+      return uiLabel(
+        `${modelName}을(를) 로컬 백엔드(Ollama)로 내려받는 중… 완료까지 잠시 기다려 주세요.`,
+        `Pulling ${modelName} via local backend (Ollama)… please wait.`,
+        settings,
+      );
+    }
+    const progressPart =
+      pullState.total > 0
+        ? ` (${formatMb(pullState.completed)} / ${formatMb(pullState.total)})`
+        : "";
+    return uiLabel(
+      `${modelName} 내려받는 중… ${pullState.percent ?? 0}%${progressPart}`,
+      `Pulling ${modelName}… ${pullState.percent ?? 0}%${progressPart}`,
+      settings,
+    );
+  }
+
+  if (pullState?.error && isTargetPull) {
+    return uiLabel(
+      `${modelName} 준비 실패: ${pullState.error}`,
+      `Failed to prepare ${modelName}: ${pullState.error}`,
+      settings,
+    );
+  }
+
+  if (installed) {
+    return uiLabel(
+      `${modelName} 설치됨${sizePart ? ` (${sizePart})` : ""}. 번역 시 공식 번역 프롬프트가 자동 적용됩니다. 라이선스: ${licenseNote} (${vramNote})`,
+      `${modelName} installed${sizePart ? ` (${sizePart})` : ""}. Uses its official translation prompt automatically. License: ${licenseNote} (${vramNote})`,
+      settings,
+    );
+  }
+
+  if (ollamaCorsBlocked && backendUnavailable) {
+    return uiLabel(
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Ollama CORS 차단으로 자동 내려받기가 불가합니다. 터미널에서 \`ollama pull ${spec?.ollamaModel || ""}\` 를 실행하거나 OLLAMA_ORIGINS 설정 후 다시 감지하세요.`,
+      `${modelName}${sizePart ? ` (${sizePart})` : ""}. Direct pull is blocked by Ollama CORS. Run \`ollama pull ${spec?.ollamaModel || ""}\` in a terminal or configure OLLAMA_ORIGINS and click Refresh.`,
+      settings,
+    );
+  }
+
+  return uiLabel(
+    `${modelName} 미설치${sizePart ? ` (${sizePart})` : ""}. 내려받기를 누르면 로컬 Ollama에 자동 설치하고 번역 시 공식 프롬프트를 적용합니다. 라이선스: ${licenseNote} (${vramNote})`,
+    `${modelName} is not installed yet${sizePart ? ` (${sizePart})` : ""}. Click Pull & use to download into local Ollama with its official translation prompt. License: ${licenseNote} (${vramNote})`,
     settings,
   );
 }

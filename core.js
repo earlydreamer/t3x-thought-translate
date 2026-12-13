@@ -563,3 +563,259 @@ function looksLikeTargetLang(text, targetLang) {
   }
   return false;
 }
+
+const LOCAL_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
+const LOCAL_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions";
+
+const PLAMO3_TARGET_LANGS = Object.freeze([
+  "ar", "bn", "de", "en", "es", "fa", "fr", "hi", "id", "it", "ja",
+  "ko", "mr", "pl", "ru", "ta", "te", "th", "ur", "vi", "zh-CN", "zh-TW",
+]);
+
+const LOCAL_LLM_TARGET_ENGLISH_NAMES = Object.freeze({
+  ko: "Korean",
+  en: "English",
+  ja: "Japanese",
+  "zh-CN": "Simplified Chinese",
+  "zh-TW": "Traditional Chinese",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  it: "Italian",
+  pt: "Portuguese",
+  ru: "Russian",
+  pl: "Polish",
+  uk: "Ukrainian",
+  tr: "Turkish",
+  vi: "Vietnamese",
+  th: "Thai",
+  id: "Indonesian",
+  ar: "Arabic",
+  fa: "Persian",
+  hi: "Hindi",
+  bn: "Bengali",
+  mr: "Marathi",
+  ta: "Tamil",
+  te: "Telugu",
+  ur: "Urdu",
+});
+
+// Allowlist of lightweight local translation models for one-click Ollama pull/delete
+// (로컬 Ollama 원클릭 내려받기·삭제용 경량 번역 모델 허용 목록).
+const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
+  Object.freeze({
+    id: "plamo-3-translate-0.8b-q4",
+    ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
+    sizeBytes: 573_126_848,
+    recommended: true,
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_TARGET_LANGS,
+  }),
+  Object.freeze({
+    id: "plamo-3-translate-0.8b-q3",
+    ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q3_K_M · Ultra-light)",
+    sizeBytes: 486_385_856,
+    recommended: false,
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_TARGET_LANGS,
+  }),
+  Object.freeze({
+    id: "hy-mt3-1.8b-q4",
+    ollamaModel: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    family: "hymt3",
+    name: "Hy-MT3 1.8B (Q4_K_M · Apache-2.0)",
+    sizeBytes: 1_348_432_160,
+    recommended: false,
+    license: "Apache-2.0",
+    licenseNoteKo: "Apache-2.0 (상업적 이용 포함 자유)",
+    licenseNoteEn: "Apache-2.0 (permissive open-source license)",
+    supportedTargets: Object.freeze([...VALID_TARGET_LANGS]),
+  }),
+]);
+
+function getRecommendedOllamaModel(idOrModelName) {
+  const key = typeof idOrModelName === "string" ? idOrModelName.trim().toLowerCase() : "";
+  if (!key) return null;
+  return (
+    RECOMMENDED_OLLAMA_MODELS.find(
+      (m) => m.id.toLowerCase() === key || m.ollamaModel.toLowerCase() === key,
+    ) || null
+  );
+}
+
+function toPlamoLangCode(targetLang) {
+  const raw = String(targetLang || "").trim();
+  const lower = raw.toLowerCase();
+  if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "zh-hans";
+  if (lower === "zh-tw" || lower === "zh-hant" || lower === "zh-hk" || lower === "zh-mo") {
+    return "zh-hant";
+  }
+  return lower.split("-")[0] || "ko";
+}
+
+function detectTranslationModelFamily(modelName) {
+  const raw = typeof modelName === "string" ? modelName.trim() : "";
+  if (!raw) return "generic";
+  if (/plamo[-_.\s]?3[-_.\s]?translate|plamo3[-_.\s]?translate/i.test(raw)) {
+    return "plamo3";
+  }
+  if (/hy[-_.\s]?mt[-_.\s]?3|hunyuan[-_.\s]?mt/i.test(raw)) {
+    return "hymt3";
+  }
+  return "generic";
+}
+
+function isOllamaEndpointUrl(rawUrl) {
+  try {
+    const parsed = new URL(assertHttpUrl(rawUrl, "endpointUrl"));
+    return parsed.port === "11434" || /^\/api\/(?:chat|generate)\b/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function resolveOllamaApiUrl(rawEndpointUrl, apiPath) {
+  const parsed = new URL(assertHttpUrl(rawEndpointUrl, "endpointUrl"));
+  return `${parsed.origin}${apiPath}`;
+}
+
+function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) {
+  let out = typeof rawText === "string" ? rawText : String(rawText ?? "");
+  if (family === "hymt3") {
+    out = out
+      .replace(/<｜hy_place▁holder▁no▁2｜>[\s\S]*$/g, "")
+      .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "");
+  }
+  const stripped = stripThinkPrefix(out);
+  return trim ? stripped.trim() : stripped;
+}
+
+// Auto-apply official translation prompts when a dedicated translation model (PLaMo 3 / Hy-MT3) is selected
+// (전용 번역 모델 감지 시 공식 프롬프트 및 Ollama Hy-MT3 raw 우회 페이로드 자동 적용).
+function buildOpenAiTranslationPayload(
+  modelName,
+  text,
+  targetLang,
+  { endpointUrl = "", stream = false } = {},
+) {
+  const model = typeof modelName === "string" ? modelName.trim() : "";
+  const input = typeof text === "string" ? text : String(text ?? "");
+  const chatUrl = endpointUrl ? resolveOpenAiChatUrl(endpointUrl, "endpointUrl") : "";
+  const family = detectTranslationModelFamily(model);
+
+  if (family === "plamo3") {
+    const safeInput = input.replace(/<\|plamo:/g, "<\\|plamo:");
+    const plamoLang = toPlamoLangCode(targetLang);
+    return {
+      family: "plamo3",
+      protocol: "openai-chat",
+      url: chatUrl,
+      tryThinkingSuppress: false,
+      body: {
+        model,
+        temperature: 0,
+        ...(stream ? { stream: true } : {}),
+        messages: [
+          {
+            role: "system",
+            content: `[plamo-translate]\ntarget_lang=${plamoLang}\n---`,
+          },
+          {
+            role: "user",
+            content: safeInput,
+          },
+        ],
+      },
+    };
+  }
+
+  if (family === "hymt3") {
+    const key = String(targetLang || "").trim();
+    const targetName = LOCAL_LLM_TARGET_ENGLISH_NAMES[key] || key || "Korean";
+    const safeInput = input.replace(/<｜hy_/g, "<\\｜hy_");
+    const userPrompt =
+      `Translate the following text into ${targetName}. ` +
+      `Note that you should only output the translated result without any additional explanation:\n\n` +
+      safeInput;
+    const stopTokens = ["<｜hy_place▁holder▁no▁2｜>", "<｜hy_place▁holder▁no▁8｜>"];
+    const chatBody = {
+      model,
+      temperature: 0.1,
+      top_p: 0.6,
+      stop: stopTokens,
+      ...(stream ? { stream: true } : {}),
+      messages: [
+        {
+          role: "user",
+          content: userPrompt,
+        },
+      ],
+    };
+
+    if (endpointUrl && isOllamaEndpointUrl(endpointUrl)) {
+      // Bypass Ollama's broken Go template for Hy-MT3 GGUF by sending raw template tokens to /api/generate.
+      return {
+        family: "hymt3",
+        protocol: "ollama-generate-raw",
+        url: resolveOllamaApiUrl(endpointUrl, "/api/generate"),
+        fallbackChatUrl: chatUrl,
+        fallbackChatBody: chatBody,
+        tryThinkingSuppress: false,
+        body: {
+          model,
+          prompt: `<｜hy_begin▁of▁sentence｜><｜hy_User｜>${userPrompt}<｜hy_Assistant｜>`,
+          raw: true,
+          stream: Boolean(stream),
+          options: {
+            temperature: 0.1,
+            top_p: 0.6,
+            top_k: 20,
+            repeat_penalty: 1.05,
+            stop: stopTokens,
+          },
+        },
+      };
+    }
+
+    return {
+      family: "hymt3",
+      protocol: "openai-chat",
+      url: chatUrl,
+      tryThinkingSuppress: false,
+      body: chatBody,
+    };
+  }
+
+  return {
+    family: "generic",
+    protocol: "openai-chat",
+    url: chatUrl,
+    tryThinkingSuppress: true,
+    body: {
+      model,
+      temperature: 0.1,
+      ...(stream ? { stream: true } : {}),
+      messages: [
+        {
+          role: "system",
+          content:
+            `Translate the following reasoning/thought text into ${targetLang}. ` +
+            `Preserve file paths, CLI commands, code identifiers, error messages, and Markdown formatting verbatim. ` +
+            `Output only the translated text with no extra commentary.`,
+        },
+        {
+          role: "user",
+          content: input,
+        },
+      ],
+    },
+  };
+}

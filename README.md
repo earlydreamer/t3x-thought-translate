@@ -34,7 +34,13 @@ T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없�
 
 추론 버블 끝의 `번역` 버튼을 누르면 번역되고, `원문` 버튼으로 되돌릴 수 있습니다.
 
-**Settings → Extensions → Thought Translate**에서 번역 엔진, 목표 언어, 자동 번역, 실시간 스트리밍 번역, 표시 방식(`원문 대체` · `원문 아래 병기`), 오프라인 모델 관리를 설정할 수 있습니다.
+**Settings → Extensions → Thought Translate**에서 번역 엔진, 목표 언어, 자동 번역, 실시간 스트리밍 번역, 표시 방식(`원문 대체` · `원문 아래 병기`), 오프라인·로컬 모델을 설정할 수 있습니다.
+
+### 로컬 / 사설 LLM 빠른 설정 (Ollama · LM Studio)
+
+- **엔진 미감지 시 Ollama 설치 안내**: `로컬 / 사설 LLM`을 선택했을 때 실행 중인 로컬 엔진이 없으면, OS에 맞는 설치 명령(`winget install Ollama.Ollama`, `brew install ollama`, `curl -fsSL https://ollama.com/install.sh | sh`) 복사와 공식 다운로드 페이지 링크를 표시합니다. 기존 개발 환경을 건드리지 않기 위해 자동 설치나 전역 환경변수 수정은 수행하지 않습니다.
+- **추천 경량 번역 모델 원클릭 내려받기**: 로컬 Ollama가 감지되면 설정 화면에서 `PLaMo 3 Translate 0.8B`(Q4 `547 MB` / Q3 `464 MB`, 22개 언어 지원)와 `Hy-MT3 1.8B`(Q4 `1.29 GB`, 102개 언어 지원)를 바로 내려받아 적용하거나 삭제할 수 있습니다. 코딩용 대형 모델 등 다른 작업용 모델이 Ollama VRAM에 이미 올라가 있다면 모델 스왑이 일어나지 않도록 VRAM 여유를 확인해 주세요.
+- **전용 번역 프롬프트 자동 매칭**: `PLaMo 3 Translate` 또는 `Hy-MT3` 계열 모델을 선택하면 일반 LLM 프롬프트 대신 각 모델의 공식 번역 프롬프트(Ollama의 경우 `Hy-MT3` raw 템플릿 `/api/generate` 경로 포함)를 자동으로 적용합니다.
 
 별도의 개발자 서버로 데이터를 수집하지 않습니다. MyMemory나 외부 LLM 서버를 선택한 경우에만 해당 서비스로 번역할 텍스트가 전송됩니다.
 
@@ -42,7 +48,7 @@ T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없�
 
 버그 제보와 기능 제안은 [GitHub Issues](https://github.com/earlydreamer/t3x-thought-translate/issues)로 받습니다.
 
-이 저장소는 [MIT 라이선스](LICENSE)를 따릅니다. 오프라인 번역에는 Mozilla Firefox Translations / Bergamot(MPL-2.0)와 OpenCC(Apache-2.0)를 사용합니다.
+이 저장소는 [MIT 라이선스](LICENSE)를 따릅니다. 오프라인 번역에는 Mozilla Firefox Translations / Bergamot(MPL-2.0)와 OpenCC(Apache-2.0)를 사용하며, 사용자가 로컬 Ollama에서 선택해 내려받는 추천 경량 모델은 각 모델의 라이선스(PLaMo Community License · Apache-2.0)를 따릅니다.
 
 [release-shield]: https://img.shields.io/github/v/release/earlydreamer/t3x-thought-translate?style=flat-square&color=5B5BD6
 [release-url]: https://github.com/earlydreamer/t3x-thought-translate/releases
