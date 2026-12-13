@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -6195,4 +6195,461 @@ test("cross-audit fixes: IPv4-mapped IPv6 SSRF guard, clean HTML/table/code DOM 
 
   assert.equal(staleState.translatedText, "", "Stale in-flight result after stop+restart must be discarded");
   assert.equal(staleState.loading, true, "Stale run finally must not clear newer active loading flag");
+});
+
+test("DeepSeek audit fixes: loading recovery, closed fence retention, parallel flush safety, DOM table whitespace, and SSRF/deadline guards", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+
+  // 1a. executeBubbleStreamStep releases owned loading even when onStopStream bumps streamRunGen on error
+  const uiScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js", "web/result-ui.js"].map(
+        (rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { executeBubbleStreamStep } = new Function(
+    "host",
+    `${uiScope}\n;\nreturn { executeBubbleStreamStep };`,
+  )(host);
+
+  const errSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  const errState = {
+    streamSession: {
+      async step() {
+        throw new Error("Simulated stream flush error");
+      },
+    },
+    streamRunGen: 3,
+    streamInflight: false,
+    streamNeedsFollowup: false,
+    streamNeedsFlush: false,
+    streamActive: true,
+    loading: false,
+    loadingOwner: null,
+    streamLoadingOwner: null,
+    error: null,
+    showingTranslation: false,
+    sourceHash: "",
+    translatedText: "",
+    committedTranslatedText: "",
+    committedSourceText: "",
+  };
+
+  await executeBubbleStreamStep({
+    state: errState,
+    sourceText: "Flush source.",
+    settings: errSettings,
+    flush: true,
+    translationClient: { primeCache() {} },
+    isAlive: () => true,
+    isUserStopped: () => false,
+    getLatestSettings: () => errSettings,
+    syncRender: () => {},
+    onFlushDone: () => {},
+    onStopStream: () => {
+      errState.streamRunGen += 1;
+      errState.streamActive = false;
+    },
+    onRescheduleFlush: () => {},
+    onRescheduleFollowup: () => {},
+    recordSnapshots: false,
+    setPendingTail: () => {},
+  });
+
+  assert.equal(errState.streamRunGen, 4);
+  assert.equal(errState.loading, false, "Owned loading must be cleared even when own catch path bumps streamRunGen");
+  assert.ok(errState.error, "Error message should be populated on flush failure");
+
+  // 1b. Collapsed header stream expand (flush=false) clears loading after expand so subsequent ticks/flush succeed
+  const combinedWeb = (
+    await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))
+  ).join("\n;\n");
+
+  const webHost = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      if (name === "detectLocalServerSlots") {
+        return { slots: null, source: "unsupported", reason: "ollama-no-slot-api" };
+      }
+      if (name === "translate") {
+        return { translatedText: `[KO:${payload.text}]`, usedEngine: "openai-compatible", cached: false };
+      }
+      throw new Error(`Unexpected RPC ${name}`);
+    },
+  });
+  await webHost.host.storage.set("settings", {
+    uiLang: "ko",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+    streamTranslate: true,
+    autoTranslate: false,
+  });
+
+  const makeMockEl = (tag) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attributes: new Map(),
+      children: [],
+      childNodes: [],
+      listeners: {},
+      className: "",
+      hidden: false,
+      textContent: "",
+      title: "",
+      parentElement: null,
+      isConnected: true,
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      },
+      hasAttribute(k) {
+        return this.attributes.has(k);
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      },
+      removeAttribute(k) {
+        this.attributes.delete(k);
+      },
+      addEventListener(type, fn) {
+        if (!this.listeners[type]) this.listeners[type] = [];
+        this.listeners[type].push(fn);
+      },
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        this.childNodes.push(child);
+        return child;
+      },
+      insertAdjacentElement(pos, child) {
+        if (pos === "afterend" && this.parentElement) {
+          child.parentElement = this.parentElement;
+          this.parentElement.children.push(child);
+          this.parentElement.childNodes.push(child);
+        }
+        return child;
+      },
+      querySelector(sel) {
+        const matchesSimple = (node, s) => {
+          if (!node || node.nodeType !== 1) return false;
+          if (s.startsWith(".")) {
+            return String(node.className || "").split(/\s+/).includes(s.slice(1));
+          }
+          const m = s.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+          if (m) {
+            return m[2] !== undefined
+              ? node.getAttribute?.(m[1]) === m[2]
+              : Boolean(node.hasAttribute?.(m[1]));
+          }
+          return false;
+        };
+        if (sel.startsWith(":scope > ")) {
+          const inner = sel.slice(":scope > ".length);
+          return this.children.find((c) => matchesSimple(c, inner)) || null;
+        }
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (matchesSimple(ch, sel)) return ch;
+            const nested = ch.querySelector?.(sel);
+            if (nested) return nested;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (sel === '[data-t3x-tt="result"]' && ch.getAttribute?.("data-t3x-tt") === "result") {
+              out.push(ch);
+            } else if (sel === "[data-t3x-tt-mode]" && ch.hasAttribute?.("data-t3x-tt-mode")) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      remove() {},
+    };
+    return el;
+  };
+
+  const p1El = makeMockEl("P");
+  p1El.childNodes = [{ nodeType: 3, nodeValue: "First completed paragraph while streaming." }];
+  const p2El = makeMockEl("P");
+  p2El.childNodes = [{ nodeType: 3, nodeValue: "Final sentence after thinking ends." }];
+  const detailsWrap = makeMockEl("DIV");
+  const collapsedHeader = makeMockEl("DIV");
+  collapsedHeader.setAttribute("aria-expanded", "false");
+  collapsedHeader.setAttribute("aria-label", "Thinking");
+  collapsedHeader.nextElementSibling = detailsWrap;
+  collapsedHeader.click = () => {
+    collapsedHeader.setAttribute("aria-expanded", "true");
+    detailsWrap.appendChild(p1El);
+  };
+  const collapsedRow = makeMockEl("DIV");
+  collapsedRow.matches = (sel) => sel === 'div[data-v2-item-type="reasoning"]';
+  collapsedRow.appendChild(collapsedHeader);
+  collapsedRow.appendChild(detailsWrap);
+  collapsedRow.getBoundingClientRect = () => ({ width: 200, height: 40, top: 20, bottom: 60 });
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMo = globalThis.MutationObserver;
+  const prevFetch2 = globalThis.fetch;
+  let webObserverCb = null;
+  globalThis.fetch = async () => {
+    throw new TypeError("CORS");
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      if (!webObserverCb) webObserverCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { lang: "ko" },
+    body: { tagName: "BODY" },
+    createElement: makeMockEl,
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [collapsedRow];
+      return [];
+    },
+  };
+
+  let cleanupCollapsedWeb = null;
+  try {
+    cleanupCollapsedWeb = new Function("host", combinedWeb)(webHost.host);
+    const btn = collapsedHeader.querySelector(':scope > [data-t3x-tt="btn"]');
+    assert.ok(btn, "Translate button must attach to collapsed thinking row");
+
+    const clickHandlers = btn.listeners.click || [];
+    for (const h of clickHandlers) {
+      await h({ preventDefault() {}, stopPropagation() {} });
+    }
+    assert.notEqual(
+      btn.getAttribute("data-state"),
+      "loading",
+      "Button must not stay stuck in loading after collapsed-header stream step",
+    );
+
+    // Finish thinking and trigger MutationObserver -> flush tick must not be blocked by loading
+    collapsedHeader.setAttribute("aria-label", "Thought");
+    detailsWrap.appendChild(p2El);
+    webObserverCb?.([{ type: "childList", target: detailsWrap, addedNodes: [collapsedRow] }]);
+    await new Promise((r) => setTimeout(r, 300));
+
+    const resultBox = detailsWrap.querySelector(':scope > [data-t3x-tt="result"]');
+    const resultBody = resultBox?.querySelector?.(".t3x-tt-body");
+    assert.ok(
+      resultBody?.textContent?.includes("[KO:Final sentence after thinking ends.]"),
+      `Expected final flush translation after collapsed-header stream, got: ${resultBody?.textContent}`,
+    );
+  } finally {
+    cleanupCollapsedWeb?.();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMo;
+    globalThis.fetch = prevFetch2;
+  }
+
+  // 2. isIncompleteFlushUnit handles closed code fences, markdown closing markers, quotes, and inline code
+  assert.equal(utils.isIncompleteFlushUnit("```js\nconst a = 1;\n```"), false);
+  assert.equal(utils.isIncompleteFlushUnit("**Important summary.**"), false);
+  assert.equal(utils.isIncompleteFlushUnit('Check options ("e.g.")'), true);
+  assert.equal(utils.isIncompleteFlushUnit("Next inspect `streamRunGen`"), true);
+
+  const fenceCalls = [];
+  const fenceClient = {
+    async translate(text) {
+      fenceCalls.push(text);
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const sClosedFence = utils.createStreamSession(fenceClient);
+  const closedBlock = "```js\nconst ready = true;\n```";
+  await sClosedFence.step(closedBlock, errSettings, { flush: true, concurrency: 2 });
+  const afterClosedResume = await sClosedFence.step(
+    `${closedBlock}\n\nNext completed sentence.`,
+    errSettings,
+    { flush: true, concurrency: 2 },
+  );
+  assert.equal(fenceCalls.filter((c) => c === closedBlock).length, 1, "Closed code fence flush must not be rolled back");
+  assert.equal(afterClosedResume.translatedText, `[KO:${closedBlock}]\n\n[KO:Next completed sentence.]`);
+
+  // 3. Long unpunctuated parallel flush rolls back as a single incomplete unit & blocks pushInput while flush runs
+  const longIncomplete =
+    "This long unpunctuated streaming thought keeps adding technical details across clauses without any terminal period " +
+    "while inspecting parallel worker orchestration and token caching limits across five hundred characters so that it exceeds " +
+    "the parallel target chunk length before any sentence terminator appears at the very end of this sentence";
+  const longFinal = `${longIncomplete} and finishes cleanly here.`;
+  const sLongIncomplete = utils.createStreamSession(fenceClient);
+  await sLongIncomplete.step(longIncomplete, errSettings, { flush: true, concurrency: 2 });
+  const longResumed = await sLongIncomplete.step(longFinal, errSettings, { flush: true, concurrency: 2 });
+  assert.equal(longResumed.translatedText, `[KO:${longFinal}]`);
+
+  let releaseFlushWorker;
+  const slowFlushClient = {
+    async translate(text) {
+      await new Promise((resolve) => {
+        releaseFlushWorker = resolve;
+      });
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const sFlushGuard = utils.createStreamSession(slowFlushClient);
+  const pFlushInflight = sFlushGuard.step("Pending flush fragment", errSettings, { flush: true, concurrency: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sFlushGuard.canAcceptParallel(errSettings), false, "canAcceptParallel must be false while flush is inflight");
+  assert.equal(
+    sFlushGuard.pushInput("Pending flush fragment extended.", errSettings, { flush: false }),
+    false,
+    "pushInput must be rejected while flush is inflight",
+  );
+  releaseFlushWorker?.();
+  await pFlushInflight;
+
+  // 4. DOM extraction cleans TD/TH/LI layout whitespace while keeping single space and inline newline spacing
+  const domScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { extractTextFromHidden, extractReasoningText } = new Function(
+    "host",
+    `${domScope}\n;\nreturn { extractTextFromHidden, extractReasoningText };`,
+  )(host);
+
+  const formattedTable = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "TABLE",
+        hasAttribute: () => false,
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "TR",
+            hasAttribute: () => false,
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "TD",
+                hasAttribute: () => false,
+                childNodes: [{ nodeType: 3, nodeValue: "\n  A\n" }],
+              },
+              { nodeType: 3, nodeValue: "\n    " },
+              {
+                nodeType: 1,
+                tagName: "TD",
+                hasAttribute: () => false,
+                childNodes: [
+                  { nodeType: 1, tagName: "SPAN", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "B" }] },
+                  { nodeType: 3, nodeValue: "\n  " },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(formattedTable), "A B");
+
+  const formattedList = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "UL",
+        hasAttribute: () => false,
+        childNodes: [
+          { nodeType: 1, tagName: "LI", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "\n  Item 1\n" }] },
+          { nodeType: 1, tagName: "LI", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "\n  Item 2\n" }] },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(formattedList), "Item 1\nItem 2");
+
+  const inlineNewlineDiv = {
+    tagName: "DIV",
+    hasAttribute: () => false,
+    childNodes: [
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "foo" }] },
+      { nodeType: 3, nodeValue: "\n  " },
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "bar" }] },
+    ],
+  };
+  assert.equal(extractTextFromHidden(inlineNewlineDiv), "foo bar");
+
+  // 5. SSRF zone-ID / IPv4-translated / NAT64 blocks + strict 45s deadline enforcement
+  assert.equal(utils.isBlockedAddressHost("[::ffff:169.254.169.254%25eth0]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::%25lo]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::ffff:0:169.254.169.254]"), true);
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b::169.254.169.254]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::ffff:127.0.0.1]"), false);
+
+  const origDateNow = Date.now;
+  let clockCall = 0;
+  let fetchCalls = 0;
+  Date.now = () => {
+    clockCall += 1;
+    // Call 1 sets deadlineAt (= 1_000 + 45_000); Call 2 checks remainingMs for first request (20_000 left);
+    // Call 3 checks remainingMs for fallback retry after 400 -> expired (-5_000)
+    if (clockCall === 1) return 1_000;
+    if (clockCall === 2) return 26_000;
+    return 51_000;
+  };
+  try {
+    await assert.rejects(
+      () =>
+        PROVIDERS["openai-compatible"](
+          {
+            text: "Hello",
+            targetLang: "ko",
+            endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+            model: "qwen2.5:7b",
+          },
+          async () => {
+            fetchCalls += 1;
+            return {
+              ok: false,
+              status: 400,
+              body: null,
+              text: async () => "Bad Request",
+            };
+          },
+        ),
+      (err) => err?.name === "TimeoutError",
+    );
+    assert.equal(fetchCalls, 1, "Fallback retry must not fire once 45s deadline has elapsed");
+  } finally {
+    Date.now = origDateNow;
+  }
 });

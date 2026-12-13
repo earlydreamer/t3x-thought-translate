@@ -2883,6 +2883,24 @@ function findStreamCommitBoundary(text) {
   };
 }
 
+function isIncompleteFlushUnit(raw) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return false;
+  const fences = computeFencedCodeRanges(trimmed);
+  if (fences.some((r) => !r.closed)) {
+    return true;
+  }
+  if (fences.length > 0 && fences[fences.length - 1].end === trimmed.length) {
+    return false;
+  }
+  const strippedTail = trimmed.replace(/["'”’)\]*_]+$/g, "").trimEnd();
+  if (!strippedTail) return false;
+  if (/\b(?:e\.g|i\.e|vs|etc|Mr|Ms|Dr)\.$/i.test(strippedTail)) {
+    return true;
+  }
+  return !/[.!?。！？]$/.test(strippedTail);
+}
+
 // Extract one or more completed commit units for serial or parallel streaming dispatch
 // (단일/병렬 스트리밍 디스패치를 위한 완결 커밋 단위 추출).
 function extractStreamCommitUnits(
@@ -2922,6 +2940,11 @@ function extractStreamCommitUnits(
       workingCommitted = boundary.committed;
       workingSep = boundary.sep;
       trailingFlushUnit = { raw: boundary.tail, sep: "" };
+    } else if (!boundary.committed && isIncompleteFlushUnit(input)) {
+      return {
+        units: [{ raw: input, sep: "" }],
+        tail: "",
+      };
     }
   }
 
@@ -2962,6 +2985,7 @@ function createStreamSession(translationClient) {
   let activeSettings = null;
   let activeBypassCache = false;
   let activeOnPartial = null;
+  let activeFlush = false;
   let pendingTail = "";
   let sessionGen = 0;
   let activeWorkers = 0;
@@ -2989,6 +3013,7 @@ function createStreamSession(translationClient) {
     activeSettings = null;
     activeBypassCache = false;
     activeOnPartial = null;
+    activeFlush = false;
     pendingTail = "";
     activeWorkers = 0;
     runningPromise = null;
@@ -3003,16 +3028,30 @@ function createStreamSession(translationClient) {
     return null;
   }
 
-  function isIncompleteFlushUnit(raw) {
-    const trimmed = typeof raw === "string" ? raw.trim() : "";
-    if (!trimmed) return false;
-    if (computeFencedCodeRanges(trimmed).some((r) => !r.closed)) {
+  function hasPendingIncompleteFlush() {
+    return chunks.some((c) => c.flushedIncomplete && c.status !== "done");
+  }
+
+  function rollbackIncompleteFlushIfNeeded(input) {
+    if (input.length <= lockedPrefix.length) return false;
+    if (hasPendingIncompleteFlush()) return false;
+    let lastNonEmptyIdx = -1;
+    for (let i = chunks.length - 1; i >= 0; i -= 1) {
+      if (chunks[i].raw.trim()) {
+        lastNonEmptyIdx = i;
+        break;
+      }
+    }
+    if (
+      lastNonEmptyIdx >= 0 &&
+      chunks[lastNonEmptyIdx].status === "done" &&
+      chunks[lastNonEmptyIdx].flushedIncomplete
+    ) {
+      chunks.length = lastNonEmptyIdx;
+      lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
       return true;
     }
-    if (/\b(?:e\.g|i\.e|vs|etc|Mr|Ms|Dr)\.$/i.test(trimmed)) {
-      return true;
-    }
-    return !/[.!?。！？]["')\]]?\s*$/.test(trimmed);
+    return false;
   }
 
   function enqueueUnits(units, tail, { flush = false } = {}) {
@@ -3179,7 +3218,9 @@ function createStreamSession(translationClient) {
   }
 
   function canAcceptParallel(rawSettings) {
-    if (!runningPromise || fatalError) return false;
+    if (!runningPromise || fatalError || activeFlush || hasPendingIncompleteFlush()) {
+      return false;
+    }
     const settings = normalizeSettings(rawSettings);
     if (settings.engine !== "openai-compatible") return false;
     const conc = translationClient.getCachedLocalConcurrency?.(settings);
@@ -3191,13 +3232,16 @@ function createStreamSession(translationClient) {
     rawSettings,
     { flush = false, onPartial = null } = {},
   ) {
-    if (!runningPromise || fatalError) return false;
+    if (!runningPromise || fatalError || activeFlush || hasPendingIncompleteFlush()) {
+      return false;
+    }
     const input =
       typeof fullText === "string" ? fullText : String(fullText ?? "");
     const settings = normalizeSettings(rawSettings);
     if (makeSig(settings) !== settingsSig) return false;
     if (lockedPrefix && !input.startsWith(lockedPrefix)) return false;
 
+    rollbackIncompleteFlushIfNeeded(input);
     const delta = input.slice(lockedPrefix.length);
     if (!delta) return false;
 
@@ -3243,23 +3287,7 @@ function createStreamSession(translationClient) {
 
     // Roll back a prematurely flushed incomplete fragment (including trailing whitespace-only
     // suffix chunks) when the stream resumes and appends more text.
-    if (input.length > lockedPrefix.length) {
-      let lastNonEmptyIdx = -1;
-      for (let i = chunks.length - 1; i >= 0; i -= 1) {
-        if (chunks[i].raw.trim()) {
-          lastNonEmptyIdx = i;
-          break;
-        }
-      }
-      if (
-        lastNonEmptyIdx >= 0 &&
-        chunks[lastNonEmptyIdx].status === "done" &&
-        chunks[lastNonEmptyIdx].flushedIncomplete
-      ) {
-        chunks.length = lastNonEmptyIdx;
-        lockedPrefix = chunks.map((c) => c.raw + c.sep).join("");
-      }
-    }
+    rollbackIncompleteFlushIfNeeded(input);
 
     let effectiveConcurrency = 1;
     if (typeof concurrency === "number" && Number.isFinite(concurrency)) {
@@ -3408,6 +3436,7 @@ function createStreamSession(translationClient) {
     activeSettings = settings;
     activeBypassCache = bypassCache;
     activeOnPartial = onPartial;
+    activeFlush = Boolean(flush);
     fatalError = null;
 
     const runPromise = (async () => {
@@ -3443,6 +3472,7 @@ function createStreamSession(translationClient) {
         if (runningPromise === runPromise) {
           runningPromise = null;
           activeOnPartial = null;
+          activeFlush = false;
         }
       }
     })();

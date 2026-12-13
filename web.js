@@ -115,6 +115,8 @@ function getBubbleState(row) {
       targetLang: "",
       showingTranslation: false,
       loading: false,
+      loadingOwner: null,
+      streamLoadingOwner: null,
       loadingText: "",
       error: null,
       autoTimer: null,
@@ -271,13 +273,18 @@ async function runTranslation(row, { force = false } = {}) {
     header.hasAttribute("aria-expanded") &&
     header.getAttribute("aria-expanded") !== "true"
   ) {
+    const expandToken = {};
     state.loading = true;
+    state.loadingOwner = expandToken;
     updateButtonAppearance(row, state, settings);
     clickElementSafely(header);
     const loaded = await waitForBubbleContent(row);
+    if (state.loadingOwner === expandToken) {
+      state.loading = false;
+      state.loadingOwner = null;
+    }
     if (disposed || !row.isConnected) return;
     if (!loaded) {
-      state.loading = false;
       state.error = uiLabel(
         "추론 본문을 불러오지 못했습니다.",
         "Could not load reasoning text.",
@@ -320,6 +327,14 @@ function clearStreamRuntimeState(
   { clearCommitted = false, bumpGen = true } = {},
 ) {
   if (!state) return;
+  if (
+    state.streamLoadingOwner &&
+    state.loadingOwner === state.streamLoadingOwner
+  ) {
+    state.loading = false;
+    state.loadingOwner = null;
+  }
+  state.streamLoadingOwner = null;
   if (bumpGen) {
     state.streamRunGen = (state.streamRunGen || 0) + 1;
   }
@@ -412,13 +427,22 @@ async function runStreamStep(row, { flush = false } = {}) {
     header.hasAttribute("aria-expanded") &&
     header.getAttribute("aria-expanded") !== "true"
   ) {
+    const expandToken = {};
     state.loading = true;
+    state.loadingOwner = expandToken;
+    state.streamLoadingOwner = expandToken;
     updateButtonAppearance(row, state, settings);
     clickElementSafely(header);
     const loaded = await waitForBubbleContent(row);
-    if (disposed || !row.isConnected) return;
-    if (!loaded) {
+    if (state.loadingOwner === expandToken) {
       state.loading = false;
+      state.loadingOwner = null;
+    }
+    if (state.streamLoadingOwner === expandToken) {
+      state.streamLoadingOwner = null;
+    }
+    if (disposed || !row.isConnected || state.userStoppedStream) return;
+    if (!loaded) {
       stopStreamForBubble(state);
       syncBubbleRender(row, getSettings());
       return;
@@ -471,7 +495,6 @@ async function onTranslateButtonClick(row) {
   if (disposed || !row || !row.isConnected) return;
   const settings = getSettings();
   const state = getBubbleState(row);
-  if (state.loading) return;
 
   const header = getBubbleHeader(row);
   if (!header) return;
@@ -482,6 +505,8 @@ async function onTranslateButtonClick(row) {
     syncBubbleRender(row, settings);
     return;
   }
+
+  if (state.loading) return;
 
   if (settings.streamTranslate && isBubbleThinking(row, header)) {
     const settingsChanged =
@@ -1167,6 +1192,8 @@ function getStandaloneState(bodyEl) {
       targetLang: "",
       showingTranslation: false,
       loading: false,
+      loadingOwner: null,
+      streamLoadingOwner: null,
       loadingText: "",
       error: null,
       streamActive: false,
@@ -1418,7 +1445,6 @@ async function onStandaloneButtonClick(bodyEl) {
   if (disposed || !bodyEl || !bodyEl.isConnected) return;
   const settings = getSettings();
   const state = getStandaloneState(bodyEl);
-  if (state.loading) return;
 
   if (state.streamActive) {
     stopStreamForStandalone(state, { userStopped: true });
@@ -1426,6 +1452,8 @@ async function onStandaloneButtonClick(bodyEl) {
     syncStandaloneRender(bodyEl, state, settings);
     return;
   }
+
+  if (state.loading) return;
 
   if (settings.streamTranslate && isStandaloneBodyLive(bodyEl)) {
     const settingsChanged =

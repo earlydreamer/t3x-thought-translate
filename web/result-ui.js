@@ -236,13 +236,16 @@ async function executeBubbleTranslate({
     state.requestedEngine === settings.engine
   ) {
     state.loading = false;
+    state.loadingOwner = null;
     state.error = null;
     state.showingTranslation = true;
     syncRender(settings);
     return;
   }
 
+  const loadingToken = {};
   state.loading = true;
+  state.loadingOwner = loadingToken;
   state.loadingText = "";
   state.error = null;
   syncRender(settings);
@@ -287,8 +290,11 @@ async function executeBubbleTranslate({
     state.showingTranslation = false;
   } finally {
     paintToken.cancel();
-    state.loading = false;
-    state.loadingText = "";
+    if (state.loadingOwner === loadingToken) {
+      state.loading = false;
+      state.loadingOwner = null;
+      state.loadingText = "";
+    }
     if (isAlive()) {
       syncRender(getLatestSettings());
     }
@@ -321,10 +327,22 @@ async function executeBubbleStreamStep({
     isUserStopped() || (state.streamRunGen || 0) !== startGen;
 
   const ownedLoading = Boolean(flush && !state.translatedText);
+  const loadingToken = ownedLoading ? {} : null;
   state.streamInflight = true;
-  if (ownedLoading) {
+  if (loadingToken) {
     state.loading = true;
+    state.loadingOwner = loadingToken;
+    state.streamLoadingOwner = loadingToken;
   }
+  const releaseOwnedLoading = () => {
+    if (loadingToken && state.loadingOwner === loadingToken) {
+      state.loading = false;
+      state.loadingOwner = null;
+    }
+    if (loadingToken && state.streamLoadingOwner === loadingToken) {
+      state.streamLoadingOwner = null;
+    }
+  };
   state.error = null;
   syncRender(settings);
 
@@ -410,6 +428,7 @@ async function executeBubbleStreamStep({
     }
   } catch (error) {
     if (!isAlive() || isAbortedRun()) return;
+    releaseOwnedLoading();
     if (onStopStream) {
       onStopStream();
     } else {
@@ -427,8 +446,12 @@ async function executeBubbleStreamStep({
   } finally {
     paintStreamToken.cancel();
     state.streamInflight = false;
-    if (ownedLoading && (state.streamRunGen || 0) === startGen) {
-      state.loading = false;
+    if (
+      loadingToken &&
+      state.loadingOwner === loadingToken &&
+      (state.streamRunGen || 0) === startGen
+    ) {
+      releaseOwnedLoading();
     }
     if (isAlive()) {
       const nextFlush = state.streamNeedsFlush;

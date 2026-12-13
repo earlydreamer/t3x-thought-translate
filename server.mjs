@@ -37,19 +37,20 @@ function isBlockedAddressHost(hostname) {
   const h = String(hostname || "")
     .trim()
     .toLowerCase()
-    .replace(/^\[|\]$/g, "");
+    .replace(/^\[|\]$/g, "")
+    .replace(/%(?:25)?[^%]+$/, "");
   if (!h) return true;
   if (h === "0.0.0.0" || h === "::") return true;
   if (/^169\.254\./.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
   const v4DottedMatch = h.match(
-    /^(?:::ffff:|(?:0+:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/,
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b::)(\d{1,3}(?:\.\d{1,3}){3})$/,
   );
   if (v4DottedMatch) {
     return isBlockedAddressHost(v4DottedMatch[1]);
   }
   const v4HexMatch = h.match(
-    /^(?:::ffff:|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
   );
   if (v4HexMatch) {
     const hi = parseInt(v4HexMatch[1], 16);
@@ -1485,14 +1486,24 @@ export const PROVIDERS = {
     const deadlineAt = Date.now() + 45_000;
     // Security: disable automatic redirects on private endpoints and share one 45s deadline across fallback retries
     // (내부 엔드포인트 리다이렉트 추적 차단 및 폴백 재시도 간 단일 45초 타임아웃 공유).
-    const postJson = (targetUrl, bodyObj) =>
-      fetchImpl(targetUrl, {
+    const postJson = (targetUrl, bodyObj) => {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        return Promise.reject(
+          new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          ),
+        );
+      }
+      return fetchImpl(targetUrl, {
         method: "POST",
         headers,
         redirect: "error",
-        signal: AbortSignal.timeout(Math.max(1000, deadlineAt - Date.now())),
+        signal: AbortSignal.timeout(remainingMs),
         body: JSON.stringify(bodyObj),
       });
+    };
 
     let res;
     let usedChatFallback = false;

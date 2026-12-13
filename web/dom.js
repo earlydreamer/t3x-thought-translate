@@ -114,7 +114,32 @@ const STRUCTURAL_ONLY_TAGS = new Set([
 function extractTextFromHidden(node) {
   if (!node) return "";
   let out = "";
+  const isSkippableElement = (el) => {
+    const tag = String(el.tagName || "").toUpperCase();
+    return Boolean(
+      el.hasAttribute?.("data-t3x-tt") ||
+        el.hasAttribute?.("hidden") ||
+        el.getAttribute?.("aria-hidden") === "true" ||
+        SKIP_HIDDEN_TEXT_TAGS.has(tag),
+    );
+  };
+  const findNextMeaningfulSibling = (siblings, fromIdx) => {
+    for (let j = fromIdx + 1; j < siblings.length; j += 1) {
+      const sib = siblings[j];
+      if (!sib) continue;
+      if (sib.nodeType === 3) {
+        if (/^[ \t\r\n]*$/.test(sib.nodeValue || "")) continue;
+        return sib;
+      }
+      if (sib.nodeType === 1 && !isSkippableElement(sib)) {
+        return sib;
+      }
+    }
+    return null;
+  };
   const ensureBreak = (doubleBreak) => {
+    if (!out) return;
+    out = out.replace(/(?:\r?\n[ \t]+|[ \t]+)$/g, "");
     if (!out) return;
     if (doubleBreak) {
       if (!out.endsWith("\n\n")) {
@@ -126,33 +151,74 @@ function extractTextFromHidden(node) {
   };
   const walk = (el, inPre = false) => {
     const parentTag = String(el.tagName || "").toUpperCase();
-    for (const child of el.childNodes || []) {
+    const children = el.childNodes || [];
+    for (let idx = 0; idx < children.length; idx += 1) {
+      const child = children[idx];
+      if (!child) continue;
       if (child.nodeType === 3) {
-        const val = child.nodeValue || "";
-        if (
-          !inPre &&
-          /^[ \t\r\n]+$/.test(val) &&
-          (STRUCTURAL_ONLY_TAGS.has(parentTag) || !out || out.endsWith("\n"))
-        ) {
-          continue;
+        let val = child.nodeValue || "";
+        if (!inPre) {
+          if (/^[ \t\r\n]+$/.test(val)) {
+            if (
+              STRUCTURAL_ONLY_TAGS.has(parentTag) ||
+              !out ||
+              /\s$/.test(out)
+            ) {
+              continue;
+            }
+            const nextSib = findNextMeaningfulSibling(children, idx);
+            if (!nextSib) continue;
+            if (/[\r\n]/.test(val)) {
+              if (nextSib.nodeType === 1) {
+                const nextTag = String(nextSib.tagName || "").toUpperCase();
+                if (
+                  nextTag === "BR" ||
+                  nextTag === "TD" ||
+                  nextTag === "TH" ||
+                  PARAGRAPH_TAGS.has(nextTag) ||
+                  BLOCK_TAGS.has(nextTag) ||
+                  STRUCTURAL_ONLY_TAGS.has(nextTag)
+                ) {
+                  continue;
+                }
+              }
+              out += " ";
+              continue;
+            }
+          } else {
+            if (
+              (!out || out.endsWith("\n")) &&
+              /^[ \t]*[\r\n]/.test(val)
+            ) {
+              val = val.replace(/^[ \t\r\n]+/, "");
+            }
+            if (
+              /\r?\n[ \t]*$/.test(val) &&
+              !findNextMeaningfulSibling(children, idx)
+            ) {
+              val = val.replace(/(?:\r?\n[ \t]*)+$/, "");
+            }
+          }
         }
         out += val;
       } else if (child.nodeType === 1) {
         const tag = String(child.tagName || "").toUpperCase();
-        if (
-          child.hasAttribute?.("data-t3x-tt") ||
-          child.hasAttribute?.("hidden") ||
-          child.getAttribute?.("aria-hidden") === "true" ||
-          SKIP_HIDDEN_TEXT_TAGS.has(tag)
-        ) {
+        if (isSkippableElement(child)) {
           continue;
         }
         if (tag === "BR") {
           out += "\n";
           continue;
         }
-        if ((tag === "TD" || tag === "TH") && out && !/\s$/.test(out)) {
-          out += " ";
+        if (tag === "TD" || tag === "TH") {
+          const cellText = extractTextFromHidden(child);
+          if (cellText) {
+            if (out && !/\s$/.test(out)) {
+              out += " ";
+            }
+            out += cellText;
+          }
+          continue;
         }
         const isPara = PARAGRAPH_TAGS.has(tag);
         const isBlock = BLOCK_TAGS.has(tag);
