@@ -48,6 +48,8 @@ function Settings({ ui }) {
       downloadedBytes: 0,
       totalBytes: spec?.size || 0,
       loaded: false,
+      runtimeBackend: "",
+      lastTokPerSec: 0,
       error: "",
     };
   });
@@ -147,6 +149,8 @@ function Settings({ ui }) {
         downloadedBytes: st.downloadedBytes || 0,
         totalBytes: st.totalBytes || spec?.size || prev.totalBytes,
         loaded: mgr.getActiveModelId?.() === modelId,
+        runtimeBackend: st.runtimeBackend ?? prev.runtimeBackend ?? "",
+        lastTokPerSec: st.lastTokPerSec ?? prev.lastTokPerSec ?? 0,
         error: st.error || "",
       }));
     });
@@ -413,7 +417,7 @@ function Settings({ ui }) {
   const uiLangLabel = UI_LANGS[settings.uiLang] || UI_LANGS.auto;
   const wllamaModelLabel =
     WLLAMA_MODEL_LABELS[settings.wllamaModel] ||
-    WLLAMA_MODEL_LABELS["plamo-3-translate-0.8b-q4"];
+    WLLAMA_MODEL_LABELS["plamo-3-translate-0.8b-q3"];
 
   return h(
     React.Fragment,
@@ -793,8 +797,8 @@ function Settings({ ui }) {
               settings,
             ),
             description: uiLabel(
-              "용량과 품질에 맞춰 온디바이스 번역 모델을 선택하세요. PLaMo 3 0.8B는 547 MB로 CPU에서도 빠르며, Hy-MT3 1.8B는 102개 언어와 Apache-2.0 라이선스를 지원합니다.",
-              "Pick an on-device translation model. PLaMo 3 0.8B (547 MB) is fast even on CPU; Hy-MT3 1.8B supports 102 languages under Apache-2.0.",
+              "용량과 속도에 맞춰 온디바이스 번역 모델을 선택하세요. Q3 (464 MB · 추천)와 Q2 (391 MB · 초경량)는 연속 배치로 빠르게 동작하며, Hy-MT3 1.8B는 102개 언어와 Apache-2.0 라이선스를 지원합니다.",
+              "Pick an on-device translation model. Q3 (464 MB · Recommended) and Q2 (391 MB · Fastest) run fast with continuous batching; Hy-MT3 1.8B supports 102 languages under Apache-2.0.",
               settings,
             ),
             control: h(

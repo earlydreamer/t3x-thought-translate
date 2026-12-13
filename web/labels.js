@@ -51,13 +51,17 @@ const FALLBACK_ENGINE_LABELS = {
 };
 
 const WLLAMA_MODEL_LABELS = {
-  "plamo-3-translate-0.8b-q4": {
-    ko: "PLaMo 3 0.8B (Q4 · 547 MB · 추천)",
-    en: "PLaMo 3 0.8B (Q4 · 547 MB · Recommended)",
-  },
   "plamo-3-translate-0.8b-q3": {
-    ko: "PLaMo 3 0.8B (Q3 · 464 MB · 초경량)",
-    en: "PLaMo 3 0.8B (Q3 · 464 MB · Ultra-light)",
+    ko: "PLaMo 3 0.8B (Q3 · 464 MB · 추천)",
+    en: "PLaMo 3 0.8B (Q3 · 464 MB · Recommended)",
+  },
+  "plamo-3-translate-0.8b-q2": {
+    ko: "PLaMo 3 0.8B (Q2 · 391 MB · 초경량)",
+    en: "PLaMo 3 0.8B (Q2 · 391 MB · Fastest)",
+  },
+  "plamo-3-translate-0.8b-q4": {
+    ko: "PLaMo 3 0.8B (Q4 · 547 MB · 균형)",
+    en: "PLaMo 3 0.8B (Q4 · 547 MB · Balanced)",
   },
   "hy-mt3-1.8b-q4": {
     ko: "Hy-MT3 1.8B (Q4 · 1.29 GB · 102언어)",
@@ -410,8 +414,18 @@ function formatWllamaDescription(status, settings) {
   }
   if (status?.installed) {
     const sizePart = status.totalBytes > 0 ? formatMb(status.totalBytes) : "";
+    const backendPart =
+      status.loaded && status.runtimeBackend ? ` · ${status.runtimeBackend}` : "";
+    const speedPart =
+      status.loaded && status.lastTokPerSec > 0
+        ? ` ~${status.lastTokPerSec} tok/s`
+        : "";
     const loadedTag = status.loaded
-      ? uiLabel(" · 메모리 로드됨", " · loaded in memory", settings)
+      ? uiLabel(
+          ` · 메모리 로드됨${backendPart}${speedPart}`,
+          ` · loaded${backendPart}${speedPart}`,
+          settings,
+        )
       : "";
     return uiLabel(
       `${modelName} 설치됨 (${sizePart}${loadedTag}). 원문을 외부로 전송하지 않고 브라우저 내 WASM/WebGPU에서 직접 실시간 스트리밍 번역합니다. 라이선스: ${licenseNote}`,

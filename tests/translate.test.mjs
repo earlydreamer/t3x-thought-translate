@@ -2874,11 +2874,26 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.ok(utils.ENGINE_ADAPTERS.wllama);
   assert.equal(utils.ENGINE_ADAPTERS.wllama.clientOnly, true);
 
+  assert.equal(utils.DEFAULT_WLLAMA_MODEL_ID, "plamo-3-translate-0.8b-q3");
+  assert.equal(utils.DEFAULT_SETTINGS.wllamaModel, "plamo-3-translate-0.8b-q3");
+
+  const q2Spec = utils.WLLAMA_MODELS["plamo-3-translate-0.8b-q2"];
+  assert.ok(q2Spec);
+  assert.equal(q2Spec.size, 410_138_816);
+  assert.equal(
+    q2Spec.sha256,
+    "97f0fd4a68d3d8eda39b018fd2f1ce2c58a6f86fad7dafd6d8b17cbdfab60709",
+  );
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q2", "ko"), true);
+  assert.equal(utils.isWllamaTargetSupported("plamo-3-translate-0.8b-q2", "pt"), false);
+
   for (const spec of Object.values(utils.WLLAMA_MODELS)) {
     assert.match(spec.commit, /^[0-9a-f]{40}$/);
     assert.match(spec.sha256, /^[0-9a-f]{64}$/);
     assert.ok(spec.size > 100_000_000);
     assert.ok(spec.url.includes(`/resolve/${spec.commit}/`));
+    assert.equal(spec.nCtx, 2048);
+    assert.equal(spec.maxChunkChars, 1400);
   }
 
   const normalized = utils.normalizeSettings({
@@ -2953,7 +2968,7 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   assert.equal(utils.isAllowedHfCdnUrl("https://evil.example/hf.co"), false);
 });
 
-test("wllama manager: streaming, serialization, model switching, fail-closed integrity, and fallback", async () => {
+test("wllama manager: streaming, continuous batching, model switching, fail-closed integrity, and fallback", async () => {
   const { host } = createMockHost();
   const utils = await loadTranslatorUtils(host);
 
@@ -2966,17 +2981,19 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
     idleUnloadMs: 0,
   });
   await assert.rejects(
-    () => badMgr.downloadModel("plamo-3-translate-0.8b-q4"),
+    () => badMgr.downloadModel("plamo-3-translate-0.8b-q3"),
     (err) => err?.code === "ERR_INTEGRITY_MISMATCH",
   );
   badMgr.dispose();
 
-  // 2. Full lifecycle with mocked wllama runtime (download, size verify, streaming, serialization, switch, remove)
+  // 2. Full lifecycle with mocked wllama runtime (download, continuous batching, switch drain, remove)
   const storedModels = new Map();
   let exitCount = 0;
   let loadCount = 0;
+  let lastLoadParams = null;
   let concurrentInflight = 0;
   let maxConcurrentInflight = 0;
+  let onChatEnter = null;
 
   function makeMockWllama() {
     let loadedUrl = null;
@@ -3017,15 +3034,26 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
     return {
       cacheManager,
       modelManager,
-      async loadModelFromUrl(url) {
+      isSupportWebGPU() {
+        return true;
+      },
+      isMultithread() {
+        return false;
+      },
+      getNumThreads() {
+        return 1;
+      },
+      async loadModelFromUrl(url, params) {
         loadCount += 1;
         loadedUrl = url;
+        lastLoadParams = params;
       },
       async createChatCompletion({ messages, stream, onData }) {
         concurrentInflight += 1;
         maxConcurrentInflight = Math.max(maxConcurrentInflight, concurrentInflight);
+        onChatEnter?.();
         try {
-          await new Promise((r) => setTimeout(r, 15));
+          await new Promise((r) => setTimeout(r, 25));
           const userText = messages[messages.length - 1].content;
           const out = `[plamo3] ${userText}`;
           if (stream && typeof onData === "function") {
@@ -3033,7 +3061,10 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
             onData({ choices: [{ delta: { content: userText } }] });
             return;
           }
-          return { choices: [{ message: { content: out } }] };
+          return {
+            choices: [{ message: { content: out } }],
+            usage: { completion_tokens: 12 },
+          };
         } finally {
           concurrentInflight -= 1;
         }
@@ -3042,14 +3073,17 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
         concurrentInflight += 1;
         maxConcurrentInflight = Math.max(maxConcurrentInflight, concurrentInflight);
         try {
-          await new Promise((r) => setTimeout(r, 10));
+          await new Promise((r) => setTimeout(r, 15));
           const out = `[hymt3:${loadedUrl ? "ok" : "none"}] translated<｜hy_place▁holder▁no▁2｜>ignored`;
           if (stream && typeof onData === "function") {
             onData({ choices: [{ text: "[hymt3:ok] " }] });
             onData({ choices: [{ text: "translated<｜hy_place▁holder▁no▁2｜>ignored" }] });
             return;
           }
-          return { choices: [{ text: out }] };
+          return {
+            choices: [{ text: out }],
+            usage: { completion_tokens: 10 },
+          };
         } finally {
           concurrentInflight -= 1;
         }
@@ -3074,19 +3108,19 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
       client.translate("Hello world", {
         engine: "wllama",
         fallbackEngine: "none",
-        wllamaModel: "plamo-3-translate-0.8b-q4",
+        wllamaModel: "plamo-3-translate-0.8b-q3",
         targetLang: "pt",
       }),
     (err) => err?.code === "ERR_WLLAMA_UNSUPPORTED_LANG",
   );
 
-  // Download + streaming translation on PLaMo 3
+  // Download + streaming translation on default PLaMo 3 Q3_K_M with continuous batching params
   const statuses = [];
   const partials = [];
   const res1 = await client.translate("Check server.mjs", {
     engine: "wllama",
     fallbackEngine: "none",
-    wllamaModel: "plamo-3-translate-0.8b-q4",
+    wllamaModel: "plamo-3-translate-0.8b-q3",
     targetLang: "ko",
   }, {
     onStatus: (st) => statuses.push(st.phase),
@@ -3097,31 +3131,78 @@ test("wllama manager: streaming, serialization, model switching, fail-closed int
   assert.ok(statuses.includes("downloading"));
   assert.ok(partials.length >= 2);
   assert.equal(partials[partials.length - 1], "[plamo3] Check server.mjs");
+  assert.equal(lastLoadParams?.n_ctx, 2048);
+  assert.equal(lastLoadParams?.n_parallel, 3);
+  assert.equal(lastLoadParams?.cont_batching, true);
+  assert.equal(lastLoadParams?.kv_unified, true);
+  assert.equal(lastLoadParams?.n_batch, 512);
+  assert.equal(lastLoadParams?.useCache, true);
+  assert.equal("flash_attn" in (lastLoadParams || {}), false);
 
-  // Concurrent requests are serialized onto the single loaded instance (maxConcurrentInflight === 1)
-  const [c1, c2] = await Promise.all([
-    client.translate("First bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q4", targetLang: "ko" }),
-    client.translate("Second bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q4", targetLang: "ko" }),
+  const stReady = await mgr.getModelStatus("plamo-3-translate-0.8b-q3", "ko");
+  assert.equal(stReady.loaded, true);
+  assert.equal(stReady.runtimeBackend, "WebGPU");
+  assert.ok(stReady.lastTokPerSec > 0);
+
+  // Concurrent requests on the same model run in parallel up to n_parallel=3
+  maxConcurrentInflight = 0;
+  const [c1, c2, c3, c4] = await Promise.all([
+    client.translate("First bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q3", targetLang: "ko" }),
+    client.translate("Second bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q3", targetLang: "ko" }),
+    client.translate("Third bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q3", targetLang: "ko" }),
+    client.translate("Fourth bubble", { engine: "wllama", wllamaModel: "plamo-3-translate-0.8b-q3", targetLang: "ko" }),
   ]);
   assert.equal(c1.translatedText, "[plamo3] First bubble");
   assert.equal(c2.translatedText, "[plamo3] Second bubble");
-  assert.equal(maxConcurrentInflight, 1);
+  assert.equal(c3.translatedText, "[plamo3] Third bubble");
+  assert.equal(c4.translatedText, "[plamo3] Fourth bubble");
+  assert.ok(maxConcurrentInflight >= 2 && maxConcurrentInflight <= 3);
 
-  // Switching to Hy-MT3 unloads previous model and cleans Hy-MT3 stop markers
+  // Switching to Hy-MT3 waits for in-flight PLaMo 3 work to drain before exit() + load
+  let chatEnteredResolve;
+  const chatEntered = new Promise((r) => {
+    chatEnteredResolve = r;
+  });
+  onChatEnter = () => {
+    onChatEnter = null;
+    chatEnteredResolve();
+  };
+  let inflightDone = false;
+  const inflightP = client
+    .translate("In-flight before switch", {
+      engine: "wllama",
+      fallbackEngine: "none",
+      wllamaModel: "plamo-3-translate-0.8b-q3",
+      targetLang: "ko",
+    })
+    .then((r) => {
+      inflightDone = true;
+      return r;
+    });
+
+  await chatEntered;
   const exitBeforeSwitch = exitCount;
+  let exitAfterInflight = false;
   const resHy = await client.translate("Check server.mjs", {
     engine: "wllama",
     fallbackEngine: "none",
     wllamaModel: "hy-mt3-1.8b-q4",
     targetLang: "pt",
   });
+  exitAfterInflight = inflightDone && exitCount > exitBeforeSwitch;
+  await inflightP;
   assert.equal(resHy.translatedText, "[hymt3:ok] translated");
-  assert.ok(exitCount > exitBeforeSwitch);
+  assert.equal(exitAfterInflight, true);
   assert.equal(mgr.getActiveModelId(), "hy-mt3-1.8b-q4");
 
+  const stHy = await mgr.getModelStatus("hy-mt3-1.8b-q4", "pt");
+  assert.equal(stHy.loaded, true);
+  assert.equal(stHy.runtimeBackend, "WebGPU");
+  assert.ok(stHy.lastTokPerSec > 0);
+
   // Removing model clears cache and updates status
-  await mgr.removeModel("plamo-3-translate-0.8b-q4");
-  const stAfterRemove = await mgr.getModelStatus("plamo-3-translate-0.8b-q4", "ko");
+  await mgr.removeModel("plamo-3-translate-0.8b-q3");
+  const stAfterRemove = await mgr.getModelStatus("plamo-3-translate-0.8b-q3", "ko");
   assert.equal(stAfterRemove.installed, false);
 
   client.dispose();
@@ -3196,6 +3277,14 @@ test("server resolveWllamaDownloadUrl resolves allowed HF 302 redirects and bloc
           },
         });
       }
+      if (url.includes("plamo-3-translate-0.8b-Q2_K.gguf")) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://us.aws.cdn.hf.co/xet-bridge-us/q2/file?Expires=999",
+          },
+        });
+      }
       return new Response(null, {
         status: 302,
         headers: { location: "https://evil.example/payload.gguf" },
@@ -3209,6 +3298,12 @@ test("server resolveWllamaDownloadUrl resolves allowed HF 302 redirects and bloc
     });
     assert.equal(ok.downloadUrl, "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=999");
     assert.equal(ok.expectedSize, 573_126_848);
+
+    const okQ2 = await service.resolveWllamaDownloadUrl({
+      modelId: "plamo-3-translate-0.8b-q2",
+    });
+    assert.equal(okQ2.downloadUrl, "https://us.aws.cdn.hf.co/xet-bridge-us/q2/file?Expires=999");
+    assert.equal(okQ2.expectedSize, 410_138_816);
 
     await assert.rejects(
       () => service.resolveWllamaDownloadUrl({ modelId: "hy-mt3-1.8b-q4" }),

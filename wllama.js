@@ -61,23 +61,6 @@ const WLLAMA_TARGET_ENGLISH_NAMES = Object.freeze({
 // Pinned official Hugging Face commit SHAs + LFS sizes/SHA-256 metadata for supply-chain safety
 // (공식 Hugging Face 커밋 SHA·바이트 크기·LFS 해시 고정으로 공급망 변조 방지).
 const WLLAMA_MODELS = Object.freeze({
-  "plamo-3-translate-0.8b-q4": Object.freeze({
-    id: "plamo-3-translate-0.8b-q4",
-    family: "plamo3",
-    name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
-    repo: "pfnet/plamo-3-translate-0.8b-GGUF",
-    commit: "437115d67f543bcf630eac1cdc0735f8cdee4b2e",
-    file: "plamo-3-translate-0.8b-Q4_K_M.gguf",
-    url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
-    size: 573_126_848,
-    sha256: "70891ec70dc7ab4205745a38307867c2881b99239f20327927633abfe4bc9ec6",
-    license: "PLaMo Community License",
-    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
-    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
-    supportedTargets: PLAMO3_SUPPORTED_TARGETS,
-    nCtx: 4096,
-    maxChunkChars: 1800,
-  }),
   "plamo-3-translate-0.8b-q3": Object.freeze({
     id: "plamo-3-translate-0.8b-q3",
     family: "plamo3",
@@ -92,8 +75,42 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
     licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
     supportedTargets: PLAMO3_SUPPORTED_TARGETS,
-    nCtx: 4096,
-    maxChunkChars: 1800,
+    nCtx: 2048,
+    maxChunkChars: 1400,
+  }),
+  "plamo-3-translate-0.8b-q2": Object.freeze({
+    id: "plamo-3-translate-0.8b-q2",
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q2_K · Fastest)",
+    repo: "pfnet/plamo-3-translate-0.8b-GGUF",
+    commit: "437115d67f543bcf630eac1cdc0735f8cdee4b2e",
+    file: "plamo-3-translate-0.8b-Q2_K.gguf",
+    url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q2_K.gguf",
+    size: 410_138_816,
+    sha256: "97f0fd4a68d3d8eda39b018fd2f1ce2c58a6f86fad7dafd6d8b17cbdfab60709",
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_SUPPORTED_TARGETS,
+    nCtx: 2048,
+    maxChunkChars: 1400,
+  }),
+  "plamo-3-translate-0.8b-q4": Object.freeze({
+    id: "plamo-3-translate-0.8b-q4",
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
+    repo: "pfnet/plamo-3-translate-0.8b-GGUF",
+    commit: "437115d67f543bcf630eac1cdc0735f8cdee4b2e",
+    file: "plamo-3-translate-0.8b-Q4_K_M.gguf",
+    url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
+    size: 573_126_848,
+    sha256: "70891ec70dc7ab4205745a38307867c2881b99239f20327927633abfe4bc9ec6",
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_SUPPORTED_TARGETS,
+    nCtx: 2048,
+    maxChunkChars: 1400,
   }),
   "hy-mt3-1.8b-q4": Object.freeze({
     id: "hy-mt3-1.8b-q4",
@@ -109,13 +126,14 @@ const WLLAMA_MODELS = Object.freeze({
     licenseNoteKo: "Apache-2.0 (상업적 이용 포함 자유)",
     licenseNoteEn: "Apache-2.0 (permissive open-source license)",
     supportedTargets: HYMT3_SUPPORTED_TARGETS,
-    nCtx: 4096,
-    maxChunkChars: 1800,
+    nCtx: 2048,
+    maxChunkChars: 1400,
   }),
 });
 
-const DEFAULT_WLLAMA_MODEL_ID = "plamo-3-translate-0.8b-q4";
+const DEFAULT_WLLAMA_MODEL_ID = "plamo-3-translate-0.8b-q3";
 const VALID_WLLAMA_MODELS = new Set(Object.keys(WLLAMA_MODELS));
+const WLLAMA_MAX_CONCURRENT = 3;
 const WLLAMA_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 const WLLAMA_INFERENCE_TIMEOUT_MS = 180_000;
 
@@ -428,25 +446,71 @@ function createWllamaManager({
   createWllamaImpl = null,
   resolveDownloadUrlImpl = null,
   nowImpl = () => Date.now(),
+  maxConcurrent = WLLAMA_MAX_CONCURRENT,
   idleUnloadMs = WLLAMA_IDLE_UNLOAD_MS,
   inferenceTimeoutMs = WLLAMA_INFERENCE_TIMEOUT_MS,
 } = {}) {
+  const effectiveMaxConcurrent = Math.max(
+    1,
+    Math.min(4, Number(maxConcurrent) || WLLAMA_MAX_CONCURRENT),
+  );
   const listeners = new Set();
   const modelStatus = new Map();
   const activeDownloads = new Map(); // modelId -> { promise, controller }
   let runtimeCachePromise = null;
   let runtimeModulePromise = null;
   let runtimeBlobUrls = [];
-  let activeInstance = null; // { modelId, wllama, lastUsedAt, busyCount }
-  let inferenceTail = Promise.resolve();
+  let activeInstance = null; // { modelId, wllama, lastUsedAt, busyCount, runtimeBackend, lastTokPerSec }
+  let switching = false;
+  const slotWaiters = [];
+  const drainWaiters = [];
   let idleTimer = null;
   let disposed = false;
 
+  function notifySlotWaiters() {
+    while (slotWaiters.length > 0) {
+      const resolve = slotWaiters.shift();
+      try {
+        resolve();
+      } catch {
+        // Ignore waiter callback errors
+      }
+    }
+  }
+
+  function notifyDrainWaiters() {
+    if (!disposed && activeInstance && activeInstance.busyCount > 0) return;
+    while (drainWaiters.length > 0) {
+      const resolve = drainWaiters.shift();
+      try {
+        resolve();
+      } catch {
+        // Ignore drain waiter callback errors
+      }
+    }
+  }
+
   function emit(modelId, state) {
-    modelStatus.set(modelId, state);
+    const isActive = activeInstance?.modelId === modelId;
+    const enriched = {
+      ...state,
+      runtimeBackend:
+        state.runtimeBackend !== undefined
+          ? state.runtimeBackend
+          : isActive
+            ? activeInstance.runtimeBackend || ""
+            : "",
+      lastTokPerSec:
+        state.lastTokPerSec !== undefined
+          ? state.lastTokPerSec
+          : isActive
+            ? activeInstance.lastTokPerSec || 0
+            : 0,
+    };
+    modelStatus.set(modelId, enriched);
     for (const fn of listeners) {
       try {
-        fn(modelId, state);
+        fn(modelId, enriched);
       } catch {
         // Ignore subscriber UI error
       }
@@ -732,6 +796,9 @@ function createWllamaManager({
     const spec = getWllamaModelSpec(id);
     const langSupported = isWllamaTargetSupported(id, targetLang);
     const live = modelStatus.get(id);
+    const isLoaded = activeInstance?.modelId === id;
+    const runtimeBackend = isLoaded ? activeInstance.runtimeBackend || "" : "";
+    const lastTokPerSec = isLoaded ? activeInstance.lastTokPerSec || 0 : 0;
     if (live && live.phase === "downloading") {
       return {
         modelId: id,
@@ -743,7 +810,9 @@ function createWllamaManager({
         percent: live.percent || 0,
         downloadedBytes: live.downloadedBytes || 0,
         totalBytes: live.totalBytes || spec.size,
-        loaded: activeInstance?.modelId === id,
+        loaded: isLoaded,
+        runtimeBackend,
+        lastTokPerSec,
         error: "",
       };
     }
@@ -758,7 +827,9 @@ function createWllamaManager({
       percent: cached.installed ? 100 : 0,
       downloadedBytes: cached.installed ? spec.size : cached.cachedBytes,
       totalBytes: spec.size,
-      loaded: activeInstance?.modelId === id,
+      loaded: isLoaded,
+      runtimeBackend,
+      lastTokPerSec,
       error: live?.phase === "error" ? live.error || "" : "",
     };
   }
@@ -1020,7 +1091,7 @@ function createWllamaManager({
     if (!activeInstance || idleUnloadMs <= 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (!activeInstance || activeInstance.busyCount > 0) return;
+      if (!activeInstance || activeInstance.busyCount > 0 || switching) return;
       if (nowImpl() - activeInstance.lastUsedAt >= idleUnloadMs) {
         unloadActiveInstance().catch(() => {});
       } else {
@@ -1033,7 +1104,7 @@ function createWllamaManager({
     const id = resolveWllamaModelId(modelId);
     const spec = getWllamaModelSpec(id);
     cancelDownload(id);
-    if (activeInstance && activeInstance.modelId === id && activeInstance.busyCount === 0) {
+    if (activeInstance && activeInstance.modelId === id && activeInstance.busyCount === 0 && !switching) {
       await unloadActiveInstance();
     }
     const probe = activeInstance?.wllama || (await instantiateWllama());
@@ -1059,6 +1130,8 @@ function createWllamaManager({
       percent: 0,
       downloadedBytes: 0,
       totalBytes: spec.size,
+      runtimeBackend: "",
+      lastTokPerSec: 0,
       error: "",
     });
   }
@@ -1083,6 +1156,10 @@ function createWllamaManager({
     try {
       await wllama.loadModelFromUrl(spec.url, {
         n_ctx: spec.nCtx,
+        n_parallel: effectiveMaxConcurrent,
+        cont_batching: true,
+        kv_unified: true,
+        n_batch: 512,
         useCache: true,
         progressCallback: ({ loaded = 0, total = spec.size } = {}) => {
           if (typeof onStatus !== "function") return;
@@ -1116,17 +1193,39 @@ function createWllamaManager({
           );
     }
 
+    const webgpu =
+      typeof wllama.isSupportWebGPU === "function"
+        ? Boolean(wllama.isSupportWebGPU())
+        : false;
+    const multithread =
+      typeof wllama.isMultithread === "function"
+        ? Boolean(wllama.isMultithread())
+        : false;
+    const threads =
+      typeof wllama.getNumThreads === "function"
+        ? Number(wllama.getNumThreads()) || 1
+        : 1;
+    const runtimeBackend = webgpu
+      ? "WebGPU"
+      : multithread
+        ? `CPU ${threads}T`
+        : "CPU 1T";
+
     activeInstance = {
       modelId: spec.id,
       wllama,
       lastUsedAt: nowImpl(),
       busyCount: 0,
+      runtimeBackend,
+      lastTokPerSec: 0,
     };
     emit(spec.id, {
       phase: "ready",
       percent: 100,
       downloadedBytes: spec.size,
       totalBytes: spec.size,
+      runtimeBackend,
+      lastTokPerSec: 0,
       error: "",
     });
     return activeInstance;
@@ -1137,13 +1236,17 @@ function createWllamaManager({
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     const wantStream = typeof onDelta === "function";
+    const startedAt = nowImpl();
     let accum = "";
     let lastEmitted = "";
+    let streamChunks = 0;
+    let completionTokens = 0;
 
     const handleChunk = (chunk) => {
       if (controller?.signal?.aborted) return;
       const piece = extractWllamaStreamDelta(chunk, req.mode);
       if (!piece) return;
+      streamChunks += 1;
       accum += piece;
       const cleaned = cleanWllamaOutput(accum, spec);
       if (cleaned && cleaned !== lastEmitted) {
@@ -1179,6 +1282,7 @@ function createWllamaManager({
           stream: false,
           abortSignal: controller?.signal,
         });
+        completionTokens = Number(res?.usage?.completion_tokens) || 0;
         return cleanWllamaOutput(extractWllamaFinalText(res, "chat"), spec);
       }
 
@@ -1204,6 +1308,7 @@ function createWllamaManager({
           stream: false,
           abortSignal: controller?.signal,
         });
+        completionTokens = Number(res?.usage?.completion_tokens) || 0;
         return cleanWllamaOutput(extractWllamaFinalText(res, "raw"), spec);
       }
 
@@ -1242,18 +1347,95 @@ function createWllamaManager({
           `Offline GGUF model ${spec.name} returned empty output.`,
         );
       }
+      const elapsedMs = Math.max(1, nowImpl() - startedAt);
+      const tokenCount = streamChunks || completionTokens;
+      if (tokenCount > 0) {
+        inst.lastTokPerSec = Number((tokenCount / (elapsedMs / 1000)).toFixed(1));
+        emit(spec.id, {
+          phase: "ready",
+          percent: 100,
+          downloadedBytes: spec.size,
+          totalBytes: spec.size,
+          runtimeBackend: inst.runtimeBackend,
+          lastTokPerSec: inst.lastTokPerSec,
+          error: "",
+        });
+      }
       return translated;
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
   }
 
-  // Serialize inference calls onto the single loaded GGUF instance to avoid concurrent KV-cache corruption
-  // (단일 로드 GGUF 인스턴스에 추론 직렬화 큐 적용으로 KV 캐시 경합 방지).
-  function enqueueInference(task) {
-    const next = inferenceTail.then(task, task);
-    inferenceTail = next.catch(() => {});
-    return next;
+  // Acquire an execution slot for `spec` with up to `effectiveMaxConcurrent` concurrent requests
+  // on the same loaded model (continuous batching), while draining and locking during model switches
+  // (동일 모델 최대 3슬롯 연속 배치 병렬 실행 및 모델 전환 시 안전 드레인·락 보장).
+  async function acquireModelSlot(spec, { onStatus = null } = {}) {
+    while (true) {
+      if (disposed) {
+        throw createCodedError(
+          Error,
+          "ERR_ENGINE_UNAVAILABLE",
+          "Offline GGUF translation manager has been disposed.",
+        );
+      }
+
+      if (
+        !switching &&
+        activeInstance &&
+        activeInstance.modelId === spec.id &&
+        activeInstance.busyCount < effectiveMaxConcurrent
+      ) {
+        activeInstance.busyCount += 1;
+        activeInstance.lastUsedAt = nowImpl();
+        return activeInstance;
+      }
+
+      if (
+        switching ||
+        (activeInstance &&
+          activeInstance.modelId === spec.id &&
+          activeInstance.busyCount >= effectiveMaxConcurrent)
+      ) {
+        await new Promise((resolve) => slotWaiters.push(resolve));
+        continue;
+      }
+
+      switching = true;
+      try {
+        if (activeInstance && activeInstance.modelId !== spec.id) {
+          while (activeInstance && activeInstance.busyCount > 0 && !disposed) {
+            await new Promise((resolve) => drainWaiters.push(resolve));
+          }
+          if (disposed) {
+            throw createCodedError(
+              Error,
+              "ERR_ENGINE_UNAVAILABLE",
+              "Offline GGUF translation manager has been disposed.",
+            );
+          }
+          await unloadActiveInstance();
+        }
+        if (!activeInstance) {
+          await ensureModelLoaded(spec, { onStatus });
+        }
+      } finally {
+        switching = false;
+        notifySlotWaiters();
+      }
+    }
+  }
+
+  function releaseModelSlot(inst) {
+    if (inst) {
+      inst.busyCount = Math.max(0, inst.busyCount - 1);
+      inst.lastUsedAt = nowImpl();
+    }
+    if (!inst || inst.busyCount === 0) {
+      notifyDrainWaiters();
+    }
+    notifySlotWaiters();
+    scheduleIdleUnload();
   }
 
   async function translate(text, settings, { onProgress = null, onStatus = null } = {}) {
@@ -1280,49 +1462,36 @@ function createWllamaManager({
       );
     }
 
-    return enqueueInference(async () => {
-      if (disposed) {
-        throw createCodedError(
-          Error,
-          "ERR_ENGINE_UNAVAILABLE",
-          "Offline GGUF translation manager has been disposed.",
-        );
-      }
-      const inst = await ensureModelLoaded(spec, { onStatus });
-      inst.busyCount += 1;
-      inst.lastUsedAt = nowImpl();
-      try {
-        const segments = splitTextSegments(sourceText, spec.maxChunkChars);
-        const out = [];
-        let committedPrefix = "";
+    const inst = await acquireModelSlot(spec, { onStatus });
+    try {
+      const segments = splitTextSegments(sourceText, spec.maxChunkChars);
+      const out = [];
+      let committedPrefix = "";
 
-        for (const seg of segments) {
-          if (!seg.chunk.trim()) {
-            const rawPiece = seg.chunk + seg.sepAfter;
-            out.push(rawPiece);
-            committedPrefix += rawPiece;
-            continue;
-          }
-          const translatedSeg = await runSingleSegment(inst, spec, seg.chunk, targetLang, {
-            onDelta:
-              typeof onProgress === "function"
-                ? (partialSeg) => {
-                    onProgress(committedPrefix + partialSeg);
-                  }
-                : null,
-          });
-          const finalized = translatedSeg + seg.sepAfter;
-          out.push(finalized);
-          committedPrefix += finalized;
+      for (const seg of segments) {
+        if (!seg.chunk.trim()) {
+          const rawPiece = seg.chunk + seg.sepAfter;
+          out.push(rawPiece);
+          committedPrefix += rawPiece;
+          continue;
         }
-
-        return out.join("");
-      } finally {
-        inst.busyCount = Math.max(0, inst.busyCount - 1);
-        inst.lastUsedAt = nowImpl();
-        scheduleIdleUnload();
+        const translatedSeg = await runSingleSegment(inst, spec, seg.chunk, targetLang, {
+          onDelta:
+            typeof onProgress === "function"
+              ? (partialSeg) => {
+                  onProgress(committedPrefix + partialSeg);
+                }
+              : null,
+        });
+        const finalized = translatedSeg + seg.sepAfter;
+        out.push(finalized);
+        committedPrefix += finalized;
       }
-    });
+
+      return out.join("");
+    } finally {
+      releaseModelSlot(inst);
+    }
   }
 
   function dispose() {
@@ -1335,6 +1504,8 @@ function createWllamaManager({
       cancelDownload(id);
     }
     activeDownloads.clear();
+    notifyDrainWaiters();
+    notifySlotWaiters();
     unloadActiveInstance().catch(() => {});
     for (const url of runtimeBlobUrls) {
       try {

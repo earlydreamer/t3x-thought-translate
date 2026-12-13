@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   skipAlreadyTarget: true,
   endpointUrl: "",
   model: "",
-  wllamaModel: "plamo-3-translate-0.8b-q4",
+  wllamaModel: "plamo-3-translate-0.8b-q3",
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);

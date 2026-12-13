@@ -1148,13 +1148,17 @@ export function createTranslatorService({
   // Pinned Hugging Face model allowlist for backend 302 CDN resolution
   // (T3 Code 데스크톱의 Origin 헤더 제거 정책을 우회하기 위해 허용 모델의 HF 302 서명 CDN URL만 안전하게 해석).
   const WLLAMA_ALLOWED_MODELS = Object.freeze({
-    "plamo-3-translate-0.8b-q4": Object.freeze({
-      url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
-      size: 573_126_848,
-    }),
     "plamo-3-translate-0.8b-q3": Object.freeze({
       url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q3_K_M.gguf",
       size: 486_385_856,
+    }),
+    "plamo-3-translate-0.8b-q2": Object.freeze({
+      url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q2_K.gguf",
+      size: 410_138_816,
+    }),
+    "plamo-3-translate-0.8b-q4": Object.freeze({
+      url: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
+      size: 573_126_848,
     }),
     "hy-mt3-1.8b-q4": Object.freeze({
       url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q4_K_M.gguf",

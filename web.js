@@ -415,7 +415,11 @@ function attachBubbleButton(row) {
 }
 
 function drainAutoQueue() {
-  while (autoRunning < MAX_AUTO_CONCURRENCY && autoQueue.length > 0 && !disposed) {
+  while (
+    autoRunning < (getSettings().engine === "wllama" ? 3 : MAX_AUTO_CONCURRENCY) &&
+    autoQueue.length > 0 &&
+    !disposed
+  ) {
     const row = autoQueue.shift();
     queuedRows.delete(row);
     if (!row || !row.isConnected) continue;
