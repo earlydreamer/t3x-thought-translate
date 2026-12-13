@@ -113,7 +113,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, wrapWllamaBundleAsIife, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${wllamaSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, WLLAMA_RUNTIME, WLLAMA_MODELS, DEFAULT_WLLAMA_MODEL_ID, VALID_WLLAMA_MODELS, getWllamaModelSpec, resolveWllamaModelId, isWllamaTargetSupported, toPlamoLangCode, toWllamaEnglishLangName, buildWllamaTranslationRequest, cleanWllamaOutput, wrapWllamaBundleAsIife, isAllowedHfCdnUrl, createWllamaManager, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -2945,6 +2945,12 @@ test("wllama model metadata, settings normalization, language mapping, and promp
   );
   assert.ok(wrapped.startsWith("(function(){"));
   assert.ok(wrapped.includes('globalThis["__testSlot"]={Wllama,CacheManager};'));
+
+  // HF CDN host allowlist
+  assert.equal(utils.isAllowedHfCdnUrl("https://us.aws.cdn.hf.co/xet-bridge-us/a/b"), true);
+  assert.equal(utils.isAllowedHfCdnUrl("https://huggingface.co/pfnet/model.gguf"), true);
+  assert.equal(utils.isAllowedHfCdnUrl("http://us.aws.cdn.hf.co/insecure"), false);
+  assert.equal(utils.isAllowedHfCdnUrl("https://evil.example/hf.co"), false);
 });
 
 test("wllama manager: streaming, serialization, model switching, fail-closed integrity, and fallback", async () => {

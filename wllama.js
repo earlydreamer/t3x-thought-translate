@@ -304,6 +304,122 @@ function loadWllamaModuleViaInlineScript(jsText) {
   }
 }
 
+function isAllowedHfCdnUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || "").trim());
+    if (parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h === "huggingface.co" ||
+      h.endsWith(".huggingface.co") ||
+      h === "hf.co" ||
+      h.endsWith(".hf.co")
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Fallback HF 302 resolver using an isolated sandboxed iframe (sandbox="allow-scripts", no same-origin).
+// Subframe requests are untouched by T3 Code desktop's main-frame Origin-stripping policy, so Hugging Face
+// echoes ACAO: null and resolves to the signed *.hf.co CDN URL (which serves ACAO: * even without Origin).
+// (t3x-server 미기동 시 격리 샌드박스 서브프레임으로 HF 302 서명 CDN URL만 안전하게 해석).
+function resolveHfRedirectViaSandboxedIframe(
+  canonicalUrl,
+  { timeoutMs = 15_000, signal = null } = {},
+) {
+  if (
+    typeof document === "undefined" ||
+    typeof window === "undefined" ||
+    typeof document.createElement !== "function"
+  ) {
+    return Promise.resolve("");
+  }
+  const mountRoot = document.body || document.documentElement;
+  if (!mountRoot || typeof mountRoot.appendChild !== "function") {
+    return Promise.resolve("");
+  }
+  if (signal?.aborted) {
+    return Promise.reject(
+      createCodedError(Error, "ERR_WLLAMA_ABORTED", "GGUF model download was cancelled."),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const nonce = `t3x_hf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.style.display = "none";
+
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      window.removeEventListener("message", onMessage);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      try {
+        iframe.remove();
+      } catch {
+        // Ignore DOM cleanup errors
+      }
+    };
+
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      finishReject(
+        createCodedError(Error, "ERR_WLLAMA_ABORTED", "GGUF model download was cancelled."),
+      );
+    };
+
+    const onMessage = (ev) => {
+      if (ev.source !== iframe.contentWindow) return;
+      const data = ev.data;
+      if (!data || data.nonce !== nonce) return;
+      if (data.ok && typeof data.url === "string" && isAllowedHfCdnUrl(data.url)) {
+        finishResolve(data.url);
+      } else {
+        finishResolve("");
+      }
+    };
+
+    window.addEventListener("message", onMessage);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    timer = setTimeout(() => finishResolve(""), timeoutMs);
+
+    const closeScript = "<" + "/script>";
+    iframe.srcdoc =
+      `<script>(async()=>{try{` +
+      `const r=await fetch(${JSON.stringify(canonicalUrl)},{method:"HEAD"});` +
+      `parent.postMessage({nonce:${JSON.stringify(nonce)},ok:r.ok,url:r.url},"*");` +
+      `}catch(e){` +
+      `parent.postMessage({nonce:${JSON.stringify(nonce)},ok:false,err:String(e)},"*");` +
+      `}})();${closeScript}`;
+    mountRoot.appendChild(iframe);
+  });
+}
+
 function createWllamaManager({
   fetchImpl = globalThis.fetch,
   cachesImpl = typeof caches !== "undefined" ? caches : null,
@@ -694,20 +810,37 @@ function createWllamaManager({
           });
         };
 
-        // Resolve Hugging Face 302 redirect via backend RPC when available so Electron's
-        // Origin-stripping policy does not trigger a hop-1 CORS block, then write into OPFS
-        // under the canonical spec.url cache key (백엔드 302 해석으로 데스크톱 CORS 차단 우회 후 고정 키로 OPFS 저장).
+        // Resolve Hugging Face 302 redirect (1st: backend RPC, 2nd: isolated sandboxed iframe)
+        // so Electron's main-frame Origin-stripping policy does not trigger a hop-1 CORS block,
+        // then write into OPFS under the canonical spec.url cache key
+        // (1차 백엔드 RPC · 2차 격리 서브프레임으로 HF 302 서명 CDN URL 해석 후 고정 키로 OPFS 저장).
         let resolvedDirectUrl = "";
         if (typeof resolveDownloadUrlImpl === "function") {
           try {
             const resolved = await resolveDownloadUrlImpl(spec.id);
-            if (typeof resolved === "string" && resolved.trim()) {
-              resolvedDirectUrl = resolved.trim();
-            } else if (typeof resolved?.downloadUrl === "string" && resolved.downloadUrl.trim()) {
-              resolvedDirectUrl = resolved.downloadUrl.trim();
+            const candidate =
+              typeof resolved === "string"
+                ? resolved.trim()
+                : typeof resolved?.downloadUrl === "string"
+                  ? resolved.downloadUrl.trim()
+                  : "";
+            if (candidate && isAllowedHfCdnUrl(candidate)) {
+              resolvedDirectUrl = candidate;
             }
           } catch {
-            // Fall back to direct wllama download (works in standard browsers without Origin stripping)
+            // Fall through to sandboxed subframe resolver below
+          }
+        }
+        if (!resolvedDirectUrl) {
+          try {
+            const iframeResolved = await resolveHfRedirectViaSandboxedIframe(spec.url, {
+              signal: controller?.signal,
+            });
+            if (iframeResolved && isAllowedHfCdnUrl(iframeResolved)) {
+              resolvedDirectUrl = iframeResolved;
+            }
+          } catch (iframeErr) {
+            if (iframeErr?.code === "ERR_WLLAMA_ABORTED") throw iframeErr;
           }
         }
 
