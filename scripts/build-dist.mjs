@@ -29,7 +29,7 @@ function zipDirectory(stageDir, zipPath, distDir, bundleName) {
       },
     );
   } else {
-    execFileSync("zip", ["-qr", zipPath, bundleName], {
+    execFileSync("zip", ["-qr", path.resolve(zipPath), bundleName], {
       cwd: distDir,
       stdio: "inherit",
     });
@@ -48,18 +48,20 @@ function getPluginFileList(manifest) {
   ];
 }
 
-export function buildPluginDist({ rootDir = ROOT_DIR } = {}) {
+export function buildPluginDist({
+  rootDir = ROOT_DIR,
+  distDir = path.join(rootDir, "dist"),
+} = {}) {
   const manifestPath = path.join(rootDir, "plugin.json");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Missing plugin.json at ${manifestPath}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const bundleName = `${manifest.id}-v${manifest.version}`;
-  const distDir = path.join(rootDir, "dist");
   const stageDir = path.join(distDir, bundleName);
   const zipPath = path.join(distDir, `${bundleName}.zip`);
 
-  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   fs.mkdirSync(stageDir, { recursive: true });
 
   for (const rel of getPluginFileList(manifest)) {
@@ -86,18 +88,20 @@ export function buildPluginDist({ rootDir = ROOT_DIR } = {}) {
   };
 }
 
-export function buildInstallerDist({ rootDir = ROOT_DIR } = {}) {
+export function buildInstallerDist({
+  rootDir = ROOT_DIR,
+  distDir = path.join(rootDir, "dist"),
+} = {}) {
   const manifestPath = path.join(rootDir, "plugin.json");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Missing plugin.json at ${manifestPath}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const bundleName = `t3-thought-translate-installer-win-x64-v${manifest.version}`;
-  const distDir = path.join(rootDir, "dist");
   const stageDir = path.join(distDir, bundleName);
   const zipPath = path.join(distDir, `${bundleName}.zip`);
 
-  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   fs.mkdirSync(stageDir, { recursive: true });
 
   copyCmdCrlf(
@@ -172,13 +176,17 @@ export function buildInstallerDist({ rootDir = ROOT_DIR } = {}) {
   };
 }
 
-export function buildDist({ rootDir = ROOT_DIR, mode = "all" } = {}) {
+export function buildDist({
+  rootDir = ROOT_DIR,
+  distDir = path.join(rootDir, "dist"),
+  mode = "all",
+} = {}) {
   const results = [];
   if (mode === "plugin" || mode === "all") {
-    results.push(buildPluginDist({ rootDir }));
+    results.push(buildPluginDist({ rootDir, distDir }));
   }
   if (mode === "installer" || mode === "all") {
-    results.push(buildInstallerDist({ rootDir }));
+    results.push(buildInstallerDist({ rootDir, distDir }));
   }
   return results;
 }

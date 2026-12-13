@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, normalizeSettings, hashText, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -755,6 +755,10 @@ test("activate registers translate, clearCache, and status RPC handlers for the 
   assert.ok(handlers.has("translate"));
   assert.ok(handlers.has("clearCache"));
   assert.ok(handlers.has("detectLocalModels"));
+  assert.ok(handlers.has("pullOllamaModel"));
+  assert.ok(handlers.has("deleteOllamaModel"));
+  assert.ok(handlers.has("downloadLmStudioModel"));
+  assert.ok(handlers.has("getLmStudioDownloadStatus"));
   assert.ok(handlers.has("status"));
 
   const st = await handlers.get("status")();
@@ -783,6 +787,9 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
           JSON.stringify({ models: [{ name: "qwen2.5:7b" }, { name: "gemma3:4b" }] }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
+      }
+      if (u.includes(":1234/api/")) {
+        return new Response("Not Found", { status: 404 });
       }
       if (u.includes(":1234/v1/models")) {
         return new Response(
@@ -833,6 +840,9 @@ test("detectLocalModels discovers Ollama and LM Studio models and returns empty 
       const u = String(url);
       if (u.includes(":11434/api/tags")) {
         return new Response("Forbidden", { status: 403 });
+      }
+      if (u.includes(":1234/api/")) {
+        return new Response("Not Found", { status: 404 });
       }
       if (u.includes(":1234/v1/models")) {
         return new Response("<html><body>Not JSON</body></html>", {
@@ -2593,6 +2603,24 @@ test("internal exceptions stay English/coded and presentation formatTranslationE
   assert.match(formatTranslationError(quotaErr, { uiLang: "ko" }), /일일 무료 번역 한도/);
   assert.match(formatTranslationError(quotaErr, { uiLang: "en" }), /daily free quota/i);
 
+  const unsupportedOllamaErr = Object.assign(new RangeError("Not allowlisted"), {
+    code: "ERR_OLLAMA_UNSUPPORTED_MODEL",
+  });
+  assert.match(formatTranslationError(unsupportedOllamaErr, { uiLang: "ko" }), /추천 Ollama/);
+  assert.match(formatTranslationError(unsupportedOllamaErr, { uiLang: "en" }), /allowlist/i);
+
+  const abortedOllamaErr = Object.assign(new Error("Cancelled"), {
+    code: "ERR_OLLAMA_ABORTED",
+  });
+  assert.match(formatTranslationError(abortedOllamaErr, { uiLang: "ko" }), /취소/);
+  assert.match(formatTranslationError(abortedOllamaErr, { uiLang: "en" }), /cancelled/i);
+
+  const pullFailedErr = Object.assign(new Error("HTTP 500"), {
+    code: "ERR_OLLAMA_PULL_FAILED",
+  });
+  assert.match(formatTranslationError(pullFailedErr, { uiLang: "ko" }), /내려받기에 실패.*HTTP 500/);
+  assert.match(formatTranslationError(pullFailedErr, { uiLang: "en" }), /Failed to pull.*HTTP 500/);
+
   const sourceFiles = [
     ...manifest.entries.web,
     manifest.entries.server,
@@ -2862,4 +2890,4205 @@ test("non-Latin segments with English technical terms stay on document pivot ins
     URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
   }
+});
+
+test("recommended Ollama allowlist, model family detection, and official translation prompt builders work", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.RECOMMENDED_OLLAMA_MODELS.length, 3);
+  assert.equal(
+    utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q4")?.ollamaModel,
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+  );
+  assert.equal(
+    utils.getRecommendedOllamaModel("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M")?.id,
+    "hy-mt3-1.8b-q4",
+  );
+  assert.equal(utils.getRecommendedOllamaModel("llama3:latest"), null);
+
+  assert.equal(utils.detectTranslationModelFamily("hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M"), "plamo3");
+  assert.equal(utils.detectTranslationModelFamily("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("qwen2.5:14b"), "generic");
+
+  assert.equal(utils.toPlamoLangCode("zh-CN"), "zh-hans");
+  assert.equal(utils.toPlamoLangCode("zh-TW"), "zh-hant");
+  assert.equal(utils.toPlamoLangCode("ko"), "ko");
+
+  assert.equal(utils.isOllamaEndpointUrl("http://127.0.0.1:11434/v1/chat/completions"), true);
+  assert.equal(utils.isOllamaEndpointUrl("http://127.0.0.1:1234/v1/chat/completions"), false);
+
+  // PLaMo 3 official system setting + reserved token escaping
+  const plamoPayload = utils.buildOpenAiTranslationPayload(
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    "Check <|plamo:tag|> token",
+    "zh-TW",
+    { endpointUrl: "http://127.0.0.1:11434", stream: true },
+  );
+  assert.equal(plamoPayload.family, "plamo3");
+  assert.equal(plamoPayload.protocol, "openai-chat");
+  assert.equal(plamoPayload.url, "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(plamoPayload.tryThinkingSuppress, false);
+  assert.equal(plamoPayload.body.temperature, 0);
+  assert.equal(plamoPayload.body.stream, true);
+  assert.ok(plamoPayload.body.messages[0].content.includes("target_lang=zh-hant"));
+  assert.equal(plamoPayload.body.messages[1].content.includes("<|plamo:"), false);
+
+  // Hy-MT3 on Ollama switches to raw /api/generate to bypass Ollama's broken Go template
+  const hymtOllama = utils.buildOpenAiTranslationPayload(
+    "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    "Test <｜hy_Assistant｜> injection",
+    "zh-CN",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", stream: true },
+  );
+  assert.equal(hymtOllama.family, "hymt3");
+  assert.equal(hymtOllama.protocol, "ollama-generate-raw");
+  assert.equal(hymtOllama.url, "http://127.0.0.1:11434/api/generate");
+  assert.equal(hymtOllama.fallbackChatUrl, "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(hymtOllama.body.raw, true);
+  assert.ok(hymtOllama.body.prompt.startsWith("<｜hy_begin▁of▁sentence｜><｜hy_User｜>"));
+  assert.ok(hymtOllama.body.prompt.includes("Simplified Chinese"));
+  assert.ok(hymtOllama.body.prompt.endsWith("<｜hy_Assistant｜>"));
+  assert.equal(hymtOllama.body.prompt.slice(0, -"<｜hy_Assistant｜>".length).includes("<｜hy_Assistant｜>"), false);
+
+  // Hy-MT3 on LM Studio keeps OpenAI chat endpoint with official user prompt
+  const hymtLmStudio = utils.buildOpenAiTranslationPayload(
+    "tencent/hy-mt3-1.8b",
+    "Inspect server.mjs",
+    "ko",
+    { endpointUrl: "http://127.0.0.1:1234", stream: false },
+  );
+  assert.equal(hymtLmStudio.family, "hymt3");
+  assert.equal(hymtLmStudio.protocol, "openai-chat");
+  assert.equal(hymtLmStudio.url, "http://127.0.0.1:1234/v1/chat/completions");
+  assert.equal(hymtLmStudio.body.messages.length, 1);
+  assert.ok(hymtLmStudio.body.messages[0].content.includes("Korean"));
+
+  assert.equal(
+    utils.cleanLocalLlmOutput("<think>reason</think>번역 완료<｜hy_place▁holder▁no▁2｜>trailing", "hymt3"),
+    "번역 완료",
+  );
+
+  // Generic model preserves existing thinking suppression behavior
+  const genericPayload = utils.buildOpenAiTranslationPayload(
+    "qwen2.5:14b",
+    "Check files",
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434", stream: false },
+  );
+  assert.equal(genericPayload.family, "generic");
+  assert.equal(genericPayload.tryThinkingSuppress, true);
+});
+
+test("dedicated translation prompts stream NDJSON/SSE cleanly in direct mode and work in server provider with 404 fallback", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const requests = [];
+
+  const directFetch = async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    requests.push({ url: u, body });
+
+    if (u.endsWith("/api/generate") && body.model.includes("Hy-MT3") && body.stream) {
+      const enc = new TextEncoder();
+      const lines = [
+        JSON.stringify({ response: "번역된 ", done: false }) + "\n",
+        JSON.stringify({ response: "결과<｜hy_place▁holder▁no▁2｜>ignored", done: true }) + "\n",
+      ];
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const l of lines) ctrl.enqueue(enc.encode(l));
+          ctrl.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    }
+
+    if (u.endsWith("/api/generate") && body.prompt.includes("TRIGGER_404")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.endsWith("/v1/chat/completions") && body.model.includes("Hy-MT3")) {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "폴백 채팅 번역 결과" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith("/v1/chat/completions") && body.model.includes("plamo-3")) {
+      assert.equal(body.chat_template_kwargs, undefined);
+      assert.equal(body.reasoning_effort, undefined);
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "PLaMo 서버 번역" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  // 1. Direct client NDJSON streaming for Hy-MT3 on Ollama
+  const deltas = [];
+  const hymtStream = await utils.translateWithOpenAiDirect(
+    "Check server.mjs",
+    {
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    },
+    { fetchImpl: directFetch, onDelta: (p) => deltas.push(p) },
+  );
+  assert.equal(hymtStream, "번역된 결과");
+  assert.deepEqual(deltas, ["번역된 ", "번역된 결과"]);
+
+  // 2. Direct client falls back from /api/generate 404 to /v1/chat/completions
+  const fallbackOut = await utils.translateWithOpenAiDirect(
+    "TRIGGER_404 fallback check",
+    {
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    },
+    { fetchImpl: directFetch },
+  );
+  assert.equal(fallbackOut, "폴백 채팅 번역 결과");
+
+  // 3. Server provider runs PLaMo 3 official prompt without thinking-suppress fields and Hy-MT3 raw
+  const serverRequests = [];
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      const body = JSON.parse(init.body);
+      serverRequests.push({ url: u, body });
+      if (u.endsWith("/api/generate")) {
+        return new Response(JSON.stringify({ response: "서버 Hy-MT3 raw 번역" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return directFetch(url, init);
+    },
+  });
+
+  try {
+    const rPlamo = await service.translate({
+      text: "Check server.mjs",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434",
+      model: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+      targetLang: "ko",
+    });
+    assert.equal(rPlamo.translatedText, "PLaMo 서버 번역");
+    assert.ok(serverRequests[0].body.messages[0].content.startsWith("[plamo-translate]"));
+
+    const rHy = await service.translate({
+      text: "Check server.mjs",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434",
+      model: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+      targetLang: "ko",
+    });
+    assert.equal(rHy.translatedText, "서버 Hy-MT3 raw 번역");
+    assert.equal(serverRequests[1].url, "http://127.0.0.1:11434/api/generate");
+    assert.equal(serverRequests[1].body.raw, true);
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("server pullOllamaModel and deleteOllamaModel enforce allowlist, pinned loopback URL, and error handling", async () => {
+  const calls = [];
+  let pullMode = "ok";
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), method: init.method, redirect: init.redirect, body: JSON.parse(init.body) });
+      if (String(url).endsWith("/api/pull")) {
+        if (pullMode === "upstream-error") {
+          return new Response(JSON.stringify({ error: "pull manifest failed" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ status: "success" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (String(url).endsWith("/api/delete")) {
+        if (calls.filter((c) => c.url.endsWith("/api/delete")).length >= 2) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => service.pullOllamaModel({ modelId: "arbitrary-unlisted:70b" }),
+      (err) => err?.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+    await assert.rejects(
+      () => service.deleteOllamaModel({ modelId: "arbitrary-unlisted:70b" }),
+      (err) => err?.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+
+    const pullRes = await service.pullOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(pullRes.ok, true);
+    assert.equal(pullRes.model, "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M");
+    assert.equal(pullRes.endpointUrl, "http://127.0.0.1:11434/v1/chat/completions");
+    assert.equal(calls[0].url, "http://127.0.0.1:11434/api/pull");
+    assert.equal(calls[0].redirect, "error");
+    assert.equal(calls[0].body.stream, false);
+
+    pullMode = "upstream-error";
+    await assert.rejects(
+      () => service.pullOllamaModel({ modelId: "plamo-3-translate-0.8b-q3" }),
+      (err) => err?.code === "ERR_OLLAMA_PULL_FAILED",
+    );
+
+    const delOk = await service.deleteOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(delOk.ok, true);
+    assert.equal(delOk.deleted, true);
+
+    const delMissing = await service.deleteOllamaModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(delMissing.ok, true);
+    assert.equal(delMissing.deleted, false);
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("client pullRecommendedOllamaModel handles direct NDJSON progress, 403 backend fallback, abort, and delete", async () => {
+  const backendCalls = [];
+  const { host } = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      backendCalls.push({ name, payload });
+      if (name === "pullOllamaModel") {
+        return {
+          ok: true,
+          modelId: payload.modelId,
+          model: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+          endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+          status: "success",
+        };
+      }
+      if (name === "deleteOllamaModel") {
+        return { ok: true, deleted: true, modelId: payload.modelId };
+      }
+      throw new Error(`Unexpected RPC: ${name}`);
+    },
+  });
+  const utils = await loadTranslatorUtils(host);
+
+  assert.equal(utils.getOllamaInstallInfo("Win32").command, "winget install Ollama.Ollama");
+  assert.equal(utils.getOllamaInstallInfo("MacIntel").command, "brew install ollama");
+  assert.equal(
+    utils.getOllamaInstallInfo("Linux x86_64").command,
+    "curl -fsSL https://ollama.com/install.sh | sh",
+  );
+
+  // 1. Direct NDJSON progress streaming
+  const progressEvents = [];
+  const directOk = await utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4", {
+    onProgress: (p) => progressEvents.push(p),
+    fetchImpl: async (url) => {
+      assert.equal(url, "http://127.0.0.1:11434/api/pull");
+      const enc = new TextEncoder();
+      const lines = [
+        JSON.stringify({ status: "downloading", completed: 250, total: 1000 }) + "\n",
+        JSON.stringify({ status: "verifying", completed: 1000, total: 1000 }) + "\n",
+        JSON.stringify({ status: "success" }) + "\n",
+      ];
+      return new Response(
+        new ReadableStream({
+          start(ctrl) {
+            for (const l of lines) ctrl.enqueue(enc.encode(l));
+            ctrl.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+      );
+    },
+  });
+  assert.equal(directOk.via, "direct");
+  assert.equal(progressEvents[0].percent, 25);
+  assert.equal(progressEvents[1].percent, 100);
+  assert.equal(backendCalls.length, 0);
+
+  // 2. Direct HTTP 403 falls back cleanly to backend RPC
+  const fbProgress = [];
+  const fbRes = await utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q3", {
+    onProgress: (p) => fbProgress.push(p.status),
+    fetchImpl: async () => new Response("Forbidden", { status: 403 }),
+  });
+  assert.equal(fbRes.via, "server");
+  assert.equal(fbProgress[0], "backend-pulling");
+  assert.equal(backendCalls.length, 1);
+
+  // 3. User abort raises ERR_OLLAMA_ABORTED without invoking backend fallback
+  const controller = new AbortController();
+  await assert.rejects(
+    () =>
+      utils.pullRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4", {
+        signal: controller.signal,
+        fetchImpl: async () => {
+          controller.abort();
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          throw e;
+        },
+      }),
+    (err) => err?.code === "ERR_OLLAMA_ABORTED",
+  );
+  assert.equal(backendCalls.length, 1);
+
+  // 4. Delete uses backend RPC and falls back to direct DELETE when backend unavailable
+  const delRpc = await utils.deleteRecommendedOllamaModel(host, "plamo-3-translate-0.8b-q4");
+  assert.equal(delRpc.deleted, true);
+
+  const mockNoRpc = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+  let directDeleteMethod = "";
+  const delDirect = await utils.deleteRecommendedOllamaModel(mockNoRpc.host, "plamo-3-translate-0.8b-q4", {
+    fetchImpl: async (url, init) => {
+      directDeleteMethod = init.method;
+      assert.equal(url, "http://127.0.0.1:11434/api/delete");
+      return new Response("", { status: 200 });
+    },
+  });
+  assert.equal(directDeleteMethod, "DELETE");
+  assert.equal(delDirect.deleted, true);
+});
+
+test("Settings UI shows recommended models across unstarted/0-model/Ollama/LM Studio states and handles direct-mode CORS guidance", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
+  const ui = {
+    Section: "Section",
+    Row: "Row",
+    Select: "Select",
+    SelectTrigger: "SelectTrigger",
+    SelectValue: "SelectValue",
+    SelectPopup: "SelectPopup",
+    SelectItem: "SelectItem",
+    Switch: "Switch",
+    Input: "Input",
+    Button: "Button",
+  };
+
+  async function renderSettingsInfo(scanResult, { backendDown = false } = {}) {
+    const store = new Map([
+      [
+        "settings",
+        {
+          uiLang: "ko",
+          engine: "openai-compatible",
+          fallbackEngine: "none",
+          targetLang: "ko",
+        },
+      ],
+    ]);
+    const states = [];
+    const refs = [];
+    const pendingEffects = [];
+    let stateCursor = 0;
+    let refCursor = 0;
+    let effectCursor = 0;
+    const prevEffectsDeps = [];
+
+    const statefulReact = {
+      Fragment: Symbol.for("react.fragment"),
+      createElement(type, props, ...children) {
+        return { type, props: props ?? null, children };
+      },
+      useState(init) {
+        const idx = stateCursor++;
+        if (idx >= states.length) {
+          states.push(typeof init === "function" ? init() : init);
+        }
+        return [
+          states[idx],
+          (upd) => {
+            states[idx] = typeof upd === "function" ? upd(states[idx]) : upd;
+          },
+        ];
+      },
+      useRef(init) {
+        const idx = refCursor++;
+        if (idx >= refs.length) refs.push({ current: init });
+        return refs[idx];
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useEffect(fn, deps) {
+        const idx = effectCursor++;
+        const prev = prevEffectsDeps[idx];
+        const changed =
+          !deps ||
+          !prev ||
+          deps.length !== prev.length ||
+          deps.some((d, i) => !Object.is(d, prev[i]));
+        prevEffectsDeps[idx] = deps;
+        if (changed) pendingEffects.push(fn);
+      },
+    };
+
+    let settingsComponent = null;
+    const testHost = {
+      React: statefulReact,
+      h: statefulReact.createElement,
+      register() {
+        return () => {};
+      },
+      settings(Comp) {
+        settingsComponent = Comp;
+      },
+      storage: {
+        get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+        set: (k, v) => {
+          store.set(k, v);
+          return Promise.resolve();
+        },
+        subscribe: () => () => {},
+        use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      },
+      server: {
+        call: async (name) => {
+          if (name === "detectLocalModels") {
+            if (backendDown) throw new Error("t3x: T3 后台还没准备好，稍后再试");
+            return scanResult;
+          }
+          throw new Error(`Unexpected RPC ${name}`);
+        },
+      },
+      useLang: () => "ko",
+      lang: () => "ko",
+      t: (_z, e) => e,
+    };
+
+    const prevFetch = globalThis.fetch;
+    if (backendDown) {
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+    }
+
+    const cleanup = new Function("host", combined)(testHost);
+    try {
+      const renderOnce = () => {
+        stateCursor = 0;
+        refCursor = 0;
+        effectCursor = 0;
+        return settingsComponent({ ui });
+      };
+      renderOnce();
+      while (pendingEffects.length > 0) {
+        const eff = pendingEffects.shift();
+        eff();
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const tree = renderOnce();
+      const rows = [];
+      const collectText = (node) => {
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(collectText).join("");
+        if (node && typeof node === "object" && Array.isArray(node.children)) {
+          return node.children.map(collectText).join("");
+        }
+        return "";
+      };
+      const collectButtons = (node, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) collectButtons(item, out);
+          return out;
+        }
+        if (node.type === "Button") {
+          out.push(collectText(node.children));
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) collectButtons(ch, out);
+        }
+        return out;
+      };
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "Row" && node.props?.title) {
+          rows.push({
+            title: node.props.title,
+            description: String(node.props.description ?? ""),
+            buttons: collectButtons(node.props.control),
+          });
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) walk(ch);
+        }
+      };
+      walk(tree);
+      return rows;
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (typeof cleanup === "function") cleanup();
+    }
+  }
+
+  // 1. No engine detected (direct fallback) -> shows Ollama install guide, recommended models preview with CLI copy buttons, and Enable CORS hint
+  const emptyRows = await renderSettingsInfo(null, { backendDown: true });
+  const emptyTitles = emptyRows.map((r) => r.title);
+  assert.ok(emptyTitles.includes("로컬 LLM 엔진 설치 (Ollama)"));
+  const previewRow = emptyRows.find((r) => r.title === "추천 경량 번역 모델");
+  assert.ok(previewRow);
+  assert.ok(previewRow.buttons.includes("Ollama 명령 복사"));
+  assert.ok(previewRow.buttons.includes("LM Studio 명령 복사"));
+  const detectedEmptyRow = emptyRows.find((r) => r.title === "감지된 로컬 모델");
+  assert.ok(detectedEmptyRow.description.includes("Enable CORS"));
+
+  // 2. Ollama detected -> hides install guide, shows recommended models (Ollama)
+  const ollamaRows = await renderSettingsInfo({
+    models: [
+      {
+        engine: "Ollama",
+        endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        model: "qwen2.5:14b",
+        label: "Ollama · qwen2.5:14b",
+      },
+    ],
+    detectedEngines: ["Ollama"],
+    diagnostics: [],
+  });
+  const ollamaTitles = ollamaRows.map((r) => r.title);
+  assert.equal(ollamaTitles.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  assert.ok(ollamaTitles.includes("추천 경량 번역 모델 (Ollama)"));
+
+  // 3. LM Studio 0.4+ detected with 0 models -> hides Ollama install guide, shows clear 0-model scan note + recommended LM Studio download row
+  const lmZeroRows = await renderSettingsInfo({
+    models: [],
+    detectedEngines: ["LM Studio"],
+    diagnostics: [],
+    capabilities: { lmStudioDownload: true },
+  });
+  const lmZeroTitles = lmZeroRows.map((r) => r.title);
+  assert.equal(lmZeroTitles.includes("로컬 LLM 엔진 설치 (Ollama)"), false);
+  const lmZeroScanRow = lmZeroRows.find((r) => r.title === "감지된 로컬 모델");
+  assert.ok(lmZeroScanRow.description.includes("사용 가능한 모델 0개"));
+  const lmZeroRecRow = lmZeroRows.find((r) => r.title === "추천 경량 번역 모델 (LM Studio)");
+  assert.ok(lmZeroRecRow);
+  assert.ok(lmZeroRecRow.buttons.includes("내려받고 사용"));
+  assert.ok(lmZeroRecRow.buttons.includes("명령 복사"));
+  assert.equal(lmZeroRecRow.buttons.includes("모델 삭제"), false);
+
+  // 4. LM Studio detected with installed recommended model -> offers Use model without Delete button
+  const lmInstalledRows = await renderSettingsInfo({
+    models: [
+      {
+        engine: "LM Studio",
+        endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        model: "pfnet/plamo-3-translate-0.8b-gguf@q4_k_m",
+        label: "LM Studio · pfnet/plamo-3-translate-0.8b-gguf@q4_k_m",
+        quantization: "Q4_K_M",
+      },
+    ],
+    detectedEngines: ["LM Studio"],
+    diagnostics: [],
+    capabilities: { lmStudioDownload: false },
+  });
+  const lmRecInstalledRow = lmInstalledRows.find(
+    (r) => r.title === "추천 경량 번역 모델 (LM Studio)",
+  );
+  assert.ok(lmRecInstalledRow);
+  assert.ok(lmRecInstalledRow.buttons.includes("이 모델 사용"));
+  assert.equal(lmRecInstalledRow.buttons.includes("모델 삭제"), false);
+});
+
+test("LM Studio native /api/v1/models excludes embeddings, extracts quantization, and falls back on 404", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const q4Spec = utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q4");
+  const q3Spec = utils.getRecommendedOllamaModel("plamo-3-translate-0.8b-q3");
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q4Spec, "plamo-3-translate-0.8b", "Q4_K_M"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "plamo-3-translate-0.8b", "Q4_K_M"),
+    false,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "pfnet/plamo-3-translate-0.8b-gguf@q3_k_m"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q4Spec, "pfnet/plamo-3-translate-0.8b-gguf"),
+    true,
+  );
+  assert.equal(
+    utils.matchesRecommendedLmStudioModel(q3Spec, "pfnet/plamo-3-translate-0.8b-gguf"),
+    false,
+  );
+
+  // 1. /api/v1/models filters embedding models, reads quantization.name, and reports lmStudioDownload capability
+  const v1Fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith(":11434/api/tags")) {
+      throw new TypeError("Connection refused");
+    }
+    if (u.endsWith(":1234/api/v1/models")) {
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              type: "llm",
+              key: "plamo-3-translate-0.8b",
+              quantization: { name: "Q4_K_M" },
+            },
+            {
+              type: "embedding",
+              key: "text-embedding-nomic-embed-text-v1.5",
+              quantization: { name: "F16" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const directV1 = await utils.detectLocalModelsDirect("", { fetchImpl: v1Fetch });
+  assert.deepEqual(directV1.detectedEngines, ["LM Studio"]);
+  assert.equal(directV1.capabilities.lmStudioDownload, true);
+  assert.equal(directV1.models.length, 1);
+  assert.equal(directV1.models[0].model, "plamo-3-translate-0.8b");
+  assert.equal(directV1.models[0].quantization, "Q4_K_M");
+
+  const srvV1 = createTranslatorService({ fetchImpl: v1Fetch });
+  try {
+    const resV1 = await srvV1.detectLocalModels();
+    assert.equal(resV1.capabilities.lmStudioDownload, true);
+    assert.equal(resV1.models.length, 1);
+    assert.equal(resV1.models[0].quantization, "Q4_K_M");
+  } finally {
+    await srvV1.dispose();
+  }
+
+  // 2. 404 on /api/v1/models falls back to /api/v0/models and filters embedding entries
+  const v0Fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith(":11434/api/tags")) {
+      throw new TypeError("Connection refused");
+    }
+    if (u.endsWith(":1234/api/v1/models")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.endsWith(":1234/api/v0/models")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "qwen3-4b", type: "llm", quantization: "Q4_K_M" },
+            { id: "text-embedding-nomic", type: "embeddings", quantization: "F16" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const directV0 = await utils.detectLocalModelsDirect("", { fetchImpl: v0Fetch });
+  assert.equal(directV0.capabilities.lmStudioDownload, false);
+  assert.deepEqual(
+    directV0.models.map((m) => [m.model, m.quantization]),
+    [["qwen3-4b", "Q4_K_M"]],
+  );
+});
+
+test("server downloadLmStudioModel and getLmStudioDownloadStatus validate allowlist, jobId, and states", async () => {
+  const requests = [];
+  let dlBehavior = "job";
+  let statusBehavior = "completed";
+
+  const service = createTranslatorService({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      requests.push({ url: u, method: init.method, redirect: init.redirect, body: init.body });
+      if (u === "http://127.0.0.1:1234/api/v1/models/download") {
+        if (dlBehavior === "unsupported") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (dlBehavior === "already") {
+          return new Response(JSON.stringify({ status: "already_downloaded" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job_123_abc",
+            status: "downloading",
+            total_size_bytes: 573126848,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u === "http://127.0.0.1:1234/api/v1/models/download/status/job_123_abc") {
+        if (statusBehavior === "failed") {
+          return new Response(
+            JSON.stringify({ job_id: "job_123_abc", status: "failed", error: "disk full" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: "job_123_abc",
+            status: "completed",
+            downloaded_bytes: 573126848,
+            total_size_bytes: 573126848,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => service.downloadLmStudioModel({ modelId: "not-in-allowlist" }),
+      (err) => err instanceof RangeError && err.code === "ERR_OLLAMA_UNSUPPORTED_MODEL",
+    );
+    await assert.rejects(
+      () => service.getLmStudioDownloadStatus({ jobId: "../evil" }),
+      (err) => err instanceof RangeError && err.code === "ERR_INVALID_PARAM",
+    );
+
+    const jobRes = await service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(jobRes.ok, true);
+    assert.equal(jobRes.jobId, "job_123_abc");
+    assert.equal(jobRes.status, "downloading");
+    assert.equal(requests[0].redirect, "error");
+    assert.deepEqual(JSON.parse(requests[0].body), {
+      model: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+      quantization: "Q4_K_M",
+    });
+
+    const stRes = await service.getLmStudioDownloadStatus({ jobId: "job_123_abc" });
+    assert.equal(stRes.ok, true);
+    assert.equal(stRes.status, "completed");
+    assert.equal(stRes.downloadedBytes, 573126848);
+
+    dlBehavior = "already";
+    const alreadyRes = await service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" });
+    assert.equal(alreadyRes.status, "already_downloaded");
+
+    dlBehavior = "unsupported";
+    await assert.rejects(
+      () => service.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" }),
+      (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+    );
+  } finally {
+    await service.dispose();
+  }
+});
+
+test("client downloadRecommendedLmStudioModel supports direct polling, CORS RPC fallback, abort, failure, and 404 unsupported", async () => {
+  const rpcCalls = [];
+  let rpcPollCount = 0;
+  const { host } = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      rpcCalls.push({ name, payload });
+      if (name === "downloadLmStudioModel") {
+        return {
+          ok: true,
+          modelId: payload.modelId,
+          jobId: "job_rpc_1",
+          status: "downloading",
+          totalSizeBytes: 1000,
+          endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        };
+      }
+      if (name === "getLmStudioDownloadStatus") {
+        rpcPollCount += 1;
+        return {
+          ok: true,
+          jobId: payload.jobId,
+          status: rpcPollCount === 1 ? "downloading" : "completed",
+          downloadedBytes: rpcPollCount === 1 ? 500 : 1000,
+          totalSizeBytes: 1000,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${name}`);
+    },
+  });
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. Direct polling with progress updates
+  let directPolls = 0;
+  const directEvents = [];
+  const directRes = await utils.downloadRecommendedLmStudioModel(
+    host,
+    "plamo-3-translate-0.8b-q4",
+    {
+      pollIntervalMs: 0,
+      onProgress: (p) => directEvents.push(p.percent),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "http://127.0.0.1:1234/api/v1/models/download") {
+          return new Response(
+            JSON.stringify({ job_id: "job_direct_1", status: "downloading", total_size_bytes: 1000 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u === "http://127.0.0.1:1234/api/v1/models/download/status/job_direct_1") {
+          directPolls += 1;
+          return new Response(
+            JSON.stringify({
+              job_id: "job_direct_1",
+              status: directPolls === 1 ? "downloading" : "completed",
+              downloaded_bytes: directPolls === 1 ? 400 : 1000,
+              total_size_bytes: 1000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+    },
+  );
+  assert.equal(directRes.via, "direct");
+  assert.equal(directRes.status, "completed");
+  assert.deepEqual(directEvents, [0, 40, 100]);
+
+  // 2. Direct CORS/network failure falls back to backend RPC polling
+  const rpcEvents = [];
+  const rpcRes = await utils.downloadRecommendedLmStudioModel(
+    host,
+    "hy-mt3-1.8b-q4",
+    {
+      pollIntervalMs: 0,
+      onProgress: (p) => rpcEvents.push([p.via, p.percent]),
+      fetchImpl: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    },
+  );
+  assert.equal(rpcRes.via, "server");
+  assert.equal(rpcRes.status, "completed");
+  assert.deepEqual(rpcEvents, [
+    ["server", 0],
+    ["server", 50],
+    ["server", 100],
+  ]);
+
+  // 3. 404 surfaces ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED without calling backend fallback
+  const callsBefore404 = rpcCalls.length;
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q3", {
+        pollIntervalMs: 0,
+        fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_UNSUPPORTED",
+  );
+  assert.equal(rpcCalls.length, callsBefore404);
+
+  // 4. Failed status surfaces ERR_LMSTUDIO_DOWNLOAD_FAILED
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q3", {
+        pollIntervalMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("/download")) {
+            return new Response(JSON.stringify({ job_id: "job_fail", status: "downloading" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({ job_id: "job_fail", status: "failed", error: "network drop" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+  );
+
+  // 5. AbortController cancels polling cleanly with ERR_LMSTUDIO_ABORTED
+  const controller = new AbortController();
+    const err = await assert.rejects(
+      () =>
+        utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q4", {
+          pollIntervalMs: 500,
+          signal: controller.signal,
+          fetchImpl: async (url) => {
+            if (String(url).endsWith("/download")) {
+              setTimeout(() => controller.abort(), 15);
+              return new Response(JSON.stringify({ job_id: "job_abort", status: "downloading" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            throw new Error("Should abort before polling");
+          },
+        }),
+      (e) => e?.code === "ERR_LMSTUDIO_ABORTED",
+    );
+    assert.ok(err === undefined || err);
+});
+
+test("regression fixes: jobId traversal, missing job_id, 404 job not found, timeout/abort propagation, paused/canceled states, and probe fallback", async () => {
+  const { host: mockHost } = createMockHost();
+  const utils = await loadTranslatorUtils(mockHost);
+
+  // 1. Server jobId rejects ".", "..", "a..b", missing job_id on downloading, and maps status 404 to ERR_LMSTUDIO_JOB_NOT_FOUND
+  let dlPayloadMode = "missing-job";
+  const srv = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "http://127.0.0.1:1234/api/v1/models/download") {
+        if (dlPayloadMode === "missing-job") {
+          return new Response(JSON.stringify({ status: "downloading" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+      }
+      if (u.startsWith("http://127.0.0.1:1234/api/v1/models/download/status/")) {
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+  });
+  try {
+    for (const badId of [".", "..", "a..b", "bad/id"]) {
+      await assert.rejects(
+        () => srv.getLmStudioDownloadStatus({ jobId: badId }),
+        (err) => err instanceof RangeError && err.code === "ERR_INVALID_PARAM",
+      );
+    }
+    await assert.rejects(
+      () => srv.downloadLmStudioModel({ modelId: "plamo-3-translate-0.8b-q4" }),
+      (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+    );
+    await assert.rejects(
+      () => srv.getLmStudioDownloadStatus({ jobId: "job_missing_404" }),
+      (err) => err?.code === "ERR_LMSTUDIO_JOB_NOT_FOUND",
+    );
+  } finally {
+    await srv.dispose();
+  }
+
+  // 2. fetchWithTimeout preserves caller AbortSignal and readJsonWithTimeout aborts stalled body reads
+  const callerCtrl = new AbortController();
+  let observedSignal = null;
+  const fetchWait = utils.fetchWithTimeout(
+    async (_u, init) => {
+      observedSignal = init.signal;
+      return await new Promise(() => {});
+    },
+    "http://127.0.0.1:1234/api/v1/models",
+    { signal: callerCtrl.signal },
+    5000,
+    "Should abort instead of timing out",
+  );
+  setTimeout(() => callerCtrl.abort(), 15);
+  await assert.rejects(
+    () => fetchWait,
+    (err) => err?.name === "AbortError",
+  );
+  assert.equal(observedSignal?.aborted, true);
+
+  await assert.rejects(
+    () =>
+      utils.readJsonWithTimeout(
+        { json: () => new Promise(() => {}) },
+        25,
+        "Body read timed out.",
+      ),
+    (err) => err?.code === "ERR_TIMEOUT",
+  );
+
+  // 3. Initial POST timeout falls back to backend RPC; RPC poll abort prevents returning completed
+  let abortedRpcHost = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      if (name === "downloadLmStudioModel") {
+        return {
+          ok: true,
+          modelId: payload.modelId,
+          jobId: "job_rpc_abort",
+          status: "downloading",
+          totalSizeBytes: 100,
+        };
+      }
+      if (name === "getLmStudioDownloadStatus") {
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          ok: true,
+          jobId: payload.jobId,
+          status: "completed",
+          downloadedBytes: 100,
+          totalSizeBytes: 100,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${name}`);
+    },
+  });
+  const rpcAbortCtrl = new AbortController();
+  setTimeout(() => rpcAbortCtrl.abort(), 20);
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(abortedRpcHost.host, "plamo-3-translate-0.8b-q4", {
+        pollIntervalMs: 0,
+        requestTimeoutMs: 15,
+        signal: rpcAbortCtrl.signal,
+        fetchImpl: async () => new Promise(() => {}),
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_ABORTED",
+  );
+
+  // 4. Paused backoff progresses cleanly; canceled status -> ERR_LMSTUDIO_ABORTED; status 500 -> ERR_LMSTUDIO_STATUS_FAILED
+  let pauseStep = 0;
+  const pauseStatuses = [];
+  const pauseRes = await utils.downloadRecommendedLmStudioModel(
+    mockHost,
+    "plamo-3-translate-0.8b-q4",
+    {
+      pollIntervalMs: 0,
+      onProgress: (p) => pauseStatuses.push(p.status),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/download")) {
+          return new Response(JSON.stringify({ job_id: "job_pause", status: "downloading" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        pauseStep += 1;
+        return new Response(
+          JSON.stringify({
+            job_id: "job_pause",
+            status: pauseStep === 1 ? "paused" : "completed",
+            downloaded_bytes: pauseStep === 1 ? 50 : 100,
+            total_size_bytes: 100,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  );
+  assert.equal(pauseRes.status, "completed");
+  assert.ok(pauseStatuses.includes("paused"));
+
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(mockHost, "plamo-3-translate-0.8b-q4", {
+        pollIntervalMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("/download")) {
+            return new Response(JSON.stringify({ job_id: "job_cancel", status: "downloading" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ job_id: "job_cancel", status: "canceled" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_ABORTED",
+  );
+
+  await assert.rejects(
+    () =>
+      utils.downloadRecommendedLmStudioModel(mockHost, "plamo-3-translate-0.8b-q4", {
+        pollIntervalMs: 0,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith("/download")) {
+            return new Response(JSON.stringify({ job_id: "job_st_err", status: "downloading" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response("Server Error", { status: 500 });
+        },
+      }),
+    (err) => err?.code === "ERR_LMSTUDIO_STATUS_FAILED",
+  );
+
+  // 5. Core parsing/matching: decision excluded, selected_variant overrides null quantization, target defaults, PLaMo marker cleanup
+  const v1Parsed = utils.parseProbeModelEntries(
+    { kind: "lmstudio-v1" },
+    {
+      models: [
+        {
+          type: "llm",
+          key: "plamo-3-translate-0.8b",
+          selected_variant: "pfnet/plamo-3-translate-0.8b-gguf@Q3_K_M",
+          quantization: { name: null },
+        },
+        { type: "decision", key: "decision-router-v1" },
+        { type: "embedding", key: "embed-v1" },
+      ],
+    },
+  );
+  assert.deepEqual(v1Parsed, [{ model: "plamo-3-translate-0.8b", quantization: "Q3_K_M" }]);
+  assert.equal(utils.getDefaultRecommendedModelForTarget("pt").id, "hy-mt3-1.8b-q4");
+  assert.equal(utils.getDefaultRecommendedModelForTarget("uk").id, "hy-mt3-1.8b-q4");
+  assert.equal(utils.getDefaultRecommendedModelForTarget("tr").id, "hy-mt3-1.8b-q4");
+  assert.equal(utils.getDefaultRecommendedModelForTarget("ko").id, "plamo-3-translate-0.8b-q4");
+  assert.equal(
+    utils.cleanLocalLlmOutput("번역<|plamo:tag|><|plamo:bos|><|plamo:op|>", "plamo3"),
+    "번역",
+  );
+
+  // 6. Server probe: 500 falls back to v0, invalid final JSON rejected, and Ollama preserved if LM Studio times out
+  const probeSrv = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith(":11434/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "qwen2.5:7b" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.endsWith(":1234/api/v1/models")) {
+        return new Response("Internal Error", { status: 500 });
+      }
+      if (u.endsWith(":1234/api/v0/models")) {
+        return new Response(JSON.stringify({ unexpected: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.endsWith(":1234/v1/models")) {
+        return new Response(JSON.stringify({ notData: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new TypeError("Unexpected URL");
+    },
+  });
+  try {
+    const probeOut = await probeSrv.detectLocalModels();
+    assert.deepEqual(probeOut.detectedEngines, ["Ollama"]);
+    assert.equal(probeOut.diagnostics.find((d) => d.engine === "LM Studio")?.code, "non-json");
+  } finally {
+    await probeSrv.dispose();
+  }
+});
+
+test("Settings UI prioritizes working LM Studio over Ollama 403, defaults Hy-MT3 for pt, aligns CORS text, and merges updates atomically", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
+  const ui = {
+    Section: "Section",
+    Row: "Row",
+    Select: "Select",
+    SelectTrigger: "SelectTrigger",
+    SelectValue: "SelectValue",
+    SelectPopup: "SelectPopup",
+    SelectItem: "SelectItem",
+    Switch: "Switch",
+    Input: "Input",
+    Button: "Button",
+  };
+
+  async function mountAndInspect({ initialSettings, scanResult, backendDown = false, fetchImpl = null }) {
+    const store = new Map([["settings", initialSettings]]);
+    const states = [];
+    const refs = [];
+    const pendingEffects = [];
+    let stateCursor = 0;
+    let refCursor = 0;
+    let effectCursor = 0;
+    const prevEffectsDeps = [];
+
+    const statefulReact = {
+      Fragment: Symbol.for("react.fragment"),
+      createElement(type, props, ...children) {
+        return { type, props: props ?? null, children };
+      },
+      useState(init) {
+        const idx = stateCursor++;
+        if (idx >= states.length) {
+          states.push(typeof init === "function" ? init() : init);
+        }
+        return [
+          states[idx],
+          (upd) => {
+            states[idx] = typeof upd === "function" ? upd(states[idx]) : upd;
+          },
+        ];
+      },
+      useRef(init) {
+        const idx = refCursor++;
+        if (idx >= refs.length) refs.push({ current: init });
+        return refs[idx];
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useEffect(fn, deps) {
+        const idx = effectCursor++;
+        const prev = prevEffectsDeps[idx];
+        const changed =
+          !deps ||
+          !prev ||
+          deps.length !== prev.length ||
+          deps.some((d, i) => !Object.is(d, prev[i]));
+        prevEffectsDeps[idx] = deps;
+        if (changed) pendingEffects.push(fn);
+      },
+    };
+
+    let settingsComponent = null;
+    const testHost = {
+      React: statefulReact,
+      h: statefulReact.createElement,
+      register() {
+        return () => {};
+      },
+      settings(Comp) {
+        settingsComponent = Comp;
+      },
+      storage: {
+        get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+        set: (k, v) => {
+          store.set(k, v);
+          return Promise.resolve();
+        },
+        subscribe: () => () => {},
+        use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      },
+      server: {
+        call: async (name) => {
+          if (name === "detectLocalModels") {
+            if (backendDown) throw new Error("t3x: T3 后台还没准备好，稍后再试");
+            return scanResult;
+          }
+          throw new Error(`Unexpected RPC ${name}`);
+        },
+      },
+      useLang: () => "ko",
+      lang: () => "ko",
+      t: (_z, e) => e,
+    };
+
+    const prevFetch = globalThis.fetch;
+    if (fetchImpl) globalThis.fetch = fetchImpl;
+
+    const cleanup = new Function("host", combined)(testHost);
+    try {
+      const renderOnce = () => {
+        stateCursor = 0;
+        refCursor = 0;
+        effectCursor = 0;
+        return settingsComponent({ ui });
+      };
+      renderOnce();
+      while (pendingEffects.length > 0) {
+        pendingEffects.shift()();
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const tree = renderOnce();
+      const rows = [];
+      const buttonsByTitle = new Map();
+      const collectText = (node) => {
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(collectText).join("");
+        if (node && typeof node === "object" && Array.isArray(node.children)) {
+          return node.children.map(collectText).join("");
+        }
+        return "";
+      };
+      const collectButtons = (node, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) collectButtons(item, out);
+          return out;
+        }
+        if (node.type === "Button") {
+          out.push({ label: collectText(node.children), onClick: node.props?.onClick });
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) collectButtons(ch, out);
+        }
+        return out;
+      };
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "Row" && node.props?.title) {
+          const btns = collectButtons(node.props.control);
+          rows.push({
+            title: node.props.title,
+            description: String(node.props.description ?? ""),
+            buttons: btns.map((b) => b.label),
+          });
+          buttonsByTitle.set(node.props.title, btns);
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) walk(ch);
+        }
+      };
+      walk(tree);
+      return { rows, buttonsByTitle, store };
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (typeof cleanup === "function") cleanup();
+    }
+  }
+
+  // 1. Ollama 403 + working LM Studio -> shows LM Studio row, not Ollama 403 row
+  // 2. targetLang = "pt" defaults to Hy-MT3 1.8B, and clicking "이 모델 사용" preserves concurrent storage edits
+  const res = await mountAndInspect({
+    initialSettings: {
+      uiLang: "ko",
+      engine: "openai-compatible",
+      fallbackEngine: "none",
+      targetLang: "pt",
+    },
+    scanResult: {
+      models: [
+        {
+          engine: "LM Studio",
+          endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+          model: "tencent/hy-mt3-1.8b-gguf@q4_k_m",
+          label: "LM Studio · tencent/hy-mt3-1.8b-gguf@q4_k_m",
+          quantization: "Q4_K_M",
+        },
+      ],
+      detectedEngines: ["LM Studio"],
+      diagnostics: [{ engine: "Ollama", code: "http-403" }],
+      capabilities: { lmStudioDownload: true },
+    },
+  });
+  const lmsRow = res.rows.find((r) => r.title === "추천 경량 번역 모델 (LM Studio)");
+  assert.ok(lmsRow);
+  assert.ok(lmsRow.description.includes("Hy-MT3 1.8B"));
+
+  // Simulate another concurrent settings write (autoTranslate: true) before stale closure fires Use model
+  res.store.set("settings", {
+    ...res.store.get("settings"),
+    autoTranslate: true,
+  });
+  const useBtn = res.buttonsByTitle
+    .get("추천 경량 번역 모델 (LM Studio)")
+    ?.find((b) => b.label === "이 모델 사용");
+  assert.ok(useBtn);
+  useBtn.onClick();
+  assert.equal(res.store.get("settings").autoTranslate, true);
+  assert.equal(res.store.get("settings").model, "tencent/hy-mt3-1.8b-gguf@q4_k_m");
+
+  // 3. Direct fallback with older LM Studio (v1/v0 404 -> /v1/models 200) hides download button and matches lms get description
+  const legacyRes = await mountAndInspect({
+    initialSettings: {
+      uiLang: "ko",
+      engine: "openai-compatible",
+      fallbackEngine: "none",
+      targetLang: "ko",
+    },
+    backendDown: true,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith(":11434/api/tags")) throw new TypeError("Failed to fetch");
+      if (u.endsWith(":1234/api/v1/models") || u.endsWith(":1234/api/v0/models")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (u.endsWith(":1234/v1/models")) {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  const legacyRow = legacyRes.rows.find((r) => r.title === "추천 경량 번역 모델 (LM Studio)");
+  assert.ok(legacyRow);
+  assert.equal(legacyRow.buttons.includes("내려받고 사용"), false);
+  assert.ok(legacyRow.buttons.includes("명령 복사"));
+  assert.ok(legacyRow.description.includes("lms get"));
+});
+
+test("extractLmStudioParallelSlots and llama.cpp slot extractors enforce strict non-guessing rules", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  const lmsPayload = {
+    models: [
+      {
+        type: "llm",
+        key: "plamo-3-translate-0.8b",
+        loaded_instances: [
+          {
+            id: "plamo-3-translate-0.8b",
+            engine: "llama.cpp",
+            config: { context_length: 8192, parallel: 4 },
+          },
+        ],
+      },
+      {
+        type: "llm",
+        key: "hy-mt3-1.8b",
+        loaded_instances: [],
+      },
+    ],
+  };
+
+  assert.deepEqual(utils.extractLmStudioParallelSlots(lmsPayload, "plamo-3-translate-0.8b"), {
+    slots: 4,
+    source: "lmstudio-v1",
+    loadedModel: "plamo-3-translate-0.8b",
+    loadedCount: 1,
+    matchedLoadedModel: true,
+  });
+  assert.deepEqual(
+    utils.extractLmStudioParallelSlots(lmsPayload, "plamo-3-translate-0.8b@Q3_K_M"),
+    {
+      slots: 4,
+      source: "lmstudio-v1",
+      loadedModel: "plamo-3-translate-0.8b",
+      loadedCount: 1,
+      matchedLoadedModel: true,
+    },
+  );
+  assert.deepEqual(utils.extractLmStudioParallelSlots(lmsPayload, ""), {
+    slots: 4,
+    source: "lmstudio-v1",
+    loadedModel: "plamo-3-translate-0.8b",
+    loadedCount: 1,
+    matchedLoadedModel: true,
+  });
+  // Different target model selected while another model is loaded -> never guess
+  assert.deepEqual(utils.extractLmStudioParallelSlots(lmsPayload, "hy-mt3-1.8b"), {
+    slots: null,
+    source: null,
+    loadedModel: "",
+    loadedCount: 1,
+    matchedLoadedModel: false,
+  });
+
+  // Unloaded LM Studio
+  assert.deepEqual(
+    utils.extractLmStudioParallelSlots({ models: [{ key: "m1", loaded_instances: [] }] }, "m1"),
+    { slots: null, source: null, loadedModel: "", loadedCount: 0, matchedLoadedModel: false },
+  );
+
+  // llama.cpp extractors + LM Studio HTTP 200 JSON error defense
+  assert.equal(utils.extractLlamaCppSlotsFromProps({ total_slots: 6 }), 6);
+  assert.equal(
+    utils.extractLlamaCppSlotsFromProps({
+      error: "Unexpected endpoint or method. (GET /props)",
+      total_slots: 6,
+    }),
+    null,
+  );
+  assert.equal(utils.extractLlamaCppSlotsFromProps({ total_slots: 0 }), null);
+  assert.equal(
+    utils.extractLlamaCppSlotsFromSlotsList([{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }]),
+    4,
+  );
+  assert.equal(utils.extractLlamaCppSlotsFromSlotsList([]), null);
+  assert.equal(utils.extractLlamaCppSlotsFromSlotsList([{ unexpected: true }]), null);
+});
+
+test("server detectLocalServerSlots handles LM Studio, llama.cpp /props & /slots, Ollama shortcut, and SSRF guard", async () => {
+  // 1. LM Studio loaded stops before probing /props
+  const seenUrls = [];
+  const srvLms = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.endsWith("/api/v1/models")) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                type: "llm",
+                key: "plamo-3-translate-0.8b",
+                loaded_instances: [{ id: "plamo-3-translate-0.8b", config: { parallel: 4 } }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${u}`);
+    },
+  });
+  const lmsLoaded = await srvLms.detectLocalServerSlots({
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  });
+  assert.equal(lmsLoaded.slots, 4);
+  assert.equal(lmsLoaded.source, "lmstudio-v1");
+  assert.equal(lmsLoaded.reason, "detected");
+  assert.deepEqual(seenUrls, ["http://127.0.0.1:1234/api/v1/models"]);
+
+  // 2. LM Studio unloaded reports model-not-loaded without calling /props
+  const srvLmsEmpty = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/models")) {
+        return new Response(
+          JSON.stringify({ models: [{ type: "llm", key: "m1", loaded_instances: [] }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${u}`);
+    },
+  });
+  const lmsUnloaded = await srvLmsEmpty.detectLocalServerSlots({
+    endpointUrl: "http://127.0.0.1:1234",
+    model: "m1",
+  });
+  assert.equal(lmsUnloaded.slots, null);
+  assert.equal(lmsUnloaded.source, "lmstudio-v1");
+  assert.equal(lmsUnloaded.reason, "model-not-loaded");
+
+  // 3. llama.cpp /props -> /slots fallback
+  const srvLlamaProps = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/models")) return new Response("Not Found", { status: 404 });
+      if (u.endsWith("/props")) {
+        return new Response(JSON.stringify({ total_slots: 6 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch ${u}`);
+    },
+  });
+  const propsRes = await srvLlamaProps.detectLocalServerSlots({
+    endpointUrl: "http://127.0.0.1:8080/v1/chat/completions",
+    model: "qwen2.5",
+  });
+  assert.equal(propsRes.slots, 6);
+  assert.equal(propsRes.source, "llamacpp-props");
+
+  const srvLlamaSlots = createTranslatorService({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/models") || u.endsWith("/props")) {
+        return new Response(
+          JSON.stringify({ error: "Unexpected endpoint or method." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u.endsWith("/slots")) {
+        return new Response(JSON.stringify([{ id: 0 }, { id: 1 }, { id: 2 }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch ${u}`);
+    },
+  });
+  const slotsRes = await srvLlamaSlots.detectLocalServerSlots({
+    endpointUrl: "http://127.0.0.1:8080/v1/chat/completions",
+  });
+  assert.equal(slotsRes.slots, 3);
+  assert.equal(slotsRes.source, "llamacpp-slots");
+
+  // 4. Ollama shortcut & SSRF rejection perform zero network requests
+  let zeroFetchCalls = 0;
+  const srvZero = createTranslatorService({
+    fetchImpl: async () => {
+      zeroFetchCalls += 1;
+      throw new Error("Should not fetch");
+    },
+  });
+  const ollamaRes = await srvZero.detectLocalServerSlots({
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "qwen2.5:7b",
+  });
+  assert.equal(ollamaRes.slots, null);
+  assert.equal(ollamaRes.reason, "ollama-no-slot-api");
+  const ssrfRes = await srvZero.detectLocalServerSlots({
+    endpointUrl: "http://169.254.169.254/latest",
+  });
+  assert.equal(ssrfRes.slots, null);
+  assert.equal(ssrfRes.reason, "invalid-url");
+  assert.equal(zeroFetchCalls, 0);
+
+  // 5. activate registers detectLocalServerSlots handler
+  const registered = new Map();
+  const deactivate = activate({
+    dataDir: null,
+    log: () => {},
+    handle: (name, fn) => registered.set(name, fn),
+  });
+  assert.equal(typeof registered.get("detectLocalServerSlots"), "function");
+  deactivate?.();
+});
+
+test("translators.js detectLocalServerSlots (RPC first + direct fallback) and normalizeSettings concurrency clamp", async () => {
+  const mockRpcOk = createMockHost({
+    serverCallImpl: async (name) => {
+      assert.equal(name, "detectLocalServerSlots");
+      return {
+        slots: 5,
+        source: "llamacpp-props",
+        engine: "llama.cpp",
+        loadedModel: "",
+        reason: "detected",
+        via: "server",
+      };
+    },
+  });
+  const utilsOk = await loadTranslatorUtils(mockRpcOk.host);
+  assert.equal(utilsOk.DEFAULT_SETTINGS.localLlmConcurrencyMode, "auto");
+  assert.equal(utilsOk.DEFAULT_SETTINGS.localLlmConcurrency, 2);
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrencyMode: "turbo" }).localLlmConcurrencyMode, "auto");
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrencyMode: "manual" }).localLlmConcurrencyMode, "manual");
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrency: 0 }).localLlmConcurrency, 1);
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrency: 99 }).localLlmConcurrency, 16);
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrency: "6" }).localLlmConcurrency, 6);
+  assert.equal(utilsOk.normalizeSettings({ localLlmConcurrency: "invalid" }).localLlmConcurrency, 2);
+
+  const rpcRes = await utilsOk.detectLocalServerSlots(
+    mockRpcOk.host,
+    "http://127.0.0.1:8080",
+    "m1",
+    {
+      fetchImpl: async () => {
+        throw new Error("Direct fetch should not run when RPC succeeds");
+      },
+    },
+  );
+  assert.equal(rpcRes.slots, 5);
+  assert.equal(rpcRes.via, "server");
+
+  // RPC failure -> direct fallback
+  const mockRpcErr = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("Unknown handler: detectLocalServerSlots");
+    },
+  });
+  const utilsFb = await loadTranslatorUtils(mockRpcErr.host);
+  const fbRes = await utilsFb.detectLocalServerSlots(
+    mockRpcErr.host,
+    "http://127.0.0.1:8080/v1/chat/completions",
+    "",
+    {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/props")) {
+          return new Response(JSON.stringify({ total_slots: 4 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    },
+  );
+  assert.equal(fbRes.slots, 4);
+  assert.equal(fbRes.via, "direct");
+});
+
+test("resolveLocalConcurrency obeys no-guessing rule and triggers JIT LM Studio slot refresh after first translation", async () => {
+  let lmsLoadedNow = false;
+  const mockNoRpc = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "http://127.0.0.1:1234/api/v1/models") {
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              type: "llm",
+              key: "plamo-3-translate-0.8b",
+              loaded_instances: lmsLoadedNow
+                ? [{ id: "plamo-3-translate-0.8b", config: { parallel: 4 } }]
+                : [],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u === "http://127.0.0.1:1234/v1/chat/completions") {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "안녕 JIT." } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const utils = await loadTranslatorUtils(mockNoRpc.host);
+    const client = utils.createTranslationClient(mockNoRpc.host);
+
+    // 1. Ollama auto stays serial (no guessing)
+    const ollamaConc = await client.resolveLocalConcurrency({
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+      localLlmConcurrencyMode: "auto",
+    });
+    assert.equal(ollamaConc.effectiveSlots, 1);
+    assert.equal(ollamaConc.queueConcurrency, 2);
+    assert.equal(ollamaConc.reason, "ollama-no-slot-api");
+
+    // 2. Manual overrides on Ollama
+    const manualConc = await client.resolveLocalConcurrency({
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+      localLlmConcurrencyMode: "manual",
+      localLlmConcurrency: 3,
+    });
+    assert.equal(manualConc.effectiveSlots, 3);
+    assert.equal(manualConc.queueConcurrency, 3);
+    assert.equal(manualConc.reason, "manual");
+
+    // 3. LM Studio initially unloaded -> conservative 1 -> JIT load on first translate -> background refresh updates to 4
+    const lmsSettings = {
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      targetLang: "ko",
+      localLlmConcurrencyMode: "auto",
+    };
+    const beforeLoad = await client.resolveLocalConcurrency(lmsSettings);
+    assert.equal(beforeLoad.effectiveSlots, 1);
+    assert.equal(beforeLoad.reason, "model-not-loaded");
+
+    lmsLoadedNow = true;
+    const tr = await client.translate("Hello JIT.", lmsSettings);
+    assert.equal(tr.translatedText, "안녕 JIT.");
+
+    await new Promise((r) => setTimeout(r, 30));
+    const afterLoad = client.getCachedLocalConcurrency(lmsSettings);
+    assert.equal(afterLoad.detectedSlots, 4);
+    assert.equal(afterLoad.effectiveSlots, 4);
+    assert.equal(afterLoad.queueConcurrency, 4);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("createStreamSession parallel chunk queue + pushInput preserves exact order even with out-of-order completion and handles errors cleanly", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  let inflight = 0;
+  let maxInflight = 0;
+  let failChunkTwo = false;
+
+  const customClient = {
+    async translate(text, settings, { onProgress } = {}) {
+      inflight += 1;
+      maxInflight = Math.max(maxInflight, inflight);
+      try {
+        if (text.includes("First paragraph")) {
+          await new Promise((r) => setTimeout(r, 45));
+          onProgress?.("[KO:First partial]");
+          await new Promise((r) => setTimeout(r, 20));
+          return { translatedText: "[KO:1]", usedEngine: "openai-compatible", usedFallback: false };
+        }
+        if (text.includes("Second paragraph")) {
+          if (failChunkTwo) {
+            throw new Error("Chunk 2 temporary failure");
+          }
+          await new Promise((r) => setTimeout(r, 5));
+          return { translatedText: "[KO:2]", usedEngine: "openai-compatible", usedFallback: false };
+        }
+        await new Promise((r) => setTimeout(r, 12));
+        return { translatedText: "[KO:3]", usedEngine: "openai-compatible", usedFallback: false };
+      } finally {
+        inflight -= 1;
+      }
+    },
+    getCachedLocalConcurrency() {
+      return { effectiveSlots: 3 };
+    },
+    async resolveLocalConcurrency() {
+      return { effectiveSlots: 3 };
+    },
+    primeCache() {},
+  };
+
+  const settings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+
+  // 1. Out-of-order completion across 3 paragraphs preserves strict display ordering
+  const p1 = "First paragraph must always appear first even though it takes longest to translate.";
+  const p2 = "Second paragraph completes in five milliseconds before the first one is ready.";
+  const p3 = "Third paragraph finishes in twelve milliseconds right behind the second one.";
+  const tail = "still typing tail";
+  const partialSnapshots = [];
+
+  const session = utils.createStreamSession(customClient);
+  const res = await session.step(`${p1}\n\n${p2}\n\n${p3} ${tail}`, settings, {
+    flush: false,
+    concurrency: 3,
+    onPartial: (snap) => partialSnapshots.push(snap.translatedText),
+  });
+
+  assert.ok(maxInflight >= 2, `Expected concurrent execution, got maxInflight=${maxInflight}`);
+  assert.equal(res.translatedText, "[KO:1]\n\n[KO:2]\n\n[KO:3] ");
+  assert.equal(res.pendingTail, tail);
+  assert.ok(partialSnapshots.length >= 2);
+  for (const snap of partialSnapshots) {
+    assert.equal(
+      snap.startsWith("[KO:2]") || snap.startsWith("[KO:3]"),
+      false,
+      `Out-of-order snapshot leaked before chunk 1: ${snap}`,
+    );
+  }
+
+  // 2. Dynamic pushInput mid-flight dispatches newly completed paragraphs immediately
+  const sessionPush = utils.createStreamSession(customClient);
+  let pushAccepted = false;
+  const stepPromise = sessionPush.step(`${p1}\n\ntailing`, settings, {
+    flush: false,
+    concurrency: 3,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sessionPush.canAcceptParallel(settings), true);
+  pushAccepted = sessionPush.pushInput(`${p1}\n\n${p2}\n\n${p3}`, settings, { flush: false });
+  assert.equal(pushAccepted, true);
+  const pushedRes = await stepPromise;
+  assert.equal(pushedRes.translatedText, "[KO:1]\n\n[KO:2]\n\n[KO:3]");
+
+  // 3. Failure preserves contiguous done prefix so flush retry recovers cleanly without duplicating chunk 1
+  failChunkTwo = true;
+  const sessionErr = utils.createStreamSession(customClient);
+  await assert.rejects(
+    () =>
+      sessionErr.step(`${p1}\n\n${p2}`, settings, {
+        flush: false,
+        concurrency: 2,
+      }),
+    /Chunk 2 temporary failure/,
+  );
+  failChunkTwo = false;
+  const recovered = await sessionErr.step(`${p1}\n\n${p2}`, settings, {
+    flush: true,
+    concurrency: 2,
+  });
+  assert.equal(recovered.translatedText, "[KO:1]\n\n[KO:2]");
+
+  // 4. Concurrency=1 enforces strict serial execution across multi-step stream commits
+  maxInflight = 0;
+  const serialSession = utils.createStreamSession(customClient);
+  const serialStep1 = await serialSession.step(`${p1}\n\nstill typing`, settings, {
+    flush: false,
+    concurrency: 1,
+  });
+  assert.equal(serialStep1.translatedText, "[KO:1]\n\n");
+  const serialStep2 = await serialSession.step(`${p1}\n\n${p2}`, settings, {
+    flush: true,
+    concurrency: 1,
+  });
+  assert.equal(maxInflight, 1);
+  assert.equal(serialStep2.translatedText, "[KO:1]\n\n[KO:2]");
+});
+
+test("splitParallelLocalSegments protects fenced code blocks and client.translate parallelizes long completed bubbles with ordered progress & fallback", async () => {
+  const mock = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+  const utils = await loadTranslatorUtils(mock.host);
+
+  const fencedDoc = [
+    "Paragraph one introduces the parallel translation architecture and summarizes why small models benefit from chunking.",
+    "```js\nfunction demo() {\n  const a = 1;\n\n  const b = 2;\n  return a + b;\n}\n```",
+    "Paragraph three explains error isolation so that a failed chunk triggers an intact fallback request if enabled by user settings.",
+  ].join("\n\n");
+
+  const segs = utils.splitParallelLocalSegments(fencedDoc, {
+    maxSegments: 4,
+    targetChunkChars: 120,
+    minChunkChars: 40,
+  });
+  assert.equal(segs.map((s) => s.chunk + s.sepAfter).join(""), fencedDoc);
+  const fenceSeg = segs.find((s) => s.chunk.includes("function demo()"));
+  assert.ok(fenceSeg);
+  assert.ok(
+    fenceSeg.chunk.includes("const a = 1;\n\n  const b = 2;") &&
+      fenceSeg.chunk.includes("return a + b;\n}"),
+    "Fenced code block with blank line inside must not split across segments",
+  );
+
+  // Parallel translation of long completed bubble (>450 chars) with manual concurrency 3
+  let inflight = 0;
+  let maxInflight = 0;
+  let failSegTwo = false;
+  const prevFetch = globalThis.fetch;
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith("https://api.mymemory.translated.net/get")) {
+      const q = new URL(u).searchParams.get("q");
+      return new Response(
+        JSON.stringify({
+          responseStatus: 200,
+          quotaFinished: false,
+          responseData: { translatedText: `MM:${q.slice(0, 12)}` },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.endsWith(":1234/v1/chat/completions")) {
+      const body = JSON.parse(init.body);
+      const userContent = body.messages.at(-1).content;
+      inflight += 1;
+      maxInflight = Math.max(maxInflight, inflight);
+      try {
+        if (userContent.includes("First long block")) {
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "[SEG1]" } }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (userContent.includes("Second long block")) {
+          if (failSegTwo) {
+            return new Response("Server Error", { status: 500 });
+          }
+          await new Promise((r) => setTimeout(r, 5));
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "[SEG2]" } }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "[SEG3]" } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      } finally {
+        inflight -= 1;
+      }
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const longText = [
+      `First long block ${"alpha beta ".repeat(16)}done.`,
+      `Second long block ${"gamma delta ".repeat(16)}done.`,
+      `Third long block ${"epsilon zeta ".repeat(16)}done.`,
+    ].join("\n\n");
+    assert.ok(longText.length >= 450);
+
+    const client = utils.createTranslationClient(mock.host);
+    const manualSettings = {
+      engine: "openai-compatible",
+      fallbackEngine: "none",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      localLlmConcurrencyMode: "manual",
+      localLlmConcurrency: 3,
+    };
+
+    const progressList = [];
+    const parallelRes = await client.translate(longText, manualSettings, {
+      bypassCache: true,
+      onProgress: (partial) => progressList.push(partial),
+    });
+    assert.ok(maxInflight >= 2);
+    assert.equal(parallelRes.translatedText, "[SEG1]\n\n[SEG2]\n\n[SEG3]");
+    for (const p of progressList) {
+      assert.equal(p.startsWith("[SEG2]") || p.startsWith("[SEG3]"), false);
+    }
+
+    // Failure in any parallel segment cleanly falls back on full sourceText when fallbackEngine is configured
+    failSegTwo = true;
+    const fbRes = await client.translate(longText, {
+      ...manualSettings,
+      fallbackEngine: "mymemory",
+    }, { bypassCache: true });
+    assert.equal(fbRes.usedFallback, true);
+    assert.equal(fbRes.usedEngine, "mymemory");
+    assert.ok(fbRes.translatedText.startsWith("MM:First long b"));
+
+    // Auto mode on Ollama (no slot API) performs NO segmentation split and only 1 request
+    failSegTwo = false;
+    maxInflight = 0;
+    let ollamaCallCount = 0;
+    const prev2 = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith(":11434/v1/chat/completions")) {
+        ollamaCallCount += 1;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "[SINGLE_OLLAMA]" } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return prev2(url);
+    };
+    const ollamaSingle = await client.translate(longText, {
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+      targetLang: "ko",
+      localLlmConcurrencyMode: "auto",
+    }, { bypassCache: true });
+    assert.equal(ollamaCallCount, 1);
+    assert.equal(ollamaSingle.translatedText, "[SINGLE_OLLAMA]");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Settings UI renders concurrent local slot toggle, auto LM Studio/Ollama descriptions, and manual slot selector", async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
+  const ui = new Proxy(
+    {},
+    {
+      get(_t, prop) {
+        return String(prop);
+      },
+    },
+  );
+
+  async function inspectSlotRow({ initialSettings, slotRpc }) {
+    const store = new Map([["settings", initialSettings]]);
+    const states = [];
+    const refs = [];
+    const pendingEffects = [];
+    const prevEffectsDeps = [];
+    let stateCursor = 0;
+    let refCursor = 0;
+    let effectCursor = 0;
+    let settingsComponent = null;
+
+    const statefulReact = {
+      Fragment: Symbol.for("react.fragment"),
+      createElement(type, props, ...children) {
+        return { type, props: props ?? null, children };
+      },
+      useState(init) {
+        const idx = stateCursor++;
+        if (idx >= states.length) {
+          states.push(typeof init === "function" ? init() : init);
+        }
+        return [
+          states[idx],
+          (upd) => {
+            states[idx] = typeof upd === "function" ? upd(states[idx]) : upd;
+          },
+        ];
+      },
+      useRef(init) {
+        const idx = refCursor++;
+        if (idx >= refs.length) refs.push({ current: init });
+        return refs[idx];
+      },
+      useCallback(fn) {
+        return fn;
+      },
+      useEffect(fn, deps) {
+        const idx = effectCursor++;
+        const prev = prevEffectsDeps[idx];
+        const changed =
+          !deps ||
+          !prev ||
+          deps.length !== prev.length ||
+          deps.some((d, i) => !Object.is(d, prev[i]));
+        prevEffectsDeps[idx] = deps;
+        if (changed) pendingEffects.push(fn);
+      },
+    };
+
+    const testHost = {
+      React: statefulReact,
+      h: statefulReact.createElement,
+      register: () => () => {},
+      settings: (Comp) => {
+        settingsComponent = Comp;
+      },
+      storage: {
+        get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+        set: (k, v) => {
+          store.set(k, v);
+          return Promise.resolve();
+        },
+        subscribe: () => () => {},
+        use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      },
+      server: {
+        call: async (name) => {
+          if (name === "detectLocalModels") {
+            return {
+              models: [],
+              detectedEngines: ["LM Studio"],
+              diagnostics: [],
+              capabilities: { lmStudioDownload: true },
+            };
+          }
+          if (name === "detectLocalServerSlots") {
+            return slotRpc;
+          }
+          throw new Error(`Unexpected RPC ${name}`);
+        },
+      },
+      useLang: () => "ko",
+      lang: () => "ko",
+      t: (_z, e) => e,
+    };
+
+    const cleanup = new Function("host", combined)(testHost);
+    try {
+      const renderPass = async () => {
+        stateCursor = 0;
+        refCursor = 0;
+        effectCursor = 0;
+        const tree = settingsComponent({ ui });
+        while (pendingEffects.length > 0) {
+          pendingEffects.shift()();
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return tree;
+      };
+      await renderPass();
+      const tree = await renderPass();
+
+      let slotRow = null;
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "Row" && node.props?.title === "동시 번역 슬롯") {
+          slotRow = node;
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) walk(ch);
+        }
+      };
+      walk(tree);
+
+      const findControls = (node, typeName, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const item of node) findControls(item, typeName, out);
+          return out;
+        }
+        if (node.type === typeName) out.push(node);
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) findControls(ch, typeName, out);
+        }
+        return out;
+      };
+
+      const switches = findControls(slotRow?.props?.control, "Switch");
+      const selects = findControls(slotRow?.props?.control, "Select");
+      return {
+        slotRow,
+        switches,
+        selects,
+        store,
+        rerenderAfterAction: async () => {
+          await renderPass();
+          stateCursor = 0;
+          refCursor = 0;
+          effectCursor = 0;
+          const nextTree = settingsComponent({ ui });
+          slotRow = null;
+          walk(nextTree);
+          return {
+            slotRow,
+            switches: findControls(slotRow?.props?.control, "Switch"),
+            selects: findControls(slotRow?.props?.control, "Select"),
+          };
+        },
+      };
+    } finally {
+      if (typeof cleanup === "function") cleanup();
+    }
+  }
+
+  // 1. Auto mode + LM Studio 4 slots -> Switch ON, no Select, shows detected count
+  const lmsUi = await inspectSlotRow({
+    initialSettings: {
+      uiLang: "ko",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      localLlmConcurrencyMode: "auto",
+    },
+    slotRpc: {
+      slots: 4,
+      source: "lmstudio-v1",
+      engine: "LM Studio",
+      loadedModel: "plamo-3-translate-0.8b",
+      reason: "detected",
+      via: "server",
+    },
+  });
+  assert.ok(lmsUi.slotRow);
+  assert.ok(lmsUi.slotRow.props.description.includes("자동 연동 중"));
+  assert.ok(lmsUi.slotRow.props.description.includes("4개"));
+  assert.equal(lmsUi.switches.length, 1);
+  assert.equal(lmsUi.switches[0].props.checked, true);
+  assert.equal(lmsUi.selects.length, 0);
+
+  // Toggle to manual + pick 4 slots
+  lmsUi.switches[0].props.onCheckedChange(false);
+  assert.equal(lmsUi.store.get("settings").localLlmConcurrencyMode, "manual");
+  const manualView = await lmsUi.rerenderAfterAction();
+  assert.equal(manualView.switches[0].props.checked, false);
+  assert.equal(manualView.selects.length, 1);
+  manualView.selects[0].props.onValueChange("4");
+  assert.equal(lmsUi.store.get("settings").localLlmConcurrency, 4);
+  const manualView4 = await lmsUi.rerenderAfterAction();
+  assert.ok(manualView4.slotRow.props.description.includes("수동 설정"));
+  assert.ok(manualView4.slotRow.props.description.includes("4개"));
+
+  // 2. Auto mode + Ollama -> explains no API & conservative serial without guessing
+  const ollamaUi = await inspectSlotRow({
+    initialSettings: {
+      uiLang: "ko",
+      engine: "openai-compatible",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+      localLlmConcurrencyMode: "auto",
+    },
+    slotRpc: {
+      slots: null,
+      source: "unsupported",
+      engine: "Ollama",
+      loadedModel: "",
+      reason: "ollama-no-slot-api",
+      via: "server",
+    },
+  });
+  assert.ok(ollamaUi.slotRow);
+  assert.ok(ollamaUi.slotRow.props.description.includes("Ollama"));
+  assert.ok(ollamaUi.slotRow.props.description.includes("임의 변경 없이 기본 직렬"));
+});
+
+test("findStreamCommitBoundary and splitFenceAwareParagraphs protect closed fences (```, ~~~, ````) and CRLF paragraphs", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  // 1. Closed ```js fence with internal blank lines must never cut mid-fence
+  const closedBacktick =
+    "Here is code:\n\n```js\na();\n\nb();\n```\ndone with block.";
+  const cutBacktick = utils.findStreamCommitBoundary(closedBacktick);
+  assert.equal(cutBacktick.committed, "Here is code:\n\n```js\na();\n\nb();\n```");
+  assert.equal(cutBacktick.sep, "\n");
+  assert.equal(cutBacktick.tail, "done with block.");
+
+  // 2. Closed ~~~ tilde fence with internal blank lines & periods must never cut mid-fence
+  const tildeDoc = "Intro line:\n\n~~~py\nx = 1.\n\ny = 2.\n~~~";
+  const cutTilde = utils.findStreamCommitBoundary(tildeDoc);
+  assert.equal(cutTilde.committed, "Intro line:");
+  assert.equal(cutTilde.tail, "~~~py\nx = 1.\n\ny = 2.\n~~~");
+
+  // 3. Quad backtick ```` markdown fence wrapping inner ``` blocks must never cut mid-fence
+  const quadDoc = "Doc note:\n\n````md\n```js\na();\n```\n\nStill inside outer fence.\n````\n\nTrailing prose paragraph still streaming";
+  const cutQuad = utils.findStreamCommitBoundary(quadDoc);
+  assert.equal(
+    cutQuad.committed,
+    "Doc note:\n\n````md\n```js\na();\n```\n\nStill inside outer fence.\n````",
+  );
+  assert.equal(cutQuad.tail, "Trailing prose paragraph still streaming");
+
+  // 4. Multi-step stream across closed fence keeps fence intact as one unit
+  const calls = [];
+  const customClient = {
+    async translate(text) {
+      calls.push(text);
+      return { translatedText: `[T:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 1 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 1 }),
+    primeCache() {},
+  };
+  const session = utils.createStreamSession(customClient);
+  const settings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  await session.step("Here is code:\n\n```js\na();\n\nb();\n```", settings, { flush: false });
+  await session.step(
+    "Here is code:\n\n```js\na();\n\nb();\n```\n\nThen a normal paragraph still typing",
+    settings,
+    { flush: false },
+  );
+  await session.step(
+    "Here is code:\n\n```js\na();\n\nb();\n```\n\nThen a normal paragraph finishes here.",
+    settings,
+    { flush: true },
+  );
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0], "Here is code:");
+  assert.equal(calls[1], "```js\na();\n\nb();\n```");
+  assert.equal(calls[2], "Then a normal paragraph finishes here.");
+
+  // 5. CRLF paragraph boundaries split and reconstruct losslessly across both helpers
+  const crlfText =
+    `${"Paragraph one with CRLF breaks ".repeat(3).trim()}\r\n\r\n` +
+    `${"Paragraph two with CRLF breaks ".repeat(3).trim()}`;
+  const segs = splitTextSegments(crlfText, 120);
+  assert.equal(segs.length, 2);
+  assert.equal(segs[0].sepAfter, "\r\n\r\n");
+  assert.equal(segs.map((s) => s.chunk + s.sepAfter).join(""), crlfText);
+
+  const crlfFenced = "Intro.\r\n\r\n```ts\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```\r\n\r\nOutro.";
+  const paras = utils.splitFenceAwareParagraphs(crlfFenced);
+  assert.equal(paras.length, 3);
+  assert.equal(paras[1].raw, "```ts\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```");
+  assert.equal(paras.map((p) => p.raw + p.sep).join(""), crlfFenced);
+});
+
+test("short manual translation triggers auto slot probe, stale-while-revalidate preserves semaphore after 30s TTL, and loaded model without parallel field reports server-not-reported", async () => {
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+
+  let inflightChat = 0;
+  let maxInflightChat = 0;
+  let v1Calls = 0;
+  let currentParallel = 2;
+  let includeParallelField = true;
+
+  const mock = createMockHost({
+    serverCallImpl: async () => {
+      throw new Error("t3x: T3 后台还没准备好，稍后再试");
+    },
+  });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "http://127.0.0.1:1234/api/v1/models") {
+      v1Calls += 1;
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              type: "llm",
+              key: "plamo-3-translate-0.8b",
+              loaded_instances: [
+                {
+                  id: "plamo-3-translate-0.8b",
+                  config: includeParallelField ? { parallel: currentParallel } : {},
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u === "http://127.0.0.1:1234/v1/chat/completions") {
+      inflightChat += 1;
+      maxInflightChat = Math.max(maxInflightChat, inflightChat);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "번역됨." } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      } finally {
+        inflightChat -= 1;
+      }
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  try {
+    const utils = await loadTranslatorUtils(mock.host);
+    const client = utils.createTranslationClient(mock.host);
+    const settings = {
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      localLlmConcurrencyMode: "auto",
+    };
+
+    // 1. Short manual translate (<450 chars) triggers background slot probe automatically
+    await client.translate("Short bubble.", settings, { bypassCache: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(client.getCachedLocalConcurrency(settings).detectedSlots, 2);
+    assert.equal(client.getCachedLocalConcurrency(settings).effectiveSlots, 2);
+
+    // 2. Advance clock past 30s TTL -> stale-while-revalidate STILL enforces semaphore limit = 2
+    fakeNow += 35_000;
+    const staleView = client.getCachedLocalConcurrency(settings);
+    assert.equal(staleView.detectedSlots, 2);
+    assert.equal(staleView.effectiveSlots, 2);
+
+    // Fire 4 concurrent short translations right when TTL expired (semaphore must cap at 2, not unbounded 4)
+    currentParallel = 4;
+    await Promise.all([
+      client.translate("Req A", settings, { bypassCache: true }),
+      client.translate("Req B", settings, { bypassCache: true }),
+      client.translate("Req C", settings, { bypassCache: true }),
+      client.translate("Req D", settings, { bypassCache: true }),
+    ]);
+    assert.equal(maxInflightChat, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(v1Calls >= 2);
+    assert.equal(client.getCachedLocalConcurrency(settings).detectedSlots, 4);
+
+    // 3. Loaded model without config.parallel reports server-not-reported (not target-model-not-loaded)
+    includeParallelField = false;
+    const noFieldRes = await utils.detectLocalServerSlotsDirect(
+      settings.endpointUrl,
+      settings.model,
+    );
+    assert.equal(noFieldRes.slots, null);
+    assert.equal(noFieldRes.reason, "server-not-reported");
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("createStreamSession rolls back prematurely flushed incomplete fragments when streaming resumes to prevent duplicate paragraphs", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  const client = {
+    async translate(text) {
+      return {
+        translatedText: `[KO:${text}]`,
+        usedEngine: "openai-compatible",
+        usedFallback: false,
+      };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const settings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+
+  // Both parallel and serial paths rollback prematurely flushed incomplete fragment when resumed
+  for (const conc of [2, 1]) {
+    const session = utils.createStreamSession(client);
+    const para1 =
+      "First completed paragraph finishes cleanly with enough characters to stand alone.";
+    const partialPara2 =
+      "Second paragraph stops mid-sentence around stalling boundaries and par";
+    const fullPara2 =
+      "Second paragraph stops mid-sentence around stalling boundaries and parallel slots.";
+
+    const firstCommit = await session.step(`${para1}\n\n${partialPara2}`, settings, {
+      flush: false,
+      concurrency: conc,
+    });
+    assert.equal(firstCommit.translatedText, `[KO:${para1}]\n\n`);
+
+    const earlyFlush = await session.step(`${para1}\n\n${partialPara2}`, settings, {
+      flush: true,
+      concurrency: conc,
+    });
+    assert.equal(earlyFlush.translatedText, `[KO:${para1}]\n\n[KO:${partialPara2}]`);
+
+    const resumed = await session.step(`${para1}\n\n${fullPara2}`, settings, {
+      flush: true,
+      concurrency: conc,
+    });
+    assert.equal(resumed.translatedText, `[KO:${para1}]\n\n[KO:${fullPara2}]`);
+  }
+});
+
+test("detectTranslationModelFamily recognizes Hy-MT2/Hy-MT1.5/Hy-MT3 variants and cleanLocalLlmOutput strips echoed Hy-MT and PLaMo tags", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  assert.equal(utils.detectTranslationModelFamily("hy-mt2-7b@q4_k_m"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("hy-mt2-1.8b-heretic-i1"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("tencent/HY-MT1.5-1.8B"), "hymt3");
+  assert.equal(utils.detectTranslationModelFamily("hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M"), "hymt3");
+  assert.equal(
+    utils.cleanLocalLlmOutput(
+      "<｜hy_begin▁of▁sentence｜><｜hy_Assistant｜>번역 결과<｜hy_place▁holder▁no▁2｜>extra",
+      "hymt3",
+    ),
+    "번역 결과",
+  );
+  assert.equal(
+    utils.cleanLocalLlmOutput("<|plamo:bos|>번역 완료<|plamo:eos|><|plamo:pad|>", "plamo3"),
+    "번역 완료",
+  );
+});
+
+test("createStreamSession tracks pushInput committedSource, rolls back open-fence/abbreviation early flushes, and suppresses mid-flight user stop races", async () => {
+  const mock = createMockHost();
+  const utils = await loadTranslatorUtils(mock.host);
+
+  // 1. pushInput advances committedSource and sourceText accurately beyond initial step() input
+  const para1 = "First completed paragraph finishes cleanly with full details.";
+  const para2 = "Second completed paragraph finishes cleanly via live feed.";
+  const tail3 = "Third paragraph still streaming";
+  const initialSource = `${para1}\n\npartial`;
+  const pushedSource = `${para1}\n\n${para2}\n\n${tail3}`;
+
+  let sessionRef = null;
+  let pushedOnce = false;
+  const pushClient = {
+    async translate(text) {
+      if (text === para1 && !pushedOnce) {
+        pushedOnce = true;
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(
+          sessionRef.pushInput(
+            pushedSource,
+            {
+              engine: "openai-compatible",
+              targetLang: "ko",
+              endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+              model: "plamo-3-translate-0.8b",
+            },
+            { flush: false },
+          ),
+          true,
+        );
+      }
+      return {
+        translatedText: `[KO:${text}]`,
+        usedEngine: "openai-compatible",
+        usedFallback: false,
+      };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  sessionRef = utils.createStreamSession(pushClient);
+  const pushRes = await sessionRef.step(
+    initialSource,
+    {
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+    },
+    { flush: false },
+  );
+  assert.equal(pushRes.sourceText, pushedSource);
+  assert.equal(pushRes.committedSource, `${para1}\n\n${para2}\n\n`);
+  assert.equal(pushRes.pendingTail, tail3);
+  assert.equal(pushRes.translatedText, `[KO:${para1}]\n\n[KO:${para2}]\n\n`);
+
+  // 2. Early flush ending inside an open code fence (with trailing period comment) or abbreviation rolls back cleanly on resume
+  const rollbackClient = {
+    async translate(text) {
+      return {
+        translatedText: `[KO:${text}]`,
+        usedEngine: "openai-compatible",
+        usedFallback: false,
+      };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 1 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 1 }),
+    primeCache() {},
+  };
+  const baseSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+
+  for (const [firstTail, fullTail] of [
+    ["```py\n# check config.", "```py\n# check config.\nprint('ok')\n```"],
+    ["Consider valid formats, e.g.", "Consider valid formats, e.g. JSON and YAML."],
+  ]) {
+    const s = utils.createStreamSession(rollbackClient);
+    const intro = "Checking pipeline configuration details before running tests.";
+    await s.step(`${intro}\n\n${firstTail}`, baseSettings, { flush: false, concurrency: 1 });
+    await s.step(`${intro}\n\n${firstTail}`, baseSettings, { flush: true, concurrency: 1 });
+    const resumed = await s.step(`${intro}\n\n${fullTail}`, baseSettings, {
+      flush: true,
+      concurrency: 1,
+    });
+    assert.equal(resumed.translatedText, `[KO:${intro}]\n\n[KO:${fullTail}]`);
+  }
+
+  // 3. executeBubbleStreamStep suppresses completion/error/reschedule after mid-flight user stop
+  const uiScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js", "web/result-ui.js"].map(
+        (rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { executeBubbleStreamStep } = new Function(
+    "host",
+    `${uiScope}\n;\nreturn { executeBubbleStreamStep };`,
+  )(mock.host);
+
+  let stopFlag = false;
+  let rescheduleCount = 0;
+  const bubbleState = {
+    streamSession: {
+      async step(_src, _settings, { flush }) {
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          translatedText: "[KO:done]",
+          pendingTail: "",
+          committedSource: "Source text.",
+          sourceText: "Source text.",
+          hasCommitted: true,
+          completed: flush,
+          usedEngine: "openai-compatible",
+          usedFallback: false,
+        };
+      },
+    },
+    streamInflight: false,
+    streamNeedsFollowup: true,
+    streamNeedsFlush: true,
+    streamActive: true,
+    loading: false,
+    error: null,
+    showingTranslation: false,
+    sourceHash: "",
+    translatedText: "",
+    committedTranslatedText: "",
+    committedSourceText: "",
+  };
+
+  const stepPromise = executeBubbleStreamStep({
+    state: bubbleState,
+    sourceText: "Source text.",
+    settings: baseSettings,
+    flush: true,
+    translationClient: rollbackClient,
+    isAlive: () => true,
+    isUserStopped: () => stopFlag,
+    getLatestSettings: () => baseSettings,
+    syncRender: () => {},
+    onFlushDone: () => {
+      rescheduleCount += 100;
+    },
+    onStopStream: () => {
+      rescheduleCount += 100;
+    },
+    onRescheduleFlush: () => {
+      rescheduleCount += 1;
+    },
+    onRescheduleFollowup: () => {
+      rescheduleCount += 1;
+    },
+    recordSnapshots: false,
+    setPendingTail: () => {},
+  });
+  stopFlag = true;
+  bubbleState.streamActive = false;
+  bubbleState.showingTranslation = false;
+  await stepPromise;
+
+  assert.equal(bubbleState.showingTranslation, false);
+  assert.equal(bubbleState.sourceHash, "");
+  assert.equal(rescheduleCount, 0);
+});
+
+test("DOM extraction stays deterministic across replace/below modes and CORS-blocked origins skip repeated direct SSE retries", async () => {
+  // 1. DOM extraction produces identical text regardless of data-t3x-tt-mode / data-t3x-tt-live
+  const baseHost = createMockHost();
+  const domScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { extractReasoningText, extractLiveThoughtText } = new Function(
+    "host",
+    `${domScope}\n;\nreturn { extractReasoningText, extractLiveThoughtText };`,
+  )(baseHost.host);
+
+  let modeAttr = "";
+  const listWrap = {
+    getAttribute: (k) => (k === "data-t3x-tt-mode" ? modeAttr || null : null),
+    children: [
+      {
+        nodeType: 1,
+        tagName: "UL",
+        hasAttribute: () => false,
+        // Deliberately differs from structured DOM text to verify mode-invariant extraction
+        innerText: "Item one Item two",
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "LI",
+            hasAttribute: () => false,
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "P",
+                hasAttribute: () => false,
+                childNodes: [{ nodeType: 3, nodeValue: "Item one" }],
+              },
+            ],
+          },
+          {
+            nodeType: 1,
+            tagName: "LI",
+            hasAttribute: () => false,
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "P",
+                hasAttribute: () => false,
+                childNodes: [{ nodeType: 3, nodeValue: "Item two" }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  modeAttr = "";
+  const rawExtract = extractReasoningText(listWrap);
+  modeAttr = "below";
+  const belowExtract = extractReasoningText(listWrap);
+  modeAttr = "replace";
+  const replaceExtract = extractReasoningText(listWrap);
+  assert.equal(rawExtract, "Item one\n\nItem two");
+  assert.equal(belowExtract, rawExtract);
+  assert.equal(replaceExtract, rawExtract);
+
+  let liveModeAttr = "";
+  const liveBtn = {
+    getAttribute: (k) => (k === "data-t3x-tt-live" ? liveModeAttr || null : null),
+    querySelector: () => ({
+      innerText: "Collapsed live innerText",
+      childNodes: [{ nodeType: 3, nodeValue: "Live step one.\nLive step two." }],
+    }),
+  };
+  assert.equal(extractLiveThoughtText(liveBtn), "Live step one.\nLive step two.");
+  liveModeAttr = "replace";
+  assert.equal(extractLiveThoughtText(liveBtn), "Live step one.\nLive step two.");
+
+  // 2. Direct SSE CORS/403 block memoizes origin after backend RPC succeeds so subsequent chunks skip doomed direct fetch
+  let directFetchCount = 0;
+  let backendRpcCount = 0;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    directFetchCount += 1;
+    throw new TypeError("Failed to fetch");
+  };
+  try {
+    const rpcHost = createMockHost({
+      serverCallImpl: async (_name, payload) => {
+        backendRpcCount += 1;
+        return {
+          translatedText: `[RPC:${payload.text}]`,
+          usedEngine: "openai-compatible",
+          cached: false,
+        };
+      },
+    });
+    const utils = await loadTranslatorUtils(rpcHost.host);
+    const client = utils.createTranslationClient(rpcHost.host);
+    const settings = {
+      engine: "openai-compatible",
+      targetLang: "ko",
+      endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+      model: "plamo-3-translate-0.8b",
+      localLlmConcurrencyMode: "manual",
+      localLlmConcurrency: 2,
+    };
+
+    const r1 = await client.translate("First chunk needing direct fallback.", settings, {
+      bypassCache: true,
+      onProgress: () => {},
+    });
+    assert.equal(r1.translatedText, "[RPC:First chunk needing direct fallback.]");
+    assert.equal(directFetchCount, 1);
+    assert.equal(backendRpcCount, 1);
+
+    const r2 = await client.translate("Second chunk same origin.", settings, {
+      bypassCache: true,
+      onProgress: () => {},
+    });
+    assert.equal(r2.translatedText, "[RPC:Second chunk same origin.]");
+    assert.equal(directFetchCount, 1, "Blocked origin must route directly to backend RPC without retrying direct fetch");
+    assert.equal(backendRpcCount, 2);
+
+    // Backend unavailable must NOT memoize blocked origin and must bubble direct error
+    const downHost = createMockHost({
+      serverCallImpl: async () => {
+        throw new Error("t3x: T3 后台还没准备好，稍后再试");
+      },
+    });
+    const downUtils = await loadTranslatorUtils(downHost.host);
+    const downClient = downUtils.createTranslationClient(downHost.host);
+    await assert.rejects(
+      () =>
+        downClient.translate("Chunk without backend", settings, {
+          bypassCache: true,
+          onProgress: () => {},
+        }),
+      (err) => err?.code === "ERR_NETWORK_UNREACHABLE",
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Settings UI prioritizes LM Studio recommended mode when both engines run and LM Studio endpoint is active", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combined = (
+    await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))
+  ).join("\n;\n");
+  const ui = new Proxy({}, { get: (_t, prop) => String(prop) });
+
+  const store = new Map([
+    [
+      "settings",
+      {
+        uiLang: "ko",
+        engine: "openai-compatible",
+        endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        model: "tencent/hy-mt3-1.8b",
+      },
+    ],
+  ]);
+  const states = [];
+  const refs = [];
+  const pendingEffects = [];
+  const prevEffectsDeps = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+  let settingsComponent = null;
+
+  const statefulReact = {
+    Fragment: Symbol.for("react.fragment"),
+    createElement(type, props, ...children) {
+      return { type, props: props ?? null, children };
+    },
+    useState(init) {
+      const idx = stateCursor++;
+      if (idx >= states.length) states.push(typeof init === "function" ? init() : init);
+      return [
+        states[idx],
+        (upd) => {
+          states[idx] = typeof upd === "function" ? upd(states[idx]) : upd;
+        },
+      ];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (idx >= refs.length) refs.push({ current: init });
+      return refs[idx];
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      const prev = prevEffectsDeps[idx];
+      const changed =
+        !deps || !prev || deps.length !== prev.length || deps.some((d, i) => !Object.is(d, prev[i]));
+      prevEffectsDeps[idx] = deps;
+      if (changed) pendingEffects.push(fn);
+    },
+  };
+
+  const testHost = {
+    React: statefulReact,
+    h: statefulReact.createElement,
+    register: () => () => {},
+    settings: (Comp) => {
+      settingsComponent = Comp;
+    },
+    storage: {
+      get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      set: (k, v) => {
+        store.set(k, v);
+        return Promise.resolve();
+      },
+      subscribe: () => () => {},
+      use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+    },
+    server: {
+      call: async (name) => {
+        if (name === "detectLocalModels") {
+          return {
+            models: [
+              {
+                engine: "Ollama",
+                endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+                model: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+                label: "Ollama · PLaMo 3",
+              },
+            ],
+            detectedEngines: ["Ollama", "LM Studio"],
+            diagnostics: [],
+            capabilities: { lmStudioDownload: true },
+          };
+        }
+        if (name === "detectLocalServerSlots") {
+          return {
+            slots: 4,
+            source: "lmstudio-v1",
+            engine: "LM Studio",
+            loadedModel: "tencent/hy-mt3-1.8b",
+            reason: "detected",
+            via: "server",
+          };
+        }
+        throw new Error(`Unexpected RPC ${name}`);
+      },
+    },
+    useLang: () => "ko",
+    lang: () => "ko",
+    t: (_z, e) => e,
+  };
+
+  const cleanup = new Function("host", combined)(testHost);
+  try {
+    stateCursor = 0;
+    refCursor = 0;
+    effectCursor = 0;
+    settingsComponent({ ui });
+    while (pendingEffects.length > 0) pendingEffects.shift()();
+    await new Promise((r) => setTimeout(r, 25));
+
+    stateCursor = 0;
+    refCursor = 0;
+    effectCursor = 0;
+    const tree = settingsComponent({ ui });
+    const titles = [];
+    const collectTitles = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "Row" && typeof node.props?.title === "string") {
+        titles.push(node.props.title);
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) collectTitles(ch);
+      }
+    };
+    collectTitles(tree);
+    assert.ok(
+      titles.includes("추천 경량 번역 모델 (LM Studio)"),
+      `Expected LM Studio mode title when LM Studio endpoint is active, got: ${titles.join(", ")}`,
+    );
+
+    // Ollama-only installed PLaMo 3 must NOT falsely show "Active"/"Remove model" in LM Studio mode
+    const buttonTexts = [];
+    const collectButtons = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) collectButtons(item);
+        return;
+      }
+      if (node.type === "Button") {
+        buttonTexts.push(node.children.join(""));
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) collectButtons(ch);
+      }
+    };
+    const recRow = [];
+    const findRecRow = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "Row" && node.props?.title === "추천 경량 번역 모델 (LM Studio)") {
+        recRow.push(node);
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) findRecRow(ch);
+      }
+    };
+    findRecRow(tree);
+    assert.equal(recRow.length, 1);
+    collectButtons(recRow[0].props.control);
+    assert.ok(
+      buttonTexts.includes("내려받고 사용"),
+      `Expected Download & use button in LM Studio section when model is only in Ollama, got: ${buttonTexts.join(", ")}`,
+    );
+    assert.equal(buttonTexts.includes("모델 삭제"), false);
+  } finally {
+    if (typeof cleanup === "function") cleanup();
+  }
+});
+
+test("cross-audit fixes: IPv4-mapped IPv6 SSRF guard, clean HTML/table/code DOM extraction, parallel partial-tail isolation, and stale runGen guard", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. IPv4-mapped IPv6 metadata and unspecified addresses are blocked
+  assert.throws(
+    () => utils.assertHttpUrl("http://[::ffff:169.254.169.254]/latest/meta-data/"),
+    (err) => err instanceof RangeError && err.code === "ERR_URL_HOST_FORBIDDEN",
+  );
+  assert.throws(
+    () => utils.assertHttpUrl("http://[::ffff:0.0.0.0]/v1/chat/completions"),
+    (err) => err instanceof RangeError && err.code === "ERR_URL_HOST_FORBIDDEN",
+  );
+  await assert.rejects(
+    () =>
+      PROVIDERS["openai-compatible"](
+        {
+          text: "Hello",
+          targetLang: "ko",
+          endpointUrl: "http://[::ffff:169.254.169.254]/v1/chat/completions",
+          model: "qwen2.5:7b",
+        },
+        async () => {
+          throw new Error("Should not fetch IPv4-mapped metadata IP");
+        },
+      ),
+    (err) => err?.code === "ERR_URL_HOST_FORBIDDEN",
+  );
+
+  // 2. extractTextFromHidden / extractReasoningText skips layout whitespace, preserves inline space, strips BUTTON, separates TD cells
+  const domScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { extractTextFromHidden, extractReasoningText } = new Function(
+    "host",
+    `${domScope}\n;\nreturn { extractTextFromHidden, extractReasoningText };`,
+  )(host);
+
+  const listWithIndent = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "UL",
+        hasAttribute: () => false,
+        childNodes: [
+          { nodeType: 3, nodeValue: "\n  " },
+          {
+            nodeType: 1,
+            tagName: "LI",
+            hasAttribute: () => false,
+            childNodes: [
+              { nodeType: 1, tagName: "P", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "Item one" }] },
+            ],
+          },
+          { nodeType: 3, nodeValue: "\n  " },
+          {
+            nodeType: 1,
+            tagName: "LI",
+            hasAttribute: () => false,
+            childNodes: [
+              { nodeType: 1, tagName: "P", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "Item two" }] },
+            ],
+          },
+          { nodeType: 3, nodeValue: "\n" },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(listWithIndent), "Item one\n\nItem two");
+
+  const inlineCodeDiv = {
+    tagName: "DIV",
+    hasAttribute: () => false,
+    childNodes: [
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "foo" }] },
+      { nodeType: 3, nodeValue: " " },
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "bar" }] },
+    ],
+  };
+  assert.equal(extractTextFromHidden(inlineCodeDiv), "foo bar");
+
+  const preWithCopyAndTable = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "DIV",
+        hasAttribute: () => false,
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "PRE",
+            hasAttribute: () => false,
+            childNodes: [
+              { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "const x = 1;\n  const y = 2;" }] },
+              { nodeType: 1, tagName: "BUTTON", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "Copy" }] },
+            ],
+          },
+          {
+            nodeType: 1,
+            tagName: "TABLE",
+            hasAttribute: () => false,
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "TR",
+                hasAttribute: () => false,
+                childNodes: [
+                  { nodeType: 1, tagName: "TD", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "A" }] },
+                  { nodeType: 1, tagName: "TD", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "B" }] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(preWithCopyAndTable), "const x = 1;\n  const y = 2;\n\nA B");
+
+  // 3. Parallel early flush isolates short incomplete tail from prior completed paragraph and handles trailing whitespace
+  const paraCalls = [];
+  const paraClient = {
+    async translate(text) {
+      paraCalls.push(text);
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const parallelSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  const completedPara = "First completed paragraph has enough words to comfortably exceed sixty characters.";
+  const sParallel = utils.createStreamSession(paraClient);
+  const earlyRes = await sParallel.step(`${completedPara}\n\nShort tail`, parallelSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  assert.equal(earlyRes.translatedText, `[KO:${completedPara}]\n\n[KO:Short tail]`);
+  const resumedRes = await sParallel.step(
+    `${completedPara}\n\nShort tail now completed cleanly.`,
+    parallelSettings,
+    { flush: true, concurrency: 2 },
+  );
+  assert.equal(
+    resumedRes.translatedText,
+    `[KO:${completedPara}]\n\n[KO:Short tail now completed cleanly.]`,
+  );
+  assert.equal(
+    paraCalls.filter((c) => c === completedPara).length,
+    1,
+    "Completed paragraph must NOT be rolled back or re-translated when short trailing fragment resumes",
+  );
+
+  const sWs = utils.createStreamSession(paraClient);
+  await sWs.step("Incomplete line without terminator\n\n   ", parallelSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  const wsResumed = await sWs.step(
+    "Incomplete line without terminator\n\n   Now finished cleanly.",
+    parallelSettings,
+    { flush: true, concurrency: 2 },
+  );
+  assert.equal(
+    wsResumed.translatedText,
+    "[KO:Incomplete line without terminator\n\n   Now finished cleanly.]",
+  );
+
+  // 4. executeBubbleStreamStep rejects stale in-flight completion when restarted (streamRunGen bumped) and preserves newer loading state
+  const uiScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js", "web/result-ui.js"].map(
+        (rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { executeBubbleStreamStep } = new Function(
+    "host",
+    `${uiScope}\n;\nreturn { executeBubbleStreamStep };`,
+  )(host);
+
+  const staleState = {
+    streamSession: {
+      async step() {
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          translatedText: "[OLD:ja]",
+          pendingTail: "",
+          committedSource: "Old source.",
+          sourceText: "Old source.",
+          hasCommitted: true,
+          completed: true,
+          usedEngine: "openai-compatible",
+          usedFallback: false,
+        };
+      },
+    },
+    streamRunGen: 1,
+    streamInflight: false,
+    streamNeedsFollowup: false,
+    streamNeedsFlush: false,
+    streamActive: true,
+    loading: false,
+    error: null,
+    showingTranslation: false,
+    sourceHash: "",
+    translatedText: "",
+    committedTranslatedText: "",
+    committedSourceText: "",
+  };
+
+  let stopped = false;
+  const pStale = executeBubbleStreamStep({
+    state: staleState,
+    sourceText: "Old source.",
+    settings: parallelSettings,
+    flush: true,
+    translationClient: paraClient,
+    isAlive: () => true,
+    isUserStopped: () => stopped,
+    getLatestSettings: () => parallelSettings,
+    syncRender: () => {},
+    onFlushDone: () => {},
+    onStopStream: () => {},
+    onRescheduleFlush: () => {},
+    onRescheduleFollowup: () => {},
+    recordSnapshots: false,
+    setPendingTail: () => {},
+  });
+
+  // Simulate user stopping and immediately starting another request (e.g. Retry setting loading=true & streamRunGen++)
+  stopped = true;
+  staleState.streamRunGen += 1;
+  stopped = false;
+  staleState.loading = true;
+  await pStale;
+
+  assert.equal(staleState.translatedText, "", "Stale in-flight result after stop+restart must be discarded");
+  assert.equal(staleState.loading, true, "Stale run finally must not clear newer active loading flag");
+});
+
+test("DeepSeek audit fixes: loading recovery, closed fence retention, parallel flush safety, DOM table whitespace, and SSRF/deadline guards", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+
+  // 1a. executeBubbleStreamStep releases owned loading even when onStopStream bumps streamRunGen on error
+  const uiScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js", "web/result-ui.js"].map(
+        (rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { executeBubbleStreamStep } = new Function(
+    "host",
+    `${uiScope}\n;\nreturn { executeBubbleStreamStep };`,
+  )(host);
+
+  const errSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  const errState = {
+    streamSession: {
+      async step() {
+        throw new Error("Simulated stream flush error");
+      },
+    },
+    streamRunGen: 3,
+    streamInflight: false,
+    streamNeedsFollowup: false,
+    streamNeedsFlush: false,
+    streamActive: true,
+    loading: false,
+    loadingOwner: null,
+    streamLoadingOwner: null,
+    error: null,
+    showingTranslation: false,
+    sourceHash: "",
+    translatedText: "",
+    committedTranslatedText: "",
+    committedSourceText: "",
+  };
+
+  await executeBubbleStreamStep({
+    state: errState,
+    sourceText: "Flush source.",
+    settings: errSettings,
+    flush: true,
+    translationClient: { primeCache() {} },
+    isAlive: () => true,
+    isUserStopped: () => false,
+    getLatestSettings: () => errSettings,
+    syncRender: () => {},
+    onFlushDone: () => {},
+    onStopStream: () => {
+      errState.streamRunGen += 1;
+      errState.streamActive = false;
+    },
+    onRescheduleFlush: () => {},
+    onRescheduleFollowup: () => {},
+    recordSnapshots: false,
+    setPendingTail: () => {},
+  });
+
+  assert.equal(errState.streamRunGen, 4);
+  assert.equal(errState.loading, false, "Owned loading must be cleared even when own catch path bumps streamRunGen");
+  assert.ok(errState.error, "Error message should be populated on flush failure");
+
+  // 1b. Collapsed header stream expand (flush=false) clears loading after expand so subsequent ticks/flush succeed
+  const combinedWeb = (
+    await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))
+  ).join("\n;\n");
+
+  const webHost = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      if (name === "detectLocalServerSlots") {
+        return { slots: null, source: "unsupported", reason: "ollama-no-slot-api" };
+      }
+      if (name === "translate") {
+        return { translatedText: `[KO:${payload.text}]`, usedEngine: "openai-compatible", cached: false };
+      }
+      throw new Error(`Unexpected RPC ${name}`);
+    },
+  });
+  await webHost.host.storage.set("settings", {
+    uiLang: "ko",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+    streamTranslate: true,
+    autoTranslate: false,
+  });
+
+  const makeMockEl = (tag) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attributes: new Map(),
+      children: [],
+      childNodes: [],
+      listeners: {},
+      className: "",
+      hidden: false,
+      textContent: "",
+      title: "",
+      parentElement: null,
+      isConnected: true,
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      },
+      hasAttribute(k) {
+        return this.attributes.has(k);
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      },
+      removeAttribute(k) {
+        this.attributes.delete(k);
+      },
+      addEventListener(type, fn) {
+        if (!this.listeners[type]) this.listeners[type] = [];
+        this.listeners[type].push(fn);
+      },
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        this.childNodes.push(child);
+        return child;
+      },
+      insertAdjacentElement(pos, child) {
+        if (pos === "afterend" && this.parentElement) {
+          child.parentElement = this.parentElement;
+          this.parentElement.children.push(child);
+          this.parentElement.childNodes.push(child);
+        }
+        return child;
+      },
+      querySelector(sel) {
+        const matchesSimple = (node, s) => {
+          if (!node || node.nodeType !== 1) return false;
+          if (s.startsWith(".")) {
+            return String(node.className || "").split(/\s+/).includes(s.slice(1));
+          }
+          const m = s.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+          if (m) {
+            return m[2] !== undefined
+              ? node.getAttribute?.(m[1]) === m[2]
+              : Boolean(node.hasAttribute?.(m[1]));
+          }
+          return false;
+        };
+        if (sel.startsWith(":scope > ")) {
+          const inner = sel.slice(":scope > ".length);
+          return this.children.find((c) => matchesSimple(c, inner)) || null;
+        }
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (matchesSimple(ch, sel)) return ch;
+            const nested = ch.querySelector?.(sel);
+            if (nested) return nested;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (sel === '[data-t3x-tt="result"]' && ch.getAttribute?.("data-t3x-tt") === "result") {
+              out.push(ch);
+            } else if (sel === "[data-t3x-tt-mode]" && ch.hasAttribute?.("data-t3x-tt-mode")) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      remove() {},
+    };
+    return el;
+  };
+
+  const p1El = makeMockEl("P");
+  p1El.childNodes = [{ nodeType: 3, nodeValue: "First completed paragraph while streaming." }];
+  const p2El = makeMockEl("P");
+  p2El.childNodes = [{ nodeType: 3, nodeValue: "Final sentence after thinking ends." }];
+  const detailsWrap = makeMockEl("DIV");
+  const collapsedHeader = makeMockEl("DIV");
+  collapsedHeader.setAttribute("aria-expanded", "false");
+  collapsedHeader.setAttribute("aria-label", "Thinking");
+  collapsedHeader.nextElementSibling = detailsWrap;
+  collapsedHeader.click = () => {
+    collapsedHeader.setAttribute("aria-expanded", "true");
+    detailsWrap.appendChild(p1El);
+  };
+  const collapsedRow = makeMockEl("DIV");
+  collapsedRow.matches = (sel) => sel === 'div[data-v2-item-type="reasoning"]';
+  collapsedRow.appendChild(collapsedHeader);
+  collapsedRow.appendChild(detailsWrap);
+  collapsedRow.getBoundingClientRect = () => ({ width: 200, height: 40, top: 20, bottom: 60 });
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMo = globalThis.MutationObserver;
+  const prevFetch2 = globalThis.fetch;
+  let webObserverCb = null;
+  globalThis.fetch = async () => {
+    throw new TypeError("CORS");
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      if (!webObserverCb) webObserverCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { lang: "ko" },
+    body: { tagName: "BODY" },
+    createElement: makeMockEl,
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [collapsedRow];
+      return [];
+    },
+  };
+
+  let cleanupCollapsedWeb = null;
+  try {
+    cleanupCollapsedWeb = new Function("host", combinedWeb)(webHost.host);
+    const btn = collapsedHeader.querySelector(':scope > [data-t3x-tt="btn"]');
+    assert.ok(btn, "Translate button must attach to collapsed thinking row");
+
+    const clickHandlers = btn.listeners.click || [];
+    for (const h of clickHandlers) {
+      await h({ preventDefault() {}, stopPropagation() {} });
+    }
+    assert.notEqual(
+      btn.getAttribute("data-state"),
+      "loading",
+      "Button must not stay stuck in loading after collapsed-header stream step",
+    );
+
+    // Finish thinking and trigger MutationObserver -> flush tick must not be blocked by loading
+    collapsedHeader.setAttribute("aria-label", "Thought");
+    detailsWrap.appendChild(p2El);
+    webObserverCb?.([{ type: "childList", target: detailsWrap, addedNodes: [collapsedRow] }]);
+    await new Promise((r) => setTimeout(r, 300));
+
+    const resultBox = detailsWrap.querySelector(':scope > [data-t3x-tt="result"]');
+    const resultBody = resultBox?.querySelector?.(".t3x-tt-body");
+    assert.ok(
+      resultBody?.textContent?.includes("[KO:Final sentence after thinking ends.]"),
+      `Expected final flush translation after collapsed-header stream, got: ${resultBody?.textContent}`,
+    );
+  } finally {
+    cleanupCollapsedWeb?.();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMo;
+    globalThis.fetch = prevFetch2;
+  }
+
+  // 2. isIncompleteFlushUnit handles closed code fences, markdown closing markers, quotes, and inline code
+  assert.equal(utils.isIncompleteFlushUnit("```js\nconst a = 1;\n```"), false);
+  assert.equal(utils.isIncompleteFlushUnit("**Important summary.**"), false);
+  assert.equal(utils.isIncompleteFlushUnit('Check options ("e.g.")'), true);
+  assert.equal(utils.isIncompleteFlushUnit("Next inspect `streamRunGen`"), true);
+
+  const fenceCalls = [];
+  const fenceClient = {
+    async translate(text) {
+      fenceCalls.push(text);
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const sClosedFence = utils.createStreamSession(fenceClient);
+  const closedBlock = "```js\nconst ready = true;\n```";
+  await sClosedFence.step(closedBlock, errSettings, { flush: true, concurrency: 2 });
+  const afterClosedResume = await sClosedFence.step(
+    `${closedBlock}\n\nNext completed sentence.`,
+    errSettings,
+    { flush: true, concurrency: 2 },
+  );
+  assert.equal(fenceCalls.filter((c) => c === closedBlock).length, 1, "Closed code fence flush must not be rolled back");
+  assert.equal(afterClosedResume.translatedText, `[KO:${closedBlock}]\n\n[KO:Next completed sentence.]`);
+
+  // 2b. Serial path (concurrency=1) isolates closed fence from trailing incomplete sentence on flush
+  fenceCalls.length = 0;
+  const sSerialFence = utils.createStreamSession(fenceClient);
+  await sSerialFence.step(`${closedBlock}\n\nNow explain`, errSettings, { flush: true, concurrency: 1 });
+  const serialResumed = await sSerialFence.step(
+    `${closedBlock}\n\nNow explain the cache logic.`,
+    errSettings,
+    { flush: true, concurrency: 1 },
+  );
+  assert.equal(fenceCalls.filter((c) => c === closedBlock).length, 1, "Serial flush must not re-translate closed fence");
+  assert.equal(serialResumed.translatedText, `[KO:${closedBlock}]\n\n[KO:Now explain the cache logic.]`);
+
+  // 2c. Short (<16 chars) closed fence + single newline + incomplete tail preserves fence in serial & parallel modes
+  const shortFence = "```\nx\n```";
+  for (const conc of [1, 2]) {
+    fenceCalls.length = 0;
+    const sShortFence = utils.createStreamSession(fenceClient);
+    await sShortFence.step(`${shortFence}\nNow explain`, errSettings, { flush: true, concurrency: conc });
+    const shortResumed = await sShortFence.step(
+      `${shortFence}\nNow explain cleanly.`,
+      errSettings,
+      { flush: true, concurrency: conc },
+    );
+    assert.equal(
+      fenceCalls.filter((c) => c === shortFence).length,
+      1,
+      `Short closed fence (<16 chars) with single newline must not re-translate (concurrency=${conc})`,
+    );
+    assert.equal(shortResumed.translatedText, `[KO:${shortFence}]\n[KO:Now explain cleanly.]`);
+  }
+
+  // 2d. Trailing LF/CRLF after incomplete final line preserves preceding closed fence on flush + resume
+  for (const [fenceSample, nl] of [
+    [shortFence, "\n"],
+    [closedBlock, "\r\n"],
+  ]) {
+    for (const conc of [1, 2]) {
+      fenceCalls.length = 0;
+      const sTrailingNl = utils.createStreamSession(fenceClient);
+      await sTrailingNl.step(`${fenceSample}${nl}Now explain${nl}`, errSettings, {
+        flush: true,
+        concurrency: conc,
+      });
+      const resumedNl = await sTrailingNl.step(
+        `${fenceSample}${nl}Now explain${nl}cleanly.`,
+        errSettings,
+        { flush: true, concurrency: conc },
+      );
+      assert.equal(
+        fenceCalls.filter((c) => c === fenceSample).length,
+        1,
+        `Closed fence before trailing-newline incomplete line must not re-translate (concurrency=${conc})`,
+      );
+      assert.equal(
+        resumedNl.translatedText,
+        `[KO:${fenceSample}]${nl}[KO:Now explain${nl}cleanly.]`,
+      );
+    }
+  }
+
+  // 3. Long unpunctuated parallel flush rolls back as a single incomplete unit & blocks pushInput while flush runs
+  const longIncomplete =
+    "This long unpunctuated streaming thought keeps adding technical details across clauses without any terminal period " +
+    "while inspecting parallel worker orchestration and token caching limits across five hundred characters so that it exceeds " +
+    "the parallel target chunk length before any sentence terminator appears at the very end of this sentence";
+  const longFinal = `${longIncomplete} and finishes cleanly here.`;
+  const sLongIncomplete = utils.createStreamSession(fenceClient);
+  await sLongIncomplete.step(longIncomplete, errSettings, { flush: true, concurrency: 2 });
+  const longResumed = await sLongIncomplete.step(longFinal, errSettings, { flush: true, concurrency: 2 });
+  assert.equal(longResumed.translatedText, `[KO:${longFinal}]`);
+
+  let releaseFlushWorker;
+  const slowFlushClient = {
+    async translate(text) {
+      await new Promise((resolve) => {
+        releaseFlushWorker = resolve;
+      });
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache() {},
+  };
+  const sFlushGuard = utils.createStreamSession(slowFlushClient);
+  const pFlushInflight = sFlushGuard.step("Pending flush fragment", errSettings, { flush: true, concurrency: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sFlushGuard.canAcceptParallel(errSettings), false, "canAcceptParallel must be false while flush is inflight");
+  assert.equal(
+    sFlushGuard.pushInput("Pending flush fragment extended.", errSettings, { flush: false }),
+    false,
+    "pushInput must be rejected while flush is inflight",
+  );
+  releaseFlushWorker?.();
+  await pFlushInflight;
+
+  // 4. DOM extraction cleans TD/TH/LI layout whitespace while keeping single space and inline newline spacing
+  const domScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js", "web/dom.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { extractTextFromHidden, extractReasoningText } = new Function(
+    "host",
+    `${domScope}\n;\nreturn { extractTextFromHidden, extractReasoningText };`,
+  )(host);
+
+  const formattedTable = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "TABLE",
+        hasAttribute: () => false,
+        childNodes: [
+          {
+            nodeType: 1,
+            tagName: "TR",
+            hasAttribute: () => false,
+            childNodes: [
+              {
+                nodeType: 1,
+                tagName: "TD",
+                hasAttribute: () => false,
+                childNodes: [{ nodeType: 3, nodeValue: "\n  A\n" }],
+              },
+              { nodeType: 3, nodeValue: "\n    " },
+              {
+                nodeType: 1,
+                tagName: "TD",
+                hasAttribute: () => false,
+                childNodes: [
+                  { nodeType: 1, tagName: "SPAN", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "B" }] },
+                  { nodeType: 3, nodeValue: "\n  " },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(formattedTable), "A B");
+
+  const formattedList = {
+    children: [
+      {
+        nodeType: 1,
+        tagName: "UL",
+        hasAttribute: () => false,
+        childNodes: [
+          { nodeType: 1, tagName: "LI", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "\n  Item 1\n" }] },
+          { nodeType: 1, tagName: "LI", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "\n  Item 2\n" }] },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractReasoningText(formattedList), "Item 1\nItem 2");
+
+  const inlineNewlineDiv = {
+    tagName: "DIV",
+    hasAttribute: () => false,
+    childNodes: [
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "foo" }] },
+      { nodeType: 3, nodeValue: "\n  " },
+      { nodeType: 1, tagName: "CODE", hasAttribute: () => false, childNodes: [{ nodeType: 3, nodeValue: "bar" }] },
+    ],
+  };
+  assert.equal(extractTextFromHidden(inlineNewlineDiv), "foo bar");
+
+  // 5. SSRF zone-ID / IPv4-translated / NAT64 blocks + strict 45s deadline enforcement
+  assert.equal(utils.isBlockedAddressHost("[::ffff:169.254.169.254%25eth0]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::%25lo]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::ffff:0:169.254.169.254]"), true);
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b::169.254.169.254]"), true);
+  assert.equal(utils.isBlockedAddressHost("[::ffff:127.0.0.1]"), false);
+
+  const origDateNow = Date.now;
+  let clockCall = 0;
+  let fetchCalls = 0;
+  Date.now = () => {
+    clockCall += 1;
+    // Call 1 sets deadlineAt (= 1_000 + 45_000); Call 2 checks remainingMs for first request (20_000 left);
+    // Call 3 checks remainingMs for fallback retry after 400 -> expired (-5_000)
+    if (clockCall === 1) return 1_000;
+    if (clockCall === 2) return 26_000;
+    return 51_000;
+  };
+  try {
+    await assert.rejects(
+      () =>
+        PROVIDERS["openai-compatible"](
+          {
+            text: "Hello",
+            targetLang: "ko",
+            endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+            model: "qwen2.5:7b",
+          },
+          async () => {
+            fetchCalls += 1;
+            return {
+              ok: false,
+              status: 400,
+              body: null,
+              text: async () => "Bad Request",
+            };
+          },
+        ),
+      (err) => err?.name === "TimeoutError",
+    );
+    assert.equal(fetchCalls, 1, "Fallback retry must not fire once 45s deadline has elapsed");
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
+test("final branch audit fixes: serial sessionGen reset guard, stream expand stop/restart race, SSRF/deadline/cancel/locale edges", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // 1. [Medium-1] Serial createStreamSession.step checks sessionGen after await so reset() discards stale chunks
+  let releaseFirstSerial;
+  const serialCalls = [];
+  const serialPrimeCalls = [];
+  const serialClient = {
+    async translate(text) {
+      serialCalls.push(text);
+      if (text === "First sentence.") {
+        return await new Promise((resolve) => {
+          releaseFirstSerial = resolve;
+        });
+      }
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 1 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 1 }),
+    primeCache(input, _s, res) {
+      serialPrimeCalls.push({ input, translatedText: res.translatedText });
+    },
+  };
+  const serialSettings = {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+  };
+  const sSerial = utils.createStreamSession(serialClient);
+  const pOldSerial = sSerial.step("First sentence.\n\nTrailing tail", serialSettings, {
+    flush: true,
+    concurrency: 1,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  sSerial.reset();
+  const resNewSerial = await sSerial.step("Brand new.", serialSettings, {
+    flush: true,
+    concurrency: 1,
+  });
+  assert.equal(resNewSerial.translatedText, "[KO:Brand new.]");
+  releaseFirstSerial?.({ translatedText: "[STALE]", usedEngine: "openai-compatible", usedFallback: false });
+  const resOldSerial = await pOldSerial;
+  assert.equal(resOldSerial.translatedText, "");
+  assert.equal(serialCalls.includes("Trailing tail"), false, "Reset must abort remaining serial units");
+  assert.equal(serialPrimeCalls.length, 1);
+  assert.equal(serialPrimeCalls[0].input, "Brand new.");
+
+  // 2. [Medium-2] Stopping and restarting while collapsed header awaits waitForBubbleContent ignores stale waiter
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combinedWeb = (
+    await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))
+  ).join("\n;\n");
+
+  const rpcPayloads = [];
+  const raceHost = createMockHost({
+    serverCallImpl: async (name, payload) => {
+      if (name === "detectLocalServerSlots") {
+        return { slots: null, source: "unsupported", reason: "ollama-no-slot-api" };
+      }
+      if (name === "translate") {
+        rpcPayloads.push(payload.text);
+        return { translatedText: `[KO:${payload.text}]`, usedEngine: "openai-compatible", cached: false };
+      }
+      throw new Error(`Unexpected RPC ${name}`);
+    },
+  });
+  await raceHost.host.storage.set("settings", {
+    uiLang: "ko",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "plamo-3-translate-0.8b",
+    streamTranslate: true,
+    autoTranslate: false,
+  });
+
+  const makeMockEl = (tag) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attributes: new Map(),
+    children: [],
+    childNodes: [],
+    listeners: {},
+    className: "",
+    hidden: false,
+    textContent: "",
+    title: "",
+    parentElement: null,
+    isConnected: true,
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    },
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    },
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    },
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    },
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    },
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      this.childNodes.push(child);
+      return child;
+    },
+    insertAdjacentElement() {},
+    querySelector(sel) {
+      const matchesSimple = (node, s) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (s.startsWith(".")) {
+          return String(node.className || "").split(/\s+/).includes(s.slice(1));
+        }
+        const m = s.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+        if (m) {
+          return m[2] !== undefined
+            ? node.getAttribute?.(m[1]) === m[2]
+            : Boolean(node.hasAttribute?.(m[1]));
+        }
+        return false;
+      };
+      if (sel.startsWith(":scope > ")) {
+        const inner = sel.slice(":scope > ".length);
+        return this.children.find((c) => matchesSimple(c, inner)) || null;
+      }
+      for (const ch of this.children) {
+        if (matchesSimple(ch, sel)) return ch;
+        const nested = ch.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    remove() {},
+  });
+
+  const delayedP = makeMockEl("P");
+  delayedP.childNodes = [{ nodeType: 3, nodeValue: "Delayed expanded thought." }];
+  const raceDetails = makeMockEl("DIV");
+  const raceHeader = makeMockEl("DIV");
+  raceHeader.setAttribute("aria-expanded", "false");
+  raceHeader.setAttribute("aria-label", "Thinking");
+  raceHeader.nextElementSibling = raceDetails;
+  let headerClickCount = 0;
+  raceHeader.click = () => {
+    headerClickCount += 1;
+    if (headerClickCount === 1) {
+      setTimeout(() => {
+        raceHeader.setAttribute("aria-expanded", "true");
+        raceDetails.appendChild(delayedP);
+      }, 45);
+    }
+  };
+  const raceRow = makeMockEl("DIV");
+  raceRow.matches = (sel) => sel === 'div[data-v2-item-type="reasoning"]';
+  raceRow.appendChild(raceHeader);
+  raceRow.appendChild(raceDetails);
+  raceRow.getBoundingClientRect = () => ({ width: 200, height: 40, top: 20, bottom: 60 });
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMo = globalThis.MutationObserver;
+  const prevFetch = globalThis.fetch;
+  let webObserverCb = null;
+  globalThis.fetch = async () => {
+    throw new TypeError("CORS");
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      if (!webObserverCb) webObserverCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { lang: "ko" },
+    body: { tagName: "BODY" },
+    createElement: makeMockEl,
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [raceRow];
+      return [];
+    },
+  };
+
+  let cleanupRaceWeb = null;
+  try {
+    cleanupRaceWeb = new Function("host", combinedWeb)(raceHost.host);
+    const btn = raceHeader.querySelector(':scope > [data-t3x-tt="btn"]');
+    const fireClick = () => {
+      for (const h of btn.listeners.click || []) {
+        void h({ preventDefault() {}, stopPropagation() {} });
+      }
+    };
+    fireClick(); // Start expand + waitForBubbleContent (gen=0)
+    await new Promise((r) => setTimeout(r, 10));
+    fireClick(); // Stop stream while waiting (gen=1)
+    await new Promise((r) => setTimeout(r, 10));
+    fireClick(); // Restart stream immediately while still waiting (gen=1)
+
+    await new Promise((r) => setTimeout(r, 140));
+    raceHeader.setAttribute("aria-label", "Thought");
+    webObserverCb?.([{ type: "childList", target: raceDetails, addedNodes: [raceRow] }]);
+    await new Promise((r) => setTimeout(r, 250));
+
+    assert.equal(rpcPayloads.length, 1, `Expected stale expand waiter to be ignored so text translates once, got ${rpcPayloads.length}`);
+    assert.equal(rpcPayloads[0], "Delayed expanded thought.");
+  } finally {
+    cleanupRaceWeb?.();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMo;
+    globalThis.fetch = prevFetch;
+  }
+
+  // 3. [Low-1] Extended SSRF IPv6 / 0.0.0.0/8 / AWS IMDS / multi-% zone-ID checks
+  for (const blocked of [
+    "0.1.2.3",
+    "[::169.254.169.254]",
+    "[::a9fe:a9fe]",
+    "[64:ff9b:1::169.254.169.254]",
+    "[64:ff9b::]",
+    "[fd00:ec2::254]",
+    "[::ffff:169.254.169.254%25eth0%1]",
+  ]) {
+    assert.equal(utils.isBlockedAddressHost(blocked), true, `Expected ${blocked} to be blocked`);
+  }
+  assert.equal(utils.isBlockedAddressHost("[fd00::1]"), false);
+  assert.equal(utils.isBlockedAddressHost("[::1]"), false);
+
+  // 4. [Low-2] Direct OpenAI-compatible shares single deadline across thinking-suppress fallback
+  const origDateNow2 = Date.now;
+  let directClock = 0;
+  let directFetchCount = 0;
+  Date.now = () => {
+    directClock += 1;
+    if (directClock === 1) return 1_000; // deadlineAt = 2_000
+    if (directClock === 2) return 1_500; // first sendPost has 500ms
+    return 2_500; // retry expired
+  };
+  try {
+    await assert.rejects(
+      () =>
+        utils.translateWithOpenAiDirect(
+          "Hello",
+          {
+            endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+            model: "qwen2.5:7b",
+            targetLang: "ko",
+          },
+          {
+            fetchImpl: async () => {
+              directFetchCount += 1;
+              return { ok: false, status: 400, headers: new Map(), json: async () => ({}) };
+            },
+            timeoutMs: 1_000,
+          },
+        ),
+      (err) => err?.code === "ERR_TIMEOUT",
+    );
+    assert.equal(directFetchCount, 1);
+  } finally {
+    Date.now = origDateNow2;
+  }
+
+  // 5. [Low-3] TimeoutError DOMException localizes cleanly in Korean UI
+  const labelsScope = (
+    await Promise.all(
+      ["core.js", "bergamot.js", "translators.js", "web/labels.js"].map((rel) =>
+        fs.readFile(path.join(ROOT_DIR, rel), "utf8"),
+      ),
+    )
+  ).join("\n;\n");
+  const { formatTranslationError } = new Function(
+    "host",
+    `${labelsScope}\n;\nreturn { formatTranslationError };`,
+  )(host);
+  const koTimeoutMsg = formatTranslationError(
+    new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    { uiLang: "ko" },
+  );
+  assert.match(koTimeoutMsg, /번역 요청 시간이 초과되었습니다\./);
+
+  // 6. [Low-4/5] Aborted signal skips Ollama RPC fallback; invalid LM Studio jobId rejected
+  let ollamaRpcCalls = 0;
+  const abortController = new AbortController();
+  abortController.abort();
+  const rpcAbortHost = createMockHost({
+    serverCallImpl: async () => {
+      ollamaRpcCalls += 1;
+      return { ok: true };
+    },
+  });
+  await assert.rejects(
+    () =>
+      utils.pullRecommendedOllamaModel(rpcAbortHost.host, "plamo-3-translate-0.8b-q4", {
+        fetchImpl: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+        signal: abortController.signal,
+      }),
+    (err) => err?.code === "ERR_OLLAMA_ABORTED",
+  );
+  assert.equal(ollamaRpcCalls, 0);
+
+  for (const badJobId of ["../evil", "bad/id", "a..b"]) {
+    await assert.rejects(
+      () =>
+        utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q4", {
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({ status: "downloading", job_id: badJobId }),
+          }),
+        }),
+      (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
+    );
+  }
+
+  // 7. [Medium-1 parallel] Parallel createStreamSession.step checks sessionGen after reset()
+  let releaseFirstParallel;
+  const parFirstText =
+    "Parallel first paragraph exceeds sixty characters cleanly so split runs independently.";
+  const parSecondText =
+    "Parallel second paragraph also exceeds sixty characters cleanly for two lanes.";
+  const parallelPrimeCalls = [];
+  const parallelRaceClient = {
+    async translate(text) {
+      if (text === parFirstText) {
+        return await new Promise((resolve) => {
+          releaseFirstParallel = resolve;
+        });
+      }
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache(input, _s, res) {
+      parallelPrimeCalls.push({ input, translatedText: res.translatedText });
+    },
+  };
+  const sParRace = utils.createStreamSession(parallelRaceClient);
+  const pOldPar = sParRace.step(`${parFirstText}\n\n${parSecondText}`, serialSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  sParRace.reset();
+  const resNewPar = await sParRace.step("Fresh parallel.", serialSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  assert.equal(resNewPar.translatedText, "[KO:Fresh parallel.]");
+  releaseFirstParallel?.({ translatedText: "[STALE_PAR]", usedEngine: "openai-compatible", usedFallback: false });
+  const resOldPar = await pOldPar;
+  assert.equal(resOldPar.translatedText, "");
+  assert.equal(resOldPar.hasCommitted, false);
+  assert.equal(parallelPrimeCalls.length, 1);
+  assert.equal(parallelPrimeCalls[0].input, "Fresh parallel.");
+
+  // 8. [Low-6] Single-hextet NAT64 0.0.0.0/16 compressed forms are blocked
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b::1]"), true);
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b:1::1]"), true);
 });

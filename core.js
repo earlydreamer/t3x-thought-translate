@@ -27,11 +27,34 @@ function isBlockedAddressHost(hostname) {
   const h = String(hostname || "")
     .trim()
     .toLowerCase()
-    .replace(/^\[|\]$/g, "");
+    .replace(/^\[|\]$/g, "")
+    .replace(/%.*$/, "");
   if (!h) return true;
-  if (h === "0.0.0.0" || h === "::") return true;
+  if (
+    h === "::" ||
+    h === "fd00:ec2::254" ||
+    /^0(?:\.\d{1,3}){3}$/.test(h) ||
+    /^64:ff9b(?::1)?::(?:[0-9a-f]{1,4})?$/.test(h)
+  ) {
+    return true;
+  }
   if (/^169\.254\./.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  const v4DottedMatch = h.match(
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b(?::1)?::|::)(\d{1,3}(?:\.\d{1,3}){3})$/,
+  );
+  if (v4DottedMatch) {
+    return isBlockedAddressHost(v4DottedMatch[1]);
+  }
+  const v4HexMatch = h.match(
+    /^(?:::ffff:(?:0:)?|(?:0+:){5}ffff:|(?:0+:){4}ffff:0:|64:ff9b(?::1)?::|::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+  );
+  if (v4HexMatch) {
+    const hi = parseInt(v4HexMatch[1], 16);
+    const lo = parseInt(v4HexMatch[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedAddressHost(ipv4);
+  }
   return false;
 }
 
@@ -60,6 +83,41 @@ function assertHttpUrl(rawUrl, label = "endpointUrl") {
     );
   }
   return parsed.toString();
+}
+
+const MIN_LOCAL_LLM_CONCURRENCY = 1;
+const MAX_LOCAL_LLM_CONCURRENCY = 16;
+const DEFAULT_LOCAL_LLM_CONCURRENCY = 2;
+
+function clampLocalLlmConcurrency(
+  value,
+  fallback = DEFAULT_LOCAL_LLM_CONCURRENCY,
+) {
+  const num =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  const truncated = Math.trunc(num);
+  if (truncated < MIN_LOCAL_LLM_CONCURRENCY) return MIN_LOCAL_LLM_CONCURRENCY;
+  if (truncated > MAX_LOCAL_LLM_CONCURRENCY) return MAX_LOCAL_LLM_CONCURRENCY;
+  return truncated;
+}
+
+function parsePositiveSlotCount(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return clampLocalLlmConcurrency(value, 1);
+  }
+  return null;
+}
+
+function resolveServerOriginUrl(rawUrl) {
+  const normalized = assertHttpUrl(rawUrl, "endpointUrl");
+  return new URL(normalized).origin;
 }
 
 function resolveOpenAiChatUrl(rawUrl, label = "endpointUrl") {
@@ -124,18 +182,81 @@ function extractOpenAiDeltaText(chunk) {
   return "";
 }
 
-function parseProbeModels(probe, data) {
-  if (probe.kind === "ollama") {
+function parseProbeModelEntries(probe, data) {
+  const kind = probe?.kind || "openai";
+  if (kind === "ollama") {
     const list = Array.isArray(data?.models) ? data.models : [];
     return list
-      .map((item) => (typeof item?.name === "string" ? item.name.trim() : ""))
-      .filter(Boolean);
+      .map((item) => ({
+        model: typeof item?.name === "string" ? item.name.trim() : "",
+        quantization: "",
+      }))
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v1") {
+    const list = Array.isArray(data?.models) ? data.models : [];
+    return list
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
+      .map((item) => {
+        const variantMatch =
+          typeof item?.selected_variant === "string"
+            ? item.selected_variant.trim().match(/@([a-z0-9_]+)/i)
+            : null;
+        const quantization = (
+          variantMatch?.[1] ||
+          (typeof item?.quantization?.name === "string"
+            ? item.quantization.name.trim()
+            : "")
+        ).trim();
+        const loadedInstances = Array.isArray(item?.loaded_instances)
+          ? item.loaded_instances.filter((inst) => inst && typeof inst === "object")
+          : [];
+        let firstValidParallel = null;
+        for (const inst of loadedInstances) {
+          const parallel = parsePositiveSlotCount(inst?.config?.parallel);
+          if (parallel !== null) {
+            firstValidParallel = parallel;
+            break;
+          }
+        }
+        return {
+          model: typeof item?.key === "string" ? item.key.trim() : "",
+          quantization,
+          ...(loadedInstances.length > 0 ? { loaded: true } : {}),
+          ...(firstValidParallel ? { parallelSlots: firstValidParallel } : {}),
+        };
+      })
+      .filter((entry) => Boolean(entry.model));
+  }
+  if (kind === "lmstudio-v0") {
+    const list = Array.isArray(data?.data) ? data.data : [];
+    return list
+      .filter((item) => !/^(?:embed|decision)/i.test(String(item?.type ?? "")))
+      .map((item) => ({
+        model: typeof item?.id === "string" ? item.id.trim() : "",
+        quantization:
+          typeof item?.quantization === "string"
+            ? item.quantization.trim()
+            : "",
+      }))
+      .filter((entry) => Boolean(entry.model));
   }
   const list = Array.isArray(data?.data) ? data.data : [];
   return list
-    .filter((item) => item?.meta?.llamaswap?.type !== "alias")
-    .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
-    .filter(Boolean);
+    .filter(
+      (item) =>
+        item?.meta?.llamaswap?.type !== "alias" &&
+        !/^(?:embed|decision)/i.test(String(item?.type ?? "")),
+    )
+    .map((item) => ({
+      model: typeof item?.id === "string" ? item.id.trim() : "",
+      quantization: "",
+    }))
+    .filter((entry) => Boolean(entry.model));
+}
+
+function parseProbeModels(probe, data) {
+  return parseProbeModelEntries(probe, data).map((entry) => entry.model);
 }
 
 function splitLongPiece(piece, maxChars) {
@@ -157,7 +278,7 @@ function splitLongPiece(piece, maxChars) {
     if (lastNewline >= Math.floor(maxChars * 0.4)) {
       splitAt = lastNewline;
     } else {
-      const sentenceMatches = [...slice.matchAll(/[.!?]\s+/g)];
+      const sentenceMatches = [...slice.matchAll(/[.!?]\s+|[。！？]\s*/g)];
       const lastSentence = sentenceMatches.at(-1);
       if (lastSentence && lastSentence.index >= Math.floor(maxChars * 0.4)) {
         splitAt = lastSentence.index + 1;
@@ -192,7 +313,7 @@ function splitTextSegments(text, maxChars = 1800) {
   if (!input) return [];
   if (input.length <= maxChars) return [{ chunk: input, sepAfter: "" }];
 
-  const parts = input.split(/(\n{2,})/);
+  const parts = input.split(/((?:\r?\n){2,})/);
   const tokens = [];
   for (let i = 0; i < parts.length; i += 2) {
     tokens.push({
@@ -203,14 +324,18 @@ function splitTextSegments(text, maxChars = 1800) {
 
   const out = [];
   let current = "";
+  let pendingSep = "";
+  let hasCurrent = false;
 
   for (const token of tokens) {
     if (!token.text && !token.sep) continue;
 
     if (token.text.length > maxChars) {
-      if (current) {
-        out.push({ chunk: current, sepAfter: "\n\n" });
+      if (hasCurrent) {
+        out.push({ chunk: current, sepAfter: pendingSep });
         current = "";
+        pendingSep = "";
+        hasCurrent = false;
       }
       const sub = splitLongPiece(token.text, maxChars);
       for (let j = 0; j < sub.length; j += 1) {
@@ -223,17 +348,25 @@ function splitTextSegments(text, maxChars = 1800) {
       continue;
     }
 
-    const candidate = current ? `${current}\n\n${token.text}` : token.text;
-    if (candidate.length > maxChars && current) {
-      out.push({ chunk: current, sepAfter: "\n\n" });
+    if (!hasCurrent) {
       current = token.text;
+      pendingSep = token.sep;
+      hasCurrent = true;
     } else {
-      current = candidate;
+      const candidate = current + pendingSep + token.text;
+      if (candidate.length > maxChars) {
+        out.push({ chunk: current, sepAfter: pendingSep });
+        current = token.text;
+        pendingSep = token.sep;
+      } else {
+        current = candidate;
+        pendingSep = token.sep;
+      }
     }
   }
 
-  if (current) {
-    out.push({ chunk: current, sepAfter: "" });
+  if (hasCurrent) {
+    out.push({ chunk: current, sepAfter: pendingSep });
   }
 
   return out;
@@ -562,4 +695,649 @@ function looksLikeTargetLang(text, targetLang) {
     return detectLatinDocumentLanguage(text) === baseLang;
   }
   return false;
+}
+
+const LOCAL_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
+const LOCAL_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions";
+const LOCAL_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234";
+const LOCAL_LM_STUDIO_CHAT_URL = "http://127.0.0.1:1234/v1/chat/completions";
+
+const PLAMO3_TARGET_LANGS = Object.freeze([
+  "ar", "bn", "de", "en", "es", "fa", "fr", "hi", "id", "it", "ja",
+  "ko", "mr", "pl", "ru", "ta", "te", "th", "ur", "vi", "zh-CN", "zh-TW",
+]);
+
+const LOCAL_LLM_TARGET_ENGLISH_NAMES = Object.freeze({
+  ko: "Korean",
+  en: "English",
+  ja: "Japanese",
+  "zh-CN": "Simplified Chinese",
+  "zh-TW": "Traditional Chinese",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  it: "Italian",
+  pt: "Portuguese",
+  ru: "Russian",
+  pl: "Polish",
+  uk: "Ukrainian",
+  tr: "Turkish",
+  vi: "Vietnamese",
+  th: "Thai",
+  id: "Indonesian",
+  ar: "Arabic",
+  fa: "Persian",
+  hi: "Hindi",
+  bn: "Bengali",
+  mr: "Marathi",
+  ta: "Tamil",
+  te: "Telugu",
+  ur: "Urdu",
+});
+
+// Allowlist of lightweight local translation models for one-click Ollama/LM Studio install
+// (로컬 Ollama·LM Studio 원클릭 내려받기용 경량 번역 모델 허용 목록).
+const RECOMMENDED_OLLAMA_MODELS = Object.freeze([
+  Object.freeze({
+    id: "plamo-3-translate-0.8b-q4",
+    ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q4_K_M)",
+    sizeBytes: 573_126_848,
+    recommended: true,
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_TARGET_LANGS,
+  }),
+  Object.freeze({
+    id: "plamo-3-translate-0.8b-q3",
+    ollamaModel: "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q3_K_M",
+    lmStudioModel: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF",
+    lmStudioQuantization: "Q3_K_M",
+    lmStudioCliModel: "pfnet/plamo-3-translate-0.8b-GGUF@Q3_K_M",
+    lmStudioKeyHints: Object.freeze(["plamo-3-translate-0.8b"]),
+    family: "plamo3",
+    name: "PLaMo 3 Translate 0.8B (Q3_K_M · Ultra-light)",
+    sizeBytes: 486_385_856,
+    recommended: false,
+    license: "PLaMo Community License",
+    licenseNoteKo: "개인·비상업 무료 (연매출 10억 엔 이하 상업 이용 시 사전 등록 무료)",
+    licenseNoteEn: "Free for personal/non-commercial use (free commercial use <= 1B JPY with registration)",
+    supportedTargets: PLAMO3_TARGET_LANGS,
+  }),
+  Object.freeze({
+    id: "hy-mt3-1.8b-q4",
+    ollamaModel: "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    lmStudioModel: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF",
+    lmStudioQuantization: "Q4_K_M",
+    lmStudioCliModel: "tencent/Hy-MT3-1.8B-GGUF@Q4_K_M",
+    lmStudioKeyHints: Object.freeze(["hy-mt3-1.8b"]),
+    family: "hymt3",
+    name: "Hy-MT3 1.8B (Q4_K_M · Apache-2.0)",
+    sizeBytes: 1_348_432_160,
+    recommended: false,
+    license: "Apache-2.0",
+    licenseNoteKo: "Apache-2.0 (상업적 이용 포함 자유)",
+    licenseNoteEn: "Apache-2.0 (permissive open-source license)",
+    supportedTargets: Object.freeze([...VALID_TARGET_LANGS]),
+  }),
+]);
+const RECOMMENDED_LOCAL_MODELS = RECOMMENDED_OLLAMA_MODELS;
+
+function matchesRecommendedLmStudioModel(spec, modelKey, quantization = "") {
+  if (!spec || !Array.isArray(spec.lmStudioKeyHints)) return false;
+  const key = typeof modelKey === "string" ? modelKey.trim().toLowerCase() : "";
+  if (!key) return false;
+  if (!spec.lmStudioKeyHints.some((hint) => key.includes(hint))) {
+    return false;
+  }
+  const suffixMatch = key.match(/@([a-z0-9_]+)/i);
+  const detectedQuant = String(quantization || suffixMatch?.[1] || "")
+    .trim()
+    .toLowerCase();
+  const expectedQuant = String(spec.lmStudioQuantization || "")
+    .trim()
+    .toLowerCase();
+  if (detectedQuant) {
+    return expectedQuant ? detectedQuant === expectedQuant : false;
+  }
+  const familyCount = RECOMMENDED_LOCAL_MODELS.filter(
+    (m) => m.family === spec.family,
+  ).length;
+  return Boolean(spec.recommended) || familyCount <= 1;
+}
+
+function getRecommendedOllamaModel(idOrModelName) {
+  const key = typeof idOrModelName === "string" ? idOrModelName.trim().toLowerCase() : "";
+  if (!key) return null;
+  return (
+    RECOMMENDED_OLLAMA_MODELS.find(
+      (m) => m.id.toLowerCase() === key || m.ollamaModel.toLowerCase() === key,
+    ) || null
+  );
+}
+
+function getDefaultRecommendedModelForTarget(targetLang) {
+  const key = typeof targetLang === "string" ? targetLang.trim() : "";
+  if (key) {
+    const matched = RECOMMENDED_LOCAL_MODELS.find(
+      (m) => Array.isArray(m.supportedTargets) && m.supportedTargets.includes(key),
+    );
+    if (matched) return matched;
+  }
+  return RECOMMENDED_LOCAL_MODELS[0];
+}
+
+function toPlamoLangCode(targetLang) {
+  const raw = String(targetLang || "").trim();
+  const lower = raw.toLowerCase();
+  if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "zh-hans";
+  if (lower === "zh-tw" || lower === "zh-hant" || lower === "zh-hk" || lower === "zh-mo") {
+    return "zh-hant";
+  }
+  return lower.split("-")[0] || "ko";
+}
+
+function detectTranslationModelFamily(modelName) {
+  const raw = typeof modelName === "string" ? modelName.trim() : "";
+  if (!raw) return "generic";
+  if (/plamo[-_.\s]?3[-_.\s]?translate|plamo3[-_.\s]?translate/i.test(raw)) {
+    return "plamo3";
+  }
+  if (/hy[-_.\s]?mt(?:[-_.\s]?(?:1\.5|2|3))?(?:$|[-_.\s@:/])|hunyuan[-_.\s]?mt/i.test(raw)) {
+    return "hymt3";
+  }
+  return "generic";
+}
+
+function isOllamaEndpointUrl(rawUrl) {
+  try {
+    const parsed = new URL(assertHttpUrl(rawUrl, "endpointUrl"));
+    return parsed.port === "11434" || /^\/api\/(?:chat|generate)\b/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function resolveOllamaApiUrl(rawEndpointUrl, apiPath) {
+  const parsed = new URL(assertHttpUrl(rawEndpointUrl, "endpointUrl"));
+  return `${parsed.origin}${apiPath}`;
+}
+
+function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) {
+  let out = typeof rawText === "string" ? rawText : String(rawText ?? "");
+  if (family === "hymt3") {
+    out = out
+      .replace(/<｜hy_place▁holder▁no▁2｜>[\s\S]*$/g, "")
+      .replace(/<｜hy_place▁holder▁no▁8｜>[\s\S]*$/g, "")
+      .replace(/<｜hy_(?:begin▁of▁sentence|User|Assistant|place▁holder▁no▁3)｜>/g, "");
+  } else if (family === "plamo3") {
+    out = out.replace(/<\|plamo:(?:op|tag|bos|eos|pad)\|>/g, "");
+  }
+  const stripped = stripThinkPrefix(out);
+  return trim ? stripped.trim() : stripped;
+}
+
+// Auto-apply official translation prompts when a dedicated translation model (PLaMo 3 / Hy-MT3) is selected
+// (전용 번역 모델 감지 시 공식 프롬프트 및 Ollama Hy-MT3 raw 우회 페이로드 자동 적용).
+function buildOpenAiTranslationPayload(
+  modelName,
+  text,
+  targetLang,
+  { endpointUrl = "", stream = false } = {},
+) {
+  const model = typeof modelName === "string" ? modelName.trim() : "";
+  const input = typeof text === "string" ? text : String(text ?? "");
+  const chatUrl = endpointUrl ? resolveOpenAiChatUrl(endpointUrl, "endpointUrl") : "";
+  const family = detectTranslationModelFamily(model);
+
+  if (family === "plamo3") {
+    const safeInput = input.replace(/<\|plamo:/g, "<\\|plamo:");
+    const plamoLang = toPlamoLangCode(targetLang);
+    return {
+      family: "plamo3",
+      protocol: "openai-chat",
+      url: chatUrl,
+      tryThinkingSuppress: false,
+      body: {
+        model,
+        temperature: 0,
+        ...(stream ? { stream: true } : {}),
+        messages: [
+          {
+            role: "system",
+            content: `[plamo-translate]\ntarget_lang=${plamoLang}\n---`,
+          },
+          {
+            role: "user",
+            content: safeInput,
+          },
+        ],
+      },
+    };
+  }
+
+  if (family === "hymt3") {
+    const key = String(targetLang || "").trim();
+    const targetName = LOCAL_LLM_TARGET_ENGLISH_NAMES[key] || key || "Korean";
+    const safeInput = input.replace(/<｜hy_/g, "<\\｜hy_");
+    const userPrompt =
+      `Translate the following text into ${targetName}. ` +
+      `Note that you should only output the translated result without any additional explanation:\n\n` +
+      safeInput;
+    const stopTokens = ["<｜hy_place▁holder▁no▁2｜>", "<｜hy_place▁holder▁no▁8｜>"];
+    const chatBody = {
+      model,
+      temperature: 0.1,
+      top_p: 0.6,
+      stop: stopTokens,
+      ...(stream ? { stream: true } : {}),
+      messages: [
+        {
+          role: "user",
+          content: userPrompt,
+        },
+      ],
+    };
+
+    if (endpointUrl && isOllamaEndpointUrl(endpointUrl)) {
+      // Bypass Ollama's broken Go template for Hy-MT3 GGUF by sending raw template tokens to /api/generate.
+      return {
+        family: "hymt3",
+        protocol: "ollama-generate-raw",
+        url: resolveOllamaApiUrl(endpointUrl, "/api/generate"),
+        fallbackChatUrl: chatUrl,
+        fallbackChatBody: chatBody,
+        tryThinkingSuppress: false,
+        body: {
+          model,
+          prompt: `<｜hy_begin▁of▁sentence｜><｜hy_User｜>${userPrompt}<｜hy_Assistant｜>`,
+          raw: true,
+          stream: Boolean(stream),
+          options: {
+            temperature: 0.1,
+            top_p: 0.6,
+            top_k: 20,
+            repeat_penalty: 1.05,
+            stop: stopTokens,
+          },
+        },
+      };
+    }
+
+    return {
+      family: "hymt3",
+      protocol: "openai-chat",
+      url: chatUrl,
+      tryThinkingSuppress: false,
+      body: chatBody,
+    };
+  }
+
+  return {
+    family: "generic",
+    protocol: "openai-chat",
+    url: chatUrl,
+    tryThinkingSuppress: true,
+    body: {
+      model,
+      temperature: 0.1,
+      ...(stream ? { stream: true } : {}),
+      messages: [
+        {
+          role: "system",
+          content:
+            `Translate the following reasoning/thought text into ${targetLang}. ` +
+            `Preserve file paths, CLI commands, code identifiers, error messages, and Markdown formatting verbatim. ` +
+            `Output only the translated text with no extra commentary.`,
+        },
+        {
+          role: "user",
+          content: input,
+        },
+      ],
+    },
+  };
+}
+
+// Extract parallel prediction slots explicitly exposed by LM Studio /api/v1/models
+// (LM Studio /api/v1/models가 명시한 loaded_instances[].config.parallel 슬롯 수 추출).
+function extractLmStudioParallelSlots(data, targetModel = "") {
+  if (!data || !Array.isArray(data.models)) {
+    return {
+      slots: null,
+      source: null,
+      loadedModel: "",
+      loadedCount: 0,
+      matchedLoadedModel: false,
+    };
+  }
+  const instances = [];
+  for (const modelItem of data.models) {
+    if (!modelItem || typeof modelItem !== "object") continue;
+    const modelKey = typeof modelItem.key === "string" ? modelItem.key.trim() : "";
+    const loadedList = Array.isArray(modelItem.loaded_instances)
+      ? modelItem.loaded_instances
+      : [];
+    for (const inst of loadedList) {
+      if (!inst || typeof inst !== "object") continue;
+      const instanceId = typeof inst.id === "string" ? inst.id.trim() : "";
+      const parallel = parsePositiveSlotCount(inst?.config?.parallel);
+      instances.push({
+        modelKey,
+        instanceId,
+        parallel,
+      });
+    }
+  }
+
+  const loadedCount = instances.length;
+  if (loadedCount === 0) {
+    return {
+      slots: null,
+      source: null,
+      loadedModel: "",
+      loadedCount: 0,
+      matchedLoadedModel: false,
+    };
+  }
+
+  const rawTarget = typeof targetModel === "string" ? targetModel.trim() : "";
+  if (rawTarget) {
+    const targetLower = rawTarget.toLowerCase();
+    const targetBase = targetLower.replace(/@[^@]+$/, "");
+    const matched =
+      instances.find((inst) => inst.instanceId.toLowerCase() === targetLower) ||
+      instances.find((inst) => inst.modelKey.toLowerCase() === targetLower) ||
+      instances.find(
+        (inst) =>
+          inst.instanceId.toLowerCase().replace(/@[^@]+$/, "") === targetBase ||
+          inst.modelKey.toLowerCase().replace(/@[^@]+$/, "") === targetBase,
+      );
+    if (!matched) {
+      return {
+        slots: null,
+        source: null,
+        loadedModel: "",
+        loadedCount,
+        matchedLoadedModel: false,
+      };
+    }
+    return {
+      slots: matched.parallel,
+      source: matched.parallel ? "lmstudio-v1" : null,
+      loadedModel: matched.instanceId || matched.modelKey,
+      loadedCount,
+      matchedLoadedModel: true,
+    };
+  }
+
+  if (loadedCount === 1) {
+    const only = instances[0];
+    return {
+      slots: only.parallel,
+      source: only.parallel ? "lmstudio-v1" : null,
+      loadedModel: only.instanceId || only.modelKey,
+      loadedCount,
+      matchedLoadedModel: true,
+    };
+  }
+
+  return {
+    slots: null,
+    source: null,
+    loadedModel: "",
+    loadedCount,
+    matchedLoadedModel: false,
+  };
+}
+
+// Guard against LM Studio returning HTTP 200 with { "error": "..." } on /props or /slots
+// (LM Studio가 미지원 /props·/slots에 HTTP 200 + JSON error를 반환하는 경우 차단).
+function extractLlamaCppSlotsFromProps(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.error) {
+    return null;
+  }
+  return parsePositiveSlotCount(data.total_slots);
+}
+
+function extractLlamaCppSlotsFromSlotsList(data) {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  const first = data[0];
+  if (!first || typeof first !== "object" || Array.isArray(first)) return null;
+  if (
+    "id" in first ||
+    "n_ctx" in first ||
+    "is_processing" in first ||
+    "state" in first
+  ) {
+    return clampLocalLlmConcurrency(data.length, 1);
+  }
+  return null;
+}
+
+// Track CommonMark fenced code block character ranges (` ``` ` / `~~~`, including nested lengths)
+// (스트리밍 커밋 및 분할에서 코드 펜스 내부를 보호하기 위한 펜스 구간 계산).
+function computeFencedCodeRanges(text) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+  const ranges = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceStart = 0;
+
+  const lineRe = /[^\r\n]*(?:\r?\n|$)/g;
+  let match;
+  while ((match = lineRe.exec(input)) !== null) {
+    const lineWithEol = match[0];
+    if (!lineWithEol) {
+      if (lineRe.lastIndex >= input.length) break;
+      lineRe.lastIndex += 1;
+      continue;
+    }
+    const lineStart = match.index;
+    const line = lineWithEol.replace(/\r?\n$/, "");
+    const fm = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (fm) {
+      const marker = fm[1];
+      const rest = fm[2] || "";
+      if (!inFence) {
+        if (!(marker[0] === "`" && rest.includes("`"))) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          fenceStart = lineStart;
+        }
+      } else if (
+        marker[0] === fenceChar &&
+        marker.length >= fenceLen &&
+        /^[ \t]*$/.test(rest)
+      ) {
+        ranges.push({
+          start: fenceStart,
+          end: lineStart + line.length,
+          closed: true,
+        });
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        fenceStart = 0;
+      }
+    }
+    if (lineRe.lastIndex >= input.length) break;
+  }
+
+  if (inFence) {
+    ranges.push({
+      start: fenceStart,
+      end: input.length,
+      closed: false,
+    });
+  }
+  return ranges;
+}
+
+function updateFenceStateForSegment(segment, state) {
+  const lines = String(segment ?? "").split(/\r?\n/);
+  let { inFence, fenceChar, fenceLen } = state;
+  for (const line of lines) {
+    const m = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (!m) continue;
+    const marker = m[1];
+    const rest = m[2] || "";
+    if (!inFence) {
+      if (marker[0] === "`" && rest.includes("`")) continue;
+      inFence = true;
+      fenceChar = marker[0];
+      fenceLen = marker.length;
+    } else if (
+      marker[0] === fenceChar &&
+      marker.length >= fenceLen &&
+      /^[ \t]*$/.test(rest)
+    ) {
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
+    }
+  }
+  return { inFence, fenceChar, fenceLen };
+}
+
+function splitFenceAwareParagraphs(text) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+
+  const parts = input.split(/((?:\r?\n){2,})/);
+  const out = [];
+  let curRaw = "";
+  let curHasFence = false;
+  let fenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+
+  for (let i = 0; i < parts.length; i += 2) {
+    const textPart = parts[i] ?? "";
+    const sepPart = parts[i + 1] ?? "";
+    if (!textPart && !sepPart) continue;
+
+    const nextFenceState = updateFenceStateForSegment(textPart, fenceState);
+    const touchedFence =
+      fenceState.inFence ||
+      nextFenceState.inFence ||
+      textPart.includes("```") ||
+      textPart.includes("~~~");
+    curRaw += textPart;
+    if (touchedFence) curHasFence = true;
+    fenceState = nextFenceState;
+
+    if (fenceState.inFence && sepPart) {
+      curRaw += sepPart;
+      curHasFence = true;
+    } else {
+      out.push({
+        raw: curRaw,
+        sep: sepPart,
+        hasFence: curHasFence,
+      });
+      curRaw = "";
+      curHasFence = false;
+    }
+  }
+
+  if (curRaw) {
+    out.push({
+      raw: curRaw,
+      sep: "",
+      hasFence: curHasFence,
+    });
+  }
+
+  return out;
+}
+
+// Split long text into parallel-safe segments while preserving fenced code blocks and exact concatenation
+// (코드 펜스를 보호하면서 원문 재결합 불변식을 유지하는 병렬 번역용 세그먼트 분할).
+function splitParallelLocalSegments(
+  text,
+  { maxSegments = 8, targetChunkChars = 750, minChunkChars = 60 } = {},
+) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return [];
+
+  const cap = clampLocalLlmConcurrency(maxSegments, 8);
+  const target = Math.max(120, Number(targetChunkChars) || 750);
+  const minChars = Math.max(1, Number(minChunkChars) || 60);
+
+  const paragraphs = splitFenceAwareParagraphs(input);
+  const expanded = [];
+  for (const para of paragraphs) {
+    if (!para.hasFence && para.raw.length > target) {
+      const sub = splitLongPiece(para.raw, target);
+      for (let j = 0; j < sub.length; j += 1) {
+        const isLast = j === sub.length - 1;
+        expanded.push({
+          chunk: sub[j].chunk,
+          sepAfter: isLast ? para.sep : sub[j].sepAfter,
+        });
+      }
+    } else {
+      expanded.push({
+        chunk: para.raw,
+        sepAfter: para.sep,
+      });
+    }
+  }
+
+  const coalesced = [];
+  let pending = null;
+  for (let i = 0; i < expanded.length; i += 1) {
+    const piece = expanded[i];
+    const cur = pending
+      ? {
+          chunk: pending.chunk + pending.sepAfter + piece.chunk,
+          sepAfter: piece.sepAfter,
+        }
+      : { chunk: piece.chunk, sepAfter: piece.sepAfter };
+    pending = null;
+
+    const isLast = i === expanded.length - 1;
+    if (cur.chunk.trim().length < minChars) {
+      if (!isLast) {
+        pending = cur;
+      } else if (coalesced.length > 0) {
+        const prev = coalesced[coalesced.length - 1];
+        prev.chunk = prev.chunk + prev.sepAfter + cur.chunk;
+        prev.sepAfter = cur.sepAfter;
+      } else {
+        coalesced.push(cur);
+      }
+    } else {
+      coalesced.push(cur);
+    }
+  }
+
+  while (coalesced.length > cap) {
+    let bestIdx = 0;
+    let bestLen = Infinity;
+    for (let i = 0; i < coalesced.length - 1; i += 1) {
+      const combinedLen =
+        coalesced[i].chunk.length + coalesced[i + 1].chunk.length;
+      if (combinedLen < bestLen) {
+        bestLen = combinedLen;
+        bestIdx = i;
+      }
+    }
+    const left = coalesced[bestIdx];
+    const right = coalesced[bestIdx + 1];
+    coalesced.splice(bestIdx, 2, {
+      chunk: left.chunk + left.sepAfter + right.chunk,
+      sepAfter: right.sepAfter,
+    });
+  }
+
+  return coalesced;
 }

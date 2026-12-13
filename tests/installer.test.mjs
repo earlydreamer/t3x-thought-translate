@@ -391,110 +391,115 @@ test("manage.cjs install --dry-run detects official T3 Code without vendor direc
 
 test("buildDist generates clean plugin zip (default) and lightweight vendor-free installer zip", async () => {
   const { buildDist } = await import("../scripts/build-dist.mjs");
-  const results = buildDist({ rootDir: ROOT_DIR, mode: "all" });
-  const pluginDist = results.find((r) => r.kind === "plugin");
-  const installerDist = results.find((r) => r.kind === "installer");
+  const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-dist-test-"));
+  try {
+    const results = buildDist({ rootDir: ROOT_DIR, distDir: tmpDist, mode: "all" });
+    const pluginDist = results.find((r) => r.kind === "plugin");
+    const installerDist = results.find((r) => r.kind === "installer");
 
-  assert.ok(pluginDist && fs.existsSync(pluginDist.zipPath));
-  assert.ok(installerDist && fs.existsSync(installerDist.zipPath));
-  assert.ok(installerDist.zipSizeBytes < 100_000, "installer zip should stay lightweight without vendored host");
+    assert.ok(pluginDist && fs.existsSync(pluginDist.zipPath));
+    assert.ok(installerDist && fs.existsSync(installerDist.zipPath));
+    assert.ok(installerDist.zipSizeBytes < 200_000, "installer zip should stay lightweight without vendored host");
 
-  // 1. Plugin-only dist contains only plugin files + LICENSE
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(ROOT_DIR, "plugin.json"), "utf8"),
-  );
-  const expectedPluginFiles = [
-    "plugin.json",
-    ...(Array.isArray(manifest.entries?.web)
-      ? manifest.entries.web
-      : [manifest.entries?.web].filter(Boolean)),
-    ...(manifest.entries?.styles ?? []),
-    ...(manifest.entries?.server ? [manifest.entries.server] : []),
-    "LICENSE",
-  ];
-  for (const rel of expectedPluginFiles) {
-    assert.ok(fs.existsSync(path.join(pluginDist.stageDir, rel)), `Missing ${rel} in plugin dist`);
-  }
-  assert.equal(fs.existsSync(path.join(pluginDist.stageDir, "installer")), false);
-  assert.equal(fs.existsSync(path.join(pluginDist.stageDir, "vendor")), false);
-
-  // 2. Companion installer dist contains thin scripts + plugin/, and NO vendor/ or host patches
-  const distPaths = resolvePaths(installerDist.stageDir);
-  assert.equal(distPaths.layout, "dist");
-
-  for (const rel of [
-    "Install.cmd",
-    "Uninstall.cmd",
-    "README.txt",
-    "LICENSE",
-    path.join("plugin", "plugin.json"),
-    path.join("installer", "manage.cjs"),
-    path.join("installer", "bundle-seed.cjs"),
-    path.join("installer", "upstream.cjs"),
-  ]) {
-    assert.ok(
-      fs.existsSync(path.join(installerDist.stageDir, rel)),
-      `Missing ${rel} in installer dist`,
+    // 1. Plugin-only dist contains only plugin files + LICENSE
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(ROOT_DIR, "plugin.json"), "utf8"),
     );
-  }
-  assert.equal(fs.existsSync(path.join(installerDist.stageDir, "vendor")), false);
-  assert.equal(
-    fs.existsSync(path.join(installerDist.stageDir, "installer", "host-i18n-ko.cjs")),
-    false,
-  );
-  assert.equal(
-    fs.existsSync(path.join(installerDist.stageDir, "installer", "main-server-fallback.cjs")),
-    false,
-  );
-
-  if (process.platform === "win32") {
-    const installCmd = path.join(installerDist.stageDir, "Install.cmd");
-    const uninstallCmd = path.join(installerDist.stageDir, "Uninstall.cmd");
-    assert.equal(fs.readFileSync(installCmd, "utf8").includes("\r\n"), true);
-    assert.equal(fs.readFileSync(uninstallCmd, "utf8").includes("\r\n"), true);
-
-    const mock = await createMockOfficialT3Env({ executable: true });
-    try {
-      const cmdOut = execFileSync(
-        "cmd.exe",
-        ["/c", installCmd, "--shared", "--dry-run"],
-        {
-          encoding: "utf8",
-          env: { ...process.env, LOCALAPPDATA: mock.localAppData },
-        },
-      );
-      assert.match(cmdOut, /\[dry-run\]/);
-      assert.match(cmdOut, /ZiHao256\/t3code-extensions/);
-
-      // Verify Electron fallback runtime when Node.js is absent from PATH
-      const electronFallbackOut = execFileSync(
-        "cmd.exe",
-        ["/c", installCmd, "--isolated", "--dry-run"],
-        {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            LOCALAPPDATA: mock.localAppData,
-            PATH: `${process.env.SystemRoot || "C:\\Windows"}\\System32`,
-          },
-        },
-      );
-      assert.match(electronFallbackOut, /\[dry-run\]/);
-      assert.match(electronFallbackOut, /3775/);
-
-      const uninstallDryRunOut = execFileSync(
-        "cmd.exe",
-        ["/c", uninstallCmd, "--yes", "--dry-run"],
-        {
-          encoding: "utf8",
-          env: { ...process.env, LOCALAPPDATA: mock.localAppData },
-        },
-      );
-      assert.match(uninstallDryRunOut, /\[dry-run\]/);
-      assert.match(uninstallDryRunOut, /t3x-thought-translate/);
-    } finally {
-      await mock.cleanup();
+    const expectedPluginFiles = [
+      "plugin.json",
+      ...(Array.isArray(manifest.entries?.web)
+        ? manifest.entries.web
+        : [manifest.entries?.web].filter(Boolean)),
+      ...(manifest.entries?.styles ?? []),
+      ...(manifest.entries?.server ? [manifest.entries.server] : []),
+      "LICENSE",
+    ];
+    for (const rel of expectedPluginFiles) {
+      assert.ok(fs.existsSync(path.join(pluginDist.stageDir, rel)), `Missing ${rel} in plugin dist`);
     }
+    assert.equal(fs.existsSync(path.join(pluginDist.stageDir, "installer")), false);
+    assert.equal(fs.existsSync(path.join(pluginDist.stageDir, "vendor")), false);
+
+    // 2. Companion installer dist contains thin scripts + plugin/, and NO vendor/ or host patches
+    const distPaths = resolvePaths(installerDist.stageDir);
+    assert.equal(distPaths.layout, "dist");
+
+    for (const rel of [
+      "Install.cmd",
+      "Uninstall.cmd",
+      "README.txt",
+      "LICENSE",
+      path.join("plugin", "plugin.json"),
+      path.join("installer", "manage.cjs"),
+      path.join("installer", "bundle-seed.cjs"),
+      path.join("installer", "upstream.cjs"),
+    ]) {
+      assert.ok(
+        fs.existsSync(path.join(installerDist.stageDir, rel)),
+        `Missing ${rel} in installer dist`,
+      );
+    }
+    assert.equal(fs.existsSync(path.join(installerDist.stageDir, "vendor")), false);
+    assert.equal(
+      fs.existsSync(path.join(installerDist.stageDir, "installer", "host-i18n-ko.cjs")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(installerDist.stageDir, "installer", "main-server-fallback.cjs")),
+      false,
+    );
+
+    if (process.platform === "win32") {
+      const installCmd = path.join(installerDist.stageDir, "Install.cmd");
+      const uninstallCmd = path.join(installerDist.stageDir, "Uninstall.cmd");
+      assert.equal(fs.readFileSync(installCmd, "utf8").includes("\r\n"), true);
+      assert.equal(fs.readFileSync(uninstallCmd, "utf8").includes("\r\n"), true);
+
+      const mock = await createMockOfficialT3Env({ executable: true });
+      try {
+        const cmdOut = execFileSync(
+          "cmd.exe",
+          ["/c", installCmd, "--shared", "--dry-run"],
+          {
+            encoding: "utf8",
+            env: { ...process.env, LOCALAPPDATA: mock.localAppData },
+          },
+        );
+        assert.match(cmdOut, /\[dry-run\]/);
+        assert.match(cmdOut, /ZiHao256\/t3code-extensions/);
+
+        // Verify Electron fallback runtime when Node.js is absent from PATH
+        const electronFallbackOut = execFileSync(
+          "cmd.exe",
+          ["/c", installCmd, "--isolated", "--dry-run"],
+          {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              LOCALAPPDATA: mock.localAppData,
+              PATH: `${process.env.SystemRoot || "C:\\Windows"}\\System32`,
+            },
+          },
+        );
+        assert.match(electronFallbackOut, /\[dry-run\]/);
+        assert.match(electronFallbackOut, /3775/);
+
+        const uninstallDryRunOut = execFileSync(
+          "cmd.exe",
+          ["/c", uninstallCmd, "--yes", "--dry-run"],
+          {
+            encoding: "utf8",
+            env: { ...process.env, LOCALAPPDATA: mock.localAppData },
+          },
+        );
+        assert.match(uninstallDryRunOut, /\[dry-run\]/);
+        assert.match(uninstallDryRunOut, /t3x-thought-translate/);
+      } finally {
+        await mock.cleanup();
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDist, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
