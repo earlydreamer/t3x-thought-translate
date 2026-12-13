@@ -7032,7 +7032,7 @@ test("final branch audit fixes: serial sessionGen reset guard, stream expand sto
   );
   assert.equal(ollamaRpcCalls, 0);
 
-  for (const badJobId of ["../evil", "bad/id"]) {
+  for (const badJobId of ["../evil", "bad/id", "a..b"]) {
     await assert.rejects(
       () =>
         utils.downloadRecommendedLmStudioModel(host, "plamo-3-translate-0.8b-q4", {
@@ -7046,4 +7046,49 @@ test("final branch audit fixes: serial sessionGen reset guard, stream expand sto
       (err) => err?.code === "ERR_LMSTUDIO_DOWNLOAD_FAILED",
     );
   }
+
+  // 7. [Medium-1 parallel] Parallel createStreamSession.step checks sessionGen after reset()
+  let releaseFirstParallel;
+  const parFirstText =
+    "Parallel first paragraph exceeds sixty characters cleanly so split runs independently.";
+  const parSecondText =
+    "Parallel second paragraph also exceeds sixty characters cleanly for two lanes.";
+  const parallelPrimeCalls = [];
+  const parallelRaceClient = {
+    async translate(text) {
+      if (text === parFirstText) {
+        return await new Promise((resolve) => {
+          releaseFirstParallel = resolve;
+        });
+      }
+      return { translatedText: `[KO:${text}]`, usedEngine: "openai-compatible", usedFallback: false };
+    },
+    getCachedLocalConcurrency: () => ({ effectiveSlots: 2 }),
+    resolveLocalConcurrency: async () => ({ effectiveSlots: 2 }),
+    primeCache(input, _s, res) {
+      parallelPrimeCalls.push({ input, translatedText: res.translatedText });
+    },
+  };
+  const sParRace = utils.createStreamSession(parallelRaceClient);
+  const pOldPar = sParRace.step(`${parFirstText}\n\n${parSecondText}`, serialSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  sParRace.reset();
+  const resNewPar = await sParRace.step("Fresh parallel.", serialSettings, {
+    flush: true,
+    concurrency: 2,
+  });
+  assert.equal(resNewPar.translatedText, "[KO:Fresh parallel.]");
+  releaseFirstParallel?.({ translatedText: "[STALE_PAR]", usedEngine: "openai-compatible", usedFallback: false });
+  const resOldPar = await pOldPar;
+  assert.equal(resOldPar.translatedText, "");
+  assert.equal(resOldPar.hasCommitted, false);
+  assert.equal(parallelPrimeCalls.length, 1);
+  assert.equal(parallelPrimeCalls[0].input, "Fresh parallel.");
+
+  // 8. [Low-6] Single-hextet NAT64 0.0.0.0/16 compressed forms are blocked
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b::1]"), true);
+  assert.equal(utils.isBlockedAddressHost("[64:ff9b:1::1]"), true);
 });

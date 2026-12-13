@@ -415,7 +415,13 @@ async function runStreamStep(row, { flush = false } = {}) {
   if (disposed || !row || !row.isConnected) return;
   const settings = getSettings();
   const state = getBubbleState(row);
-  if (state.userStoppedStream || state.loading) return;
+  if (state.userStoppedStream) return;
+  if (state.loading) {
+    if (flush && state.streamActive) {
+      state.streamNeedsFlush = true;
+    }
+    return;
+  }
   const startGen = state.streamRunGen || 0;
 
   if (state.streamInflight) {
@@ -1275,6 +1281,7 @@ function cleanupStandaloneBody(bodyEl) {
     const res = bodyEl.querySelector(':scope > [data-t3x-tt="result"]');
     if (res) res.remove();
   }
+  state.streamRunGen = (state.streamRunGen || 0) + 1;
   state.streamSession?.reset?.();
   standaloneStates.delete(bodyEl);
   knownStandaloneBodies.delete(bodyEl);
@@ -1402,7 +1409,10 @@ async function runStandaloneStreamStep(bodyEl, { flush = false } = {}) {
     settings,
     flush,
     translationClient,
-    isAlive: () => !disposed && bodyEl.isConnected,
+    isAlive: () =>
+      !disposed &&
+      bodyEl.isConnected &&
+      standaloneStates.get(bodyEl) === state,
     isUserStopped: () => state.userStopped,
     getLatestSettings: getSettings,
     syncRender: (s) => syncStandaloneRender(bodyEl, state, s),
@@ -1450,7 +1460,10 @@ async function runStandaloneTranslate(bodyEl, { force = false } = {}) {
     settings,
     force,
     translationClient,
-    isAlive: () => !disposed && bodyEl.isConnected,
+    isAlive: () =>
+      !disposed &&
+      bodyEl.isConnected &&
+      standaloneStates.get(bodyEl) === state,
     getLatestSettings: getSettings,
     syncRender: (s) => syncStandaloneRender(bodyEl, state, s),
     onDownloadStatus: () => ensureStandaloneBar(bodyEl, state, getSettings()),

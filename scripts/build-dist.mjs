@@ -29,7 +29,7 @@ function zipDirectory(stageDir, zipPath, distDir, bundleName) {
       },
     );
   } else {
-    execFileSync("zip", ["-qr", zipPath, bundleName], {
+    execFileSync("zip", ["-qr", path.resolve(zipPath), bundleName], {
       cwd: distDir,
       stdio: "inherit",
     });

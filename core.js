@@ -34,7 +34,7 @@ function isBlockedAddressHost(hostname) {
     h === "::" ||
     h === "fd00:ec2::254" ||
     /^0(?:\.\d{1,3}){3}$/.test(h) ||
-    /^64:ff9b(?::1)?::$/.test(h)
+    /^64:ff9b(?::1)?::(?:[0-9a-f]{1,4})?$/.test(h)
   ) {
     return true;
   }

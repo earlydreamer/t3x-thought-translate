@@ -44,7 +44,7 @@ function isBlockedAddressHost(hostname) {
     h === "::" ||
     h === "fd00:ec2::254" ||
     /^0(?:\.\d{1,3}){3}$/.test(h) ||
-    /^64:ff9b(?::1)?::$/.test(h)
+    /^64:ff9b(?::1)?::(?:[0-9a-f]{1,4})?$/.test(h)
   ) {
     return true;
   }
@@ -1541,7 +1541,29 @@ export const PROVIDERS = {
         { status: res.status },
       );
     }
-    const data = await parseJsonResponse(res, "OpenAI-compatible endpoint");
+    const remainingReadMs = deadlineAt - Date.now();
+    if (remainingReadMs <= 0) {
+      throw new DOMException(
+        "The operation was aborted due to timeout",
+        "TimeoutError",
+      );
+    }
+    let readTimer = null;
+    const data = await Promise.race([
+      parseJsonResponse(res, "OpenAI-compatible endpoint"),
+      new Promise((_, reject) => {
+        readTimer = setTimeout(() => {
+          reject(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+          );
+        }, remainingReadMs);
+      }),
+    ]).finally(() => {
+      if (readTimer !== null) clearTimeout(readTimer);
+    });
     const rawOutput =
       payload.protocol === "ollama-generate-raw" && !usedChatFallback
         ? typeof data?.response === "string"

@@ -2631,6 +2631,7 @@ async function downloadRecommendedLmStudioModel(
     !jobId ||
     jobId === "." ||
     jobId === ".." ||
+    jobId.includes("..") ||
     !/^[a-zA-Z0-9._:-]{1,128}$/.test(jobId)
   ) {
     throw createCodedError(
@@ -3367,14 +3368,25 @@ function createStreamSession(translationClient) {
     rawSettings,
     { flush = false, bypassCache = false, onPartial = null, concurrency = null } = {},
   ) {
-    while (runningPromise) {
-      await runningPromise.catch(() => {});
-    }
-
     const input =
       typeof fullText === "string" ? fullText : String(fullText ?? "");
     const settings = normalizeSettings(rawSettings);
     const sig = makeSig(settings);
+
+    let effectiveConcurrency = 1;
+    if (typeof concurrency === "number" && Number.isFinite(concurrency)) {
+      effectiveConcurrency = clampLocalLlmConcurrency(concurrency, 1);
+    } else if (settings.engine === "openai-compatible") {
+      const conc = await translationClient.resolveLocalConcurrency?.(settings);
+      effectiveConcurrency = clampLocalLlmConcurrency(
+        conc?.effectiveSlots,
+        1,
+      );
+    }
+
+    while (runningPromise) {
+      await runningPromise.catch(() => {});
+    }
 
     if (sig !== settingsSig) {
       settingsSig = sig;
@@ -3388,17 +3400,6 @@ function createStreamSession(translationClient) {
     // Roll back a prematurely flushed incomplete fragment (including trailing whitespace-only
     // suffix chunks) when the stream resumes and appends more text.
     rollbackIncompleteFlushIfNeeded(input);
-
-    let effectiveConcurrency = 1;
-    if (typeof concurrency === "number" && Number.isFinite(concurrency)) {
-      effectiveConcurrency = clampLocalLlmConcurrency(concurrency, 1);
-    } else if (settings.engine === "openai-compatible") {
-      const conc = await translationClient.resolveLocalConcurrency?.(settings);
-      effectiveConcurrency = clampLocalLlmConcurrency(
-        conc?.effectiveSlots,
-        1,
-      );
-    }
 
     // Preserve exact serial path when concurrency is 1, while locking the session
     // and checking sessionGen so reset() discards stale in-flight chunks cleanly.
@@ -3621,7 +3622,7 @@ function createStreamSession(translationClient) {
         ) {
           await new Promise((resolve) => waiters.push(resolve));
         }
-        if (fatalError) {
+        if (gen === sessionGen && fatalError) {
           const err = fatalError;
           sessionGen += 1;
           activeWorkers = 0;
@@ -3651,6 +3652,20 @@ function createStreamSession(translationClient) {
 
     runningPromise = runPromise;
     await runPromise;
+
+    if (gen !== sessionGen) {
+      return {
+        translatedText: "",
+        pendingTail: "",
+        committedSource: "",
+        sourceText: "",
+        hasCommitted: false,
+        completed: false,
+        usedEngine: settings.engine,
+        usedFallback: false,
+        committedLength: 0,
+      };
+    }
 
     const fullTranslated = chunks.map((c) => c.translated + c.sep).join("");
     if (fullTranslated.trim() && (flush || !pendingTail.trim())) {
