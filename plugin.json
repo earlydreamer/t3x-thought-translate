@@ -2,7 +2,7 @@
   "id": "t3x-thought-translate",
   "apiVersion": 6,
   "name": "Thought Translate",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Translate T3 Code Thought bubbles on demand, automatically, or incrementally while streaming using MyMemory, offline Firefox Bergamot WASM, or local LLM servers (Ollama / LM Studio).",
   "author": "earlydreamer",
   "repository": "https://github.com/earlydreamer/t3x-thought-translate",

@@ -1,6 +1,6 @@
 {
   "name": "t3x-thought-translate",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Thought bubble translation plugin for T3 Code (marketplace-first with optional upstream one-click installer)",
   "author": "earlydreamer",
