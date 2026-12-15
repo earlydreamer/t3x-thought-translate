@@ -198,6 +198,13 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
+  if (error?.code === "ERR_GLOSSARY_FILE_TOO_LARGE") {
+    return uiLabel(
+      "로컬 사용자 사전 파일(glossary.tsv)이 최대 크기(128 KB)를 초과했습니다.",
+      "Local custom glossary file (glossary.tsv) exceeds the 128 KB limit.",
+      settings,
+    );
+  }
   if (
     error?.code === "ERR_TIMEOUT" ||
     error?.name === "TimeoutError" ||

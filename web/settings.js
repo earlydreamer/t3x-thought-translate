@@ -79,8 +79,50 @@ function Settings({ ui }) {
   const [glossarySrcInput, setGlossarySrcInput] = React.useState("");
   const [glossaryTgtInput, setGlossaryTgtInput] = React.useState("");
   const [showBuiltinGlossary, setShowBuiltinGlossary] = React.useState(false);
+  const [builtinGlossaryFilter, setBuiltinGlossaryFilter] = React.useState("");
+  const [glossaryEditorMode, setGlossaryEditorMode] = React.useState("table"); // "table" | "text"
+  const [glossarySearch, setGlossarySearch] = React.useState("");
+  const [editingGlossaryKey, setEditingGlossaryKey] = React.useState("");
+  const [editingGlossarySrc, setEditingGlossarySrc] = React.useState("");
+  const [editingGlossaryTgt, setEditingGlossaryTgt] = React.useState("");
+  const [glossaryFileState, setGlossaryFileState] = React.useState({
+    available: false,
+    exists: false,
+    filePath: "",
+    busy: false,
+  });
   const [glossaryNotice, setGlossaryNotice] = React.useState("");
   const glossaryFileInputRef = React.useRef(null);
+
+  React.useEffect(() => {
+    if (typeof readCustomGlossaryFileClient !== "function") return;
+    let active = true;
+    readCustomGlossaryFileClient(host, { ensureFile: false })
+      .then((res) => {
+        if (!active || !mountedRef.current || !res) return;
+        setGlossaryFileState({
+          available: Boolean(res.available),
+          exists: Boolean(res.exists),
+          filePath: typeof res.filePath === "string" ? res.filePath : "",
+          busy: false,
+        });
+        if (res.ok && res.exists && typeof res.text === "string" && res.text.trim()) {
+          const latest = normalizeSettings(
+            host.storage.get("settings", DEFAULT_SETTINGS),
+          );
+          if (!latest.glossaryCustomText.trim()) {
+            host.storage.set("settings", {
+              ...latest,
+              glossaryCustomText: res.text.slice(0, MAX_GLOSSARY_TEXT_CHARS),
+            });
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const updateSettings = (patch) => {
     const latest = normalizeSettings(
@@ -1635,6 +1677,28 @@ function Settings({ ui }) {
         const customCount = parsedCustom.entries.length;
         const excludedCount = parsedCustom.excluded.size;
 
+        const saveCustomGlossaryText = (nextText, noticeText = "") => {
+          const clamped = String(nextText ?? "").slice(0, MAX_GLOSSARY_TEXT_CHARS);
+          updateSettings({ glossaryCustomText: clamped });
+          if (noticeText) setGlossaryNotice(noticeText);
+          if (
+            glossaryFileState.available &&
+            typeof writeCustomGlossaryFileClient === "function"
+          ) {
+            writeCustomGlossaryFileClient(host, clamped)
+              .then((res) => {
+                if (!mountedRef.current || !res?.ok) return;
+                setGlossaryFileState((prev) => ({
+                  ...prev,
+                  available: true,
+                  exists: true,
+                  filePath: res.filePath || prev.filePath,
+                }));
+              })
+              .catch(() => {});
+          }
+        };
+
         const handleAddGlossaryEntry = () => {
           const src = sanitizeGlossaryTerm(glossarySrcInput);
           const tgt = sanitizeGlossaryTerm(glossaryTgtInput);
@@ -1644,37 +1708,208 @@ function Settings({ ui }) {
             );
             return;
           }
-          const newLine = tgt && tgt !== src ? `${src} => ${tgt}` : src;
-          const existingLines = String(settings.glossaryCustomText || "")
-            .split(/\r?\n/)
-            .filter((line) => line.length > 0);
           const srcLower = src.toLowerCase();
+          const nextEntries = parsedCustom.entries.map((e) => ({ ...e }));
+          const nextExcluded = new Set(parsedCustom.excluded);
+          nextExcluded.delete(srcLower);
+          const existingIdx = nextEntries.findIndex(
+            (e) => e.source.toLowerCase() === srcLower,
+          );
+          const nextItem = { source: src, target: tgt || src };
           let replaced = false;
-          const updatedLines = existingLines.map((line) => {
-            const p = parseGlossaryText(line);
-            const first = p.entries[0];
-            if (first && first.source.toLowerCase() === srcLower) {
-              replaced = true;
-              return newLine;
-            }
-            if (p.excluded.has(srcLower)) {
-              replaced = true;
-              return newLine;
-            }
-            return line;
-          });
-          if (!replaced) {
-            updatedLines.push(newLine);
+          if (existingIdx >= 0) {
+            nextEntries[existingIdx] = nextItem;
+            replaced = true;
+          } else {
+            nextEntries.push(nextItem);
           }
-          const nextText = updatedLines.join("\n").slice(0, MAX_GLOSSARY_TEXT_CHARS);
-          updateSettings({ glossaryCustomText: nextText });
-          setGlossarySrcInput("");
-          setGlossaryTgtInput("");
-          setGlossaryNotice(
+          const nextText = formatCustomGlossaryEntriesToText(nextEntries, nextExcluded);
+          saveCustomGlossaryText(
+            nextText,
             replaced
               ? uiLabel(`'${src}' 항목을 갱신했습니다.`, `Updated '${src}'.`, settings)
               : uiLabel(`'${src}' 항목을 추가했습니다.`, `Added '${src}'.`, settings),
           );
+          setGlossarySrcInput("");
+          setGlossaryTgtInput("");
+        };
+
+        const handleDeleteGlossaryEntry = (sourceKey) => {
+          const lower = String(sourceKey || "").toLowerCase();
+          const nextEntries = parsedCustom.entries.filter(
+            (e) => e.source.toLowerCase() !== lower,
+          );
+          const nextText = formatCustomGlossaryEntriesToText(
+            nextEntries,
+            parsedCustom.excluded,
+          );
+          if (editingGlossaryKey === lower) {
+            setEditingGlossaryKey("");
+          }
+          saveCustomGlossaryText(
+            nextText,
+            uiLabel(`'${sourceKey}' 항목을 삭제했습니다.`, `Removed '${sourceKey}'.`, settings),
+          );
+        };
+
+        const handleStartEditGlossaryEntry = (entry) => {
+          setEditingGlossaryKey(entry.source.toLowerCase());
+          setEditingGlossarySrc(entry.source);
+          setEditingGlossaryTgt(entry.target === entry.source ? "" : entry.target);
+        };
+
+        const handleSaveEditGlossaryEntry = () => {
+          const src = sanitizeGlossaryTerm(editingGlossarySrc);
+          const tgt = sanitizeGlossaryTerm(editingGlossaryTgt);
+          if (!src) {
+            setGlossaryNotice(
+              uiLabel("원문 용어를 입력하세요.", "Source term cannot be empty.", settings),
+            );
+            return;
+          }
+          const newLower = src.toLowerCase();
+          const nextEntries = [];
+          let updated = false;
+          for (const e of parsedCustom.entries) {
+            const curLower = e.source.toLowerCase();
+            if (curLower === editingGlossaryKey) {
+              nextEntries.push({ source: src, target: tgt || src });
+              updated = true;
+            } else if (curLower !== newLower) {
+              nextEntries.push({ ...e });
+            }
+          }
+          if (!updated) {
+            nextEntries.push({ source: src, target: tgt || src });
+          }
+          const nextExcluded = new Set(parsedCustom.excluded);
+          nextExcluded.delete(newLower);
+          const nextText = formatCustomGlossaryEntriesToText(nextEntries, nextExcluded);
+          setEditingGlossaryKey("");
+          saveCustomGlossaryText(
+            nextText,
+            uiLabel(`'${src}' 항목을 저장했습니다.`, `Saved '${src}'.`, settings),
+          );
+        };
+
+        const handleToggleExcludeBuiltin = (sourceTerm) => {
+          const lower = String(sourceTerm || "").toLowerCase();
+          const nextEntries = parsedCustom.entries.map((e) => ({ ...e }));
+          const nextExcluded = new Set(parsedCustom.excluded);
+          let notice;
+          if (nextExcluded.has(lower)) {
+            nextExcluded.delete(lower);
+            notice = uiLabel(
+              `내장 용어 '${sourceTerm}'를 다시 활성화했습니다.`,
+              `Restored built-in term '${sourceTerm}'.`,
+              settings,
+            );
+          } else {
+            nextExcluded.add(lower);
+            notice = uiLabel(
+              `내장 용어 '${sourceTerm}'를 제외했습니다.`,
+              `Excluded built-in term '${sourceTerm}'.`,
+              settings,
+            );
+          }
+          const nextText = formatCustomGlossaryEntriesToText(nextEntries, nextExcluded);
+          saveCustomGlossaryText(nextText, notice);
+        };
+
+        const handleOpenLocalGlossaryFile = async (reveal = false) => {
+          if (typeof openCustomGlossaryFileClient !== "function") return;
+          setGlossaryFileState((prev) => ({ ...prev, busy: true }));
+          try {
+            const res = await openCustomGlossaryFileClient(host, {
+              reveal,
+              initialText: settings.glossaryCustomText,
+            });
+            if (!mountedRef.current) return;
+            setGlossaryFileState((prev) => ({
+              ...prev,
+              busy: false,
+              available: Boolean(res?.available),
+              exists: Boolean(res?.ok || prev.exists),
+              filePath: res?.filePath || prev.filePath,
+            }));
+            if (res?.ok) {
+              setGlossaryNotice(
+                reveal
+                  ? uiLabel(
+                      "사전 파일 폴더를 열었습니다. 수정 후 '다시 읽기'를 누르세요.",
+                      "Opened glossary folder. Click 'Reload from file' after editing.",
+                      settings,
+                    )
+                  : uiLabel(
+                      "로컬 glossary.tsv 파일을 열었습니다. 저장 후 '다시 읽기'를 누르세요.",
+                      "Opened local glossary.tsv. Click 'Reload from file' after saving.",
+                      settings,
+                    ),
+              );
+            } else {
+              setGlossaryNotice(
+                uiLabel(
+                  "백엔드 서버가 없어 로컬 파일을 열 수 없습니다. 가져오기/내보내기를 이용하세요.",
+                  "Local file open requires the background server. Use Import/Export instead.",
+                  settings,
+                ),
+              );
+            }
+          } catch (err) {
+            if (!mountedRef.current) return;
+            setGlossaryFileState((prev) => ({ ...prev, busy: false }));
+            setGlossaryNotice(formatTranslationError(err, settings));
+          }
+        };
+
+        const handleReloadLocalGlossaryFile = async () => {
+          if (typeof readCustomGlossaryFileClient !== "function") return;
+          setGlossaryFileState((prev) => ({ ...prev, busy: true }));
+          try {
+            const res = await readCustomGlossaryFileClient(host, { ensureFile: false });
+            if (!mountedRef.current) return;
+            setGlossaryFileState((prev) => ({
+              ...prev,
+              busy: false,
+              available: Boolean(res?.available),
+              exists: Boolean(res?.exists),
+              filePath: res?.filePath || prev.filePath,
+            }));
+            if (!res?.ok) {
+              setGlossaryNotice(
+                uiLabel(
+                  "로컬 사전 파일을 읽을 수 없습니다.",
+                  "Could not read local glossary file.",
+                  settings,
+                ),
+              );
+              return;
+            }
+            if (!res.exists) {
+              setGlossaryNotice(
+                uiLabel(
+                  "아직 로컬 glossary.tsv 파일이 없습니다. '파일 열기'로 먼저 생성할 수 있습니다.",
+                  "No local glossary.tsv file yet. Click 'Open file' to create it.",
+                  settings,
+                ),
+              );
+              return;
+            }
+            const loadedText = String(res.text ?? "").slice(0, MAX_GLOSSARY_TEXT_CHARS);
+            const loadedParsed = parseGlossaryText(loadedText);
+            updateSettings({ glossaryCustomText: loadedText });
+            setGlossaryNotice(
+              uiLabel(
+                `로컬 파일에서 ${loadedParsed.entries.length}개 용어를 다시 불러왔습니다.`,
+                `Reloaded ${loadedParsed.entries.length} terms from local glossary.tsv.`,
+                settings,
+              ),
+            );
+          } catch (err) {
+            if (!mountedRef.current) return;
+            setGlossaryFileState((prev) => ({ ...prev, busy: false }));
+            setGlossaryNotice(formatTranslationError(err, settings));
+          }
         };
 
         const handleImportGlossaryFile = async (event) => {
@@ -1704,18 +1939,26 @@ function Settings({ ui }) {
               );
               return;
             }
-            const mergedText = [
-              String(settings.glossaryCustomText || "").trim(),
-              ...imported.entries.map((e) =>
-                e.target === e.source ? e.source : `${e.source} => ${e.target}`,
-              ),
-              ...[...imported.excluded].map((ex) => `!${ex}`),
-            ]
-              .filter(Boolean)
-              .join("\n")
-              .slice(0, MAX_GLOSSARY_TEXT_CHARS);
-            updateSettings({ glossaryCustomText: mergedText });
-            setGlossaryNotice(
+            const mergedEntries = new Map();
+            for (const e of parsedCustom.entries) {
+              mergedEntries.set(e.source.toLowerCase(), e);
+            }
+            for (const e of imported.entries) {
+              mergedEntries.set(e.source.toLowerCase(), e);
+            }
+            const mergedExcluded = new Set([
+              ...parsedCustom.excluded,
+              ...imported.excluded,
+            ]);
+            for (const k of mergedEntries.keys()) {
+              mergedExcluded.delete(k);
+            }
+            const nextText = formatCustomGlossaryEntriesToText(
+              [...mergedEntries.values()],
+              mergedExcluded,
+            );
+            saveCustomGlossaryText(
+              nextText,
               uiLabel(
                 `${imported.entries.length}개 용어를 가져왔습니다.`,
                 `Imported ${imported.entries.length} terms.`,
@@ -1864,30 +2107,121 @@ function Settings({ ui }) {
               })
             : null,
           settings.glossaryEnabled && showBuiltinGlossary
-            ? h(
-                "div",
-                {
-                  key: "glossary-builtin-preview",
-                  className: "t3x-tt-glossary-preview",
-                },
-                ...builtinEntries.map((entry) =>
+            ? (() => {
+                const q = builtinGlossaryFilter.trim().toLowerCase();
+                const visibleBuiltin = q
+                  ? builtinEntries.filter(
+                      (e) =>
+                        e.source.toLowerCase().includes(q) ||
+                        e.target.toLowerCase().includes(q),
+                    )
+                  : builtinEntries;
+                return h(
+                  "div",
+                  {
+                    key: "glossary-builtin-preview-wrap",
+                    className: "flex flex-col gap-2",
+                  },
                   h(
-                    "span",
+                    "div",
+                    { className: "flex flex-wrap items-center justify-between gap-2" },
+                    h(
+                      "span",
+                      { className: "text-xs text-muted-foreground" },
+                      uiLabel(
+                        "칩을 클릭하면 해당 내장 용어를 즉시 제외하거나 복원할 수 있습니다.",
+                        "Click any chip to exclude or restore that built-in term.",
+                        settings,
+                      ),
+                    ),
+                    h(ui.Input, {
+                      size: "sm",
+                      className: "w-44",
+                      value: builtinGlossaryFilter,
+                      placeholder: uiLabel("내장 용어 검색…", "Filter built-in…", settings),
+                      onChange: (e) => setBuiltinGlossaryFilter(e.target.value),
+                    }),
+                  ),
+                  h(
+                    "div",
+                    { className: "t3x-tt-glossary-preview" },
+                    ...visibleBuiltin.map((entry) => {
+                      const isExcluded = parsedCustom.excluded.has(
+                        entry.source.toLowerCase(),
+                      );
+                      const cls = [
+                        "t3x-tt-glossary-chip",
+                        entry.tier === "llm" ? "t3x-tt-glossary-chip-llm" : "",
+                        isExcluded ? "t3x-tt-glossary-chip-excluded" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
+                      return h(
+                        "button",
+                        {
+                          key: entry.source,
+                          type: "button",
+                          className: cls,
+                          title: isExcluded
+                            ? uiLabel("클릭하여 복원", "Click to restore", settings)
+                            : uiLabel("클릭하여 제외", "Click to exclude", settings),
+                          onClick: () => handleToggleExcludeBuiltin(entry.source),
+                        },
+                        `${entry.tier === "llm" ? "[LLM] " : ""}${
+                          entry.target === entry.source
+                            ? entry.source
+                            : `${entry.source} → ${entry.target}`
+                        }`,
+                      );
+                    }),
+                  ),
+                );
+              })()
+            : null,
+          settings.glossaryEnabled && glossaryFileState.available
+            ? h(ui.Row, {
+                key: "glossary-local-file",
+                title: uiLabel("로컬 사전 파일 (glossary.tsv)", "Local glossary file (glossary.tsv)", settings),
+                description: uiLabel(
+                  `경로: ${glossaryFileState.filePath} · 메모장·VS Code·엑셀에서 직접 편집한 뒤 '다시 읽기'를 누르면 즉시 반영됩니다.`,
+                  `Path: ${glossaryFileState.filePath} · Edit in VS Code, Notepad, or Excel, then click 'Reload' to apply.`,
+                  settings,
+                ),
+                control: h(
+                  "div",
+                  { className: "flex flex-wrap items-center gap-2" },
+                  h(
+                    ui.Button,
                     {
-                      key: entry.source,
-                      className:
-                        entry.tier === "llm"
-                          ? "t3x-tt-glossary-chip t3x-tt-glossary-chip-llm"
-                          : "t3x-tt-glossary-chip",
+                      size: "xs",
+                      variant: "outline",
+                      disabled: glossaryFileState.busy,
+                      onClick: () => handleOpenLocalGlossaryFile(false),
                     },
-                    `${entry.tier === "llm" ? "[LLM] " : ""}${
-                      entry.target === entry.source
-                        ? entry.source
-                        : `${entry.source} → ${entry.target}`
-                    }`,
+                    uiLabel("파일 열기", "Open file", settings),
+                  ),
+                  h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: glossaryFileState.busy,
+                      onClick: () => handleOpenLocalGlossaryFile(true),
+                    },
+                    uiLabel("폴더 열기", "Reveal folder", settings),
+                  ),
+                  h(
+                    ui.Button,
+                    {
+                      size: "xs",
+                      variant: "outline",
+                      disabled: glossaryFileState.busy,
+                      onClick: handleReloadLocalGlossaryFile,
+                    },
+                    uiLabel("다시 읽기", "Reload", settings),
                   ),
                 ),
-              )
+              })
             : null,
           settings.glossaryEnabled
             ? h(ui.Row, {
@@ -1940,93 +2274,276 @@ function Settings({ ui }) {
               })
             : null,
           settings.glossaryEnabled
-            ? h(
-                "div",
-                {
-                  key: "glossary-editor-wrap",
-                  className: "flex flex-col gap-2 pt-1",
-                },
-                h(
+            ? (() => {
+                const q = glossarySearch.trim().toLowerCase();
+                const filteredCustom = q
+                  ? parsedCustom.entries.filter(
+                      (e) =>
+                        e.source.toLowerCase().includes(q) ||
+                        e.target.toLowerCase().includes(q),
+                    )
+                  : parsedCustom.entries;
+                const excludedList = [...parsedCustom.excluded];
+
+                return h(
                   "div",
-                  { className: "flex flex-wrap items-center justify-between gap-2" },
-                  h(
-                    "span",
-                    { className: "text-xs text-muted-foreground" },
-                    glossaryNotice ||
-                      uiLabel(
-                        `사용자 정의 사전 · 한 줄에 하나씩 '원문 => 번역어', '원문 = 번역어', CSV/TSV, 원문 유지(단독), '!용어'(프리셋 제외)를 지원합니다. (${customCount}/${MAX_GLOSSARY_ENTRIES})`,
-                        `Custom glossary · One per line: 'src => tgt', 'src = tgt', CSV/TSV, standalone DNT term, or '!term' to exclude preset. (${customCount}/${MAX_GLOSSARY_ENTRIES})`,
-                        settings,
-                      ),
-                  ),
+                  {
+                    key: "glossary-editor-wrap",
+                    className: "flex flex-col gap-2 pt-1",
+                  },
                   h(
                     "div",
-                    { className: "flex flex-wrap items-center gap-2" },
-                    h("input", {
-                      ref: glossaryFileInputRef,
-                      type: "file",
-                      accept: ".txt,.csv,.tsv,text/plain,text/csv,text/tab-separated-values",
-                      style: { display: "none" },
-                      onChange: handleImportGlossaryFile,
-                    }),
+                    { className: "flex flex-wrap items-center justify-between gap-2" },
                     h(
-                      ui.Button,
-                      {
-                        size: "xs",
-                        variant: "outline",
-                        onClick: () => glossaryFileInputRef.current?.click(),
-                      },
-                      uiLabel("가져오기", "Import", settings),
+                      "span",
+                      { className: "text-xs text-muted-foreground" },
+                      glossaryNotice ||
+                        uiLabel(
+                          `사용자 정의 사전 (${customCount}/${MAX_GLOSSARY_ENTRIES})${excludedCount > 0 ? ` · 제외 ${excludedCount}` : ""}`,
+                          `Custom glossary (${customCount}/${MAX_GLOSSARY_ENTRIES})${excludedCount > 0 ? `, ${excludedCount} excluded` : ""}`,
+                          settings,
+                        ),
                     ),
                     h(
-                      ui.Button,
-                      {
-                        size: "xs",
-                        variant: "outline",
-                        onClick: handleExportGlossary,
-                      },
-                      uiLabel("TSV 내보내기", "Export TSV", settings),
-                    ),
-                    settings.glossaryCustomText
-                      ? h(
-                          ui.Button,
-                          {
-                            size: "xs",
-                            variant: "outline",
-                            onClick: () => {
-                              updateSettings({ glossaryCustomText: "" });
-                              setGlossaryNotice(
-                                uiLabel(
-                                  "사용자 정의 사전을 비웠습니다.",
-                                  "Cleared custom glossary.",
-                                  settings,
-                                ),
-                              );
+                      "div",
+                      { className: "flex flex-wrap items-center gap-2" },
+                      glossaryEditorMode === "table" && customCount > 0
+                        ? h(ui.Input, {
+                            size: "sm",
+                            className: "w-36",
+                            value: glossarySearch,
+                            placeholder: uiLabel("용어 검색…", "Search…", settings),
+                            onChange: (e) => setGlossarySearch(e.target.value),
+                          })
+                        : null,
+                      h(
+                        ui.Button,
+                        {
+                          size: "xs",
+                          variant: "outline",
+                          onClick: () =>
+                            setGlossaryEditorMode((prev) =>
+                              prev === "table" ? "text" : "table",
+                            ),
+                        },
+                        glossaryEditorMode === "table"
+                          ? uiLabel("텍스트 일괄 편집", "Raw text", settings)
+                          : uiLabel("표로 편집", "Table view", settings),
+                      ),
+                      h("input", {
+                        ref: glossaryFileInputRef,
+                        type: "file",
+                        accept: ".txt,.csv,.tsv,text/plain,text/csv,text/tab-separated-values",
+                        style: { display: "none" },
+                        onChange: handleImportGlossaryFile,
+                      }),
+                      h(
+                        ui.Button,
+                        {
+                          size: "xs",
+                          variant: "outline",
+                          onClick: () => glossaryFileInputRef.current?.click(),
+                        },
+                        uiLabel("가져오기", "Import", settings),
+                      ),
+                      h(
+                        ui.Button,
+                        {
+                          size: "xs",
+                          variant: "outline",
+                          onClick: handleExportGlossary,
+                        },
+                        uiLabel("TSV 내보내기", "Export TSV", settings),
+                      ),
+                      settings.glossaryCustomText
+                        ? h(
+                            ui.Button,
+                            {
+                              size: "xs",
+                              variant: "outline",
+                              onClick: () => {
+                                setEditingGlossaryKey("");
+                                saveCustomGlossaryText(
+                                  "",
+                                  uiLabel(
+                                    "사용자 정의 사전을 비웠습니다.",
+                                    "Cleared custom glossary.",
+                                    settings,
+                                  ),
+                                );
+                              },
                             },
-                          },
-                          uiLabel("비우기", "Clear", settings),
-                        )
-                      : null,
+                            uiLabel("비우기", "Clear", settings),
+                          )
+                        : null,
+                    ),
                   ),
-                ),
-                h("textarea", {
-                  className: "t3x-tt-glossary-textarea",
-                  rows: 5,
-                  value: settings.glossaryCustomText,
-                  "aria-label": uiLabel("사용자 정의 사전 편집", "Custom glossary editor", settings),
-                  placeholder: uiLabel(
-                    "# 예시:\nworktree => 워크트리\nrace condition = 경쟁 상태\nT3 Code\n!deadlock",
-                    "# Examples:\nworktree => 워크트리\nrace condition = 경쟁 상태\nT3 Code\n!deadlock",
-                    settings,
-                  ),
-                  onChange: (e) => {
-                    updateSettings({
-                      glossaryCustomText: e.target.value.slice(0, MAX_GLOSSARY_TEXT_CHARS),
-                    });
-                    if (glossaryNotice) setGlossaryNotice("");
-                  },
-                }),
-              )
+                  glossaryEditorMode === "table"
+                    ? h(
+                        "div",
+                        { className: "t3x-tt-glossary-table" },
+                        filteredCustom.length === 0
+                          ? h(
+                              "div",
+                              { className: "t3x-tt-glossary-empty" },
+                              customCount === 0
+                                ? uiLabel(
+                                    "등록된 사용자 용어가 없습니다. 위 '용어 빠르게 추가'나 로컬 glossary.tsv 파일, '가져오기'로 추가하세요.",
+                                    "No custom terms yet. Use Quick add, local glossary.tsv, or Import above.",
+                                    settings,
+                                  )
+                                : uiLabel(
+                                    "검색 조건과 일치하는 용어가 없습니다.",
+                                    "No terms match your search.",
+                                    settings,
+                                  ),
+                            )
+                          : null,
+                        ...filteredCustom.map((entry) => {
+                          const keyLower = entry.source.toLowerCase();
+                          const isEditing = editingGlossaryKey === keyLower;
+                          if (isEditing) {
+                            return h(
+                              "div",
+                              { key: keyLower, className: "t3x-tt-glossary-row" },
+                              h(
+                                "div",
+                                { className: "t3x-tt-glossary-row-terms" },
+                                h(ui.Input, {
+                                  size: "sm",
+                                  className: "w-36",
+                                  value: editingGlossarySrc,
+                                  placeholder: uiLabel("원문", "Source", settings),
+                                  onChange: (e) => setEditingGlossarySrc(e.target.value),
+                                  onKeyDown: (e) => {
+                                    if (e.key === "Enter") handleSaveEditGlossaryEntry();
+                                    if (e.key === "Escape") setEditingGlossaryKey("");
+                                  },
+                                }),
+                                h(ui.Input, {
+                                  size: "sm",
+                                  className: "w-36",
+                                  value: editingGlossaryTgt,
+                                  placeholder: uiLabel("번역어 (비우면 유지)", "Target (empty = keep)", settings),
+                                  onChange: (e) => setEditingGlossaryTgt(e.target.value),
+                                  onKeyDown: (e) => {
+                                    if (e.key === "Enter") handleSaveEditGlossaryEntry();
+                                    if (e.key === "Escape") setEditingGlossaryKey("");
+                                  },
+                                }),
+                              ),
+                              h(
+                                "div",
+                                { className: "flex items-center gap-1" },
+                                h(
+                                  ui.Button,
+                                  {
+                                    size: "xs",
+                                    variant: "outline",
+                                    onClick: handleSaveEditGlossaryEntry,
+                                  },
+                                  uiLabel("저장", "Save", settings),
+                                ),
+                                h(
+                                  ui.Button,
+                                  {
+                                    size: "xs",
+                                    variant: "outline",
+                                    onClick: () => setEditingGlossaryKey(""),
+                                  },
+                                  uiLabel("취소", "Cancel", settings),
+                                ),
+                              ),
+                            );
+                          }
+                          const isDnt = entry.target === entry.source;
+                          return h(
+                            "div",
+                            { key: keyLower, className: "t3x-tt-glossary-row" },
+                            h(
+                              "div",
+                              { className: "t3x-tt-glossary-row-terms" },
+                              h("span", { className: "t3x-tt-glossary-src" }, entry.source),
+                              isDnt
+                                ? h(
+                                    "span",
+                                    { className: "t3x-tt-glossary-dnt" },
+                                    uiLabel("원문 유지", "Keep verbatim", settings),
+                                  )
+                                : h(
+                                    React.Fragment,
+                                    null,
+                                    h("span", { className: "t3x-tt-glossary-arrow" }, "→"),
+                                    h("span", { className: "t3x-tt-glossary-tgt" }, entry.target),
+                                  ),
+                            ),
+                            h(
+                              "div",
+                              { className: "flex items-center gap-1" },
+                              h(
+                                ui.Button,
+                                {
+                                  size: "xs",
+                                  variant: "outline",
+                                  onClick: () => handleStartEditGlossaryEntry(entry),
+                                },
+                                uiLabel("수정", "Edit", settings),
+                              ),
+                              h(
+                                ui.Button,
+                                {
+                                  size: "xs",
+                                  variant: "outline",
+                                  onClick: () => handleDeleteGlossaryEntry(entry.source),
+                                },
+                                uiLabel("삭제", "Delete", settings),
+                              ),
+                            ),
+                          );
+                        }),
+                        excludedList.length > 0
+                          ? h(
+                              "div",
+                              { className: "flex flex-wrap items-center gap-1 pt-1" },
+                              h(
+                                "span",
+                                { className: "text-xs text-muted-foreground" },
+                                uiLabel("제외된 내장 용어:", "Excluded built-ins:", settings),
+                              ),
+                              ...excludedList.map((ex) =>
+                                h(
+                                  "button",
+                                  {
+                                    key: `excl-${ex}`,
+                                    type: "button",
+                                    className:
+                                      "t3x-tt-glossary-chip t3x-tt-glossary-chip-excluded",
+                                    title: uiLabel("클릭하여 복원", "Click to restore", settings),
+                                    onClick: () => handleToggleExcludeBuiltin(ex),
+                                  },
+                                  `${ex} ↺`,
+                                ),
+                              ),
+                            )
+                          : null,
+                      )
+                    : h("textarea", {
+                        className: "t3x-tt-glossary-textarea",
+                        rows: 5,
+                        value: settings.glossaryCustomText,
+                        "aria-label": uiLabel("사용자 정의 사전 편집", "Custom glossary editor", settings),
+                        placeholder: uiLabel(
+                          "# 예시 (탭 또는 => 구분):\nworktree\t워크트리\nrace condition => 경쟁 상태\nT3 Code\n!deadlock",
+                          "# Examples (TAB or => separated):\nworktree\t워크트리\nrace condition => 경쟁 상태\nT3 Code\n!deadlock",
+                          settings,
+                        ),
+                        onChange: (e) => {
+                          saveCustomGlossaryText(e.target.value);
+                          if (glossaryNotice) setGlossaryNotice("");
+                        },
+                      }),
+                );
+              })()
             : null,
         ];
       })(),

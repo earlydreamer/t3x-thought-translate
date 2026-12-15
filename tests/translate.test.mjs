@@ -7596,7 +7596,7 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   const tree2 = renderTree();
   const chips = findNodes(
     tree2,
-    (n) => n.type === "span" && String(n.props?.className || "").includes("t3x-tt-glossary-chip"),
+    (n) => n.type === "button" && String(n.props?.className || "").includes("t3x-tt-glossary-chip"),
   );
   assert.ok(chips.length >= 150, "Preview chips should display expanded Tier 1 built-in glossary entries");
   assert.equal(
@@ -7604,6 +7604,20 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
     false,
     "Bergamot-only mode should not display Tier 2 LLM-only chips",
   );
+
+  // Clicking a built-in chip immediately toggles exclusion (!term)
+  const deadlockChip = chips.find((c) => String(c.children?.[0] || "").startsWith("deadlock →"));
+  assert.ok(deadlockChip);
+  deadlockChip.props.onClick();
+  assert.equal(store.get("settings").glossaryCustomText, "!deadlock");
+  // Clicking again restores it
+  const tree2b = renderTree();
+  const deadlockChip2 = findNodes(
+    tree2b,
+    (n) => n.type === "button" && String(n.children?.[0] || "").startsWith("deadlock →"),
+  )[0];
+  deadlockChip2.props.onClick();
+  assert.equal(store.get("settings").glossaryCustomText, "");
 
   // Switch engine to openai-compatible & targetLang to ja -> Tier 2 Japanese LLM chips appear
   store.set("settings", {
@@ -7614,7 +7628,7 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   const treeLlm = renderTree();
   const llmChips = findNodes(
     treeLlm,
-    (n) => n.type === "span" && String(n.props?.className || "").includes("t3x-tt-glossary-chip-llm"),
+    (n) => n.type === "button" && String(n.props?.className || "").includes("t3x-tt-glossary-chip-llm"),
   );
   assert.ok(llmChips.length >= 50, "Local LLM mode should include Tier 2 context-aware chips");
   assert.ok(
@@ -7627,13 +7641,12 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
     targetLang: "ko",
   });
 
-  // Quick-add a custom term
+  // Quick-add a custom term -> saved in clean TSV format and rendered in visual table row
   const quickRow = findNodes(
     tree2,
     (n) => n.type === "Row" && n.props?.title === "용어 빠르게 추가",
   )[0];
   const inputs = findNodes(quickRow, (n) => n.type === "Input");
-  const addBtn = findNodes(quickRow, (n) => n.type === "Button" && n.children?.includes("추가"))[0];
   assert.equal(inputs.length, 2);
   inputs[0].props.onChange({ target: { value: "agentic loop" } });
   inputs[1].props.onChange({ target: { value: "에이전트 루프" } });
@@ -7644,7 +7657,39 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   )[0];
   addBtn3.props.onClick();
 
-  assert.equal(store.get("settings").glossaryCustomText, "agentic loop => 에이전트 루프");
+  assert.equal(store.get("settings").glossaryCustomText, "agentic loop\t에이전트 루프");
+
+  // Visual table row supports inline edit and delete
+  const tree4 = renderTree();
+  const rows4 = findNodes(tree4, (n) => n.props?.className === "t3x-tt-glossary-row");
+  assert.equal(rows4.length, 1);
+  const editBtn = findNodes(
+    rows4[0],
+    (n) => n.type === "Button" && n.children?.includes("수정"),
+  )[0];
+  assert.ok(editBtn);
+  editBtn.props.onClick();
+
+  const tree5 = renderTree();
+  const editRow5 = findNodes(tree5, (n) => n.props?.className === "t3x-tt-glossary-row")[0];
+  const editInputs = findNodes(editRow5, (n) => n.type === "Input");
+  assert.equal(editInputs.length, 2);
+  editInputs[1].props.onChange({ target: { value: "에이전트 실행 루프" } });
+  const tree6 = renderTree();
+  const saveBtn = findNodes(
+    tree6,
+    (n) => n.type === "Button" && n.children?.includes("저장"),
+  )[0];
+  saveBtn.props.onClick();
+  assert.equal(store.get("settings").glossaryCustomText, "agentic loop\t에이전트 실행 루프");
+
+  const tree7 = renderTree();
+  const delBtn = findNodes(
+    tree7,
+    (n) => n.type === "Button" && n.children?.includes("삭제"),
+  )[0];
+  delBtn.props.onClick();
+  assert.equal(store.get("settings").glossaryCustomText, "");
 });
 
 test("server custom glossary.tsv RPCs support atomic read/write, BOM, size cap, open hook, and client fallback", async () => {
