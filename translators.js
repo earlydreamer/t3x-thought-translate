@@ -16,6 +16,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   model: "",
   localLlmConcurrencyMode: "auto", // "auto" | "manual"
   localLlmConcurrency: DEFAULT_LOCAL_LLM_CONCURRENCY,
+  glossaryEnabled: true, // Enable terminology glossary for offline NMT & local/private LLM
+  glossaryBuiltinPreset: true, // Include curated built-in technical terminology preset
+  glossaryCustomText: "", // User-defined glossary lines (`src = tgt`, TSV/CSV, or DNT)
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
@@ -190,6 +193,18 @@ function normalizeSettings(raw) {
       src.localLlmConcurrency,
       DEFAULT_SETTINGS.localLlmConcurrency,
     ),
+    glossaryEnabled:
+      typeof src.glossaryEnabled === "boolean"
+        ? src.glossaryEnabled
+        : DEFAULT_SETTINGS.glossaryEnabled,
+    glossaryBuiltinPreset:
+      typeof src.glossaryBuiltinPreset === "boolean"
+        ? src.glossaryBuiltinPreset
+        : DEFAULT_SETTINGS.glossaryBuiltinPreset,
+    glossaryCustomText:
+      typeof src.glossaryCustomText === "string"
+        ? src.glossaryCustomText.slice(0, MAX_GLOSSARY_TEXT_CHARS)
+        : DEFAULT_SETTINGS.glossaryCustomText,
   };
 }
 
@@ -518,9 +533,14 @@ async function translateWithOpenAiDirect(
   }
 
   const wantStream = typeof onDelta === "function";
+  const activeGlossary =
+    typeof resolveActiveGlossaryEntries === "function"
+      ? resolveActiveGlossaryEntries(settings, { engine: "openai-compatible" })
+      : [];
   const payload = buildOpenAiTranslationPayload(model, text, settings.targetLang, {
     endpointUrl: settings.endpointUrl,
     stream: wantStream,
+    glossary: activeGlossary,
   });
   let activeUrl = new URL(payload.url);
   const deadlineAt = Date.now() + timeoutMs;
@@ -1060,12 +1080,30 @@ function createTranslationClient(
       settings.fallbackEngine === "openai-compatible";
     const endpointKey = usesEndpoint ? settings.endpointUrl : "";
     const modelKey = usesEndpoint ? settings.model : "";
+    const usesGlossary =
+      settings.engine === "bergamot" ||
+      settings.fallbackEngine === "bergamot" ||
+      usesEndpoint;
+    const glossaryKey =
+      usesGlossary &&
+      settings.glossaryEnabled !== false &&
+      typeof resolveActiveGlossaryEntries === "function" &&
+      typeof serializeGlossaryEntries === "function"
+        ? hashText(
+            serializeGlossaryEntries(
+              resolveActiveGlossaryEntries(settings, {
+                includeLlmExtended: usesEndpoint,
+              }),
+            ),
+          )
+        : "g0";
     return [
       settings.engine,
       settings.fallbackEngine,
       settings.targetLang,
       endpointKey,
       modelKey,
+      glossaryKey,
       hashText(text),
     ].join(":");
   }
@@ -1131,14 +1169,29 @@ function createTranslationClient(
       const rpcTimeoutSec = Math.round(rpcTimeoutMs / 1000);
 
       const callBackendTranslate = async () => {
-        const res = await withTimeout(
-          host.server.call("translate", {
+        const rpcParams = {
+          text,
+          engine: adapter.id,
+          targetLang: settings.targetLang,
+          endpointUrl: settings.endpointUrl,
+          model: settings.model,
+        };
+        if (
+          adapter.id === "openai-compatible" &&
+          typeof resolveActiveGlossaryEntries === "function" &&
+          typeof matchGlossaryEntries === "function"
+        ) {
+          const matchedGlossary = matchGlossaryEntries(
             text,
-            engine: adapter.id,
-            targetLang: settings.targetLang,
-            endpointUrl: settings.endpointUrl,
-            model: settings.model,
-          }),
+            resolveActiveGlossaryEntries(settings, { engine: "openai-compatible" }),
+            { maxMatches: MAX_GLOSSARY_LLM_MATCHES },
+          );
+          if (matchedGlossary.length > 0) {
+            rpcParams.glossary = matchedGlossary;
+          }
+        }
+        const res = await withTimeout(
+          host.server.call("translate", rpcParams),
           rpcTimeoutMs,
           `Background translation server timed out after ${rpcTimeoutSec}s.`,
         );

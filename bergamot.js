@@ -363,13 +363,17 @@ function restoreBergamotInline(text, tokens) {
   });
 }
 
-function prepareBergamotSegments(text) {
+function prepareBergamotSegments(text, glossaryEntries = []) {
   const input = String(text ?? "");
   if (!input) return { segments: [], translatableIndices: [] };
 
   const fenceParts = input.split(/(```[\s\S]*?```)/g);
   const segments = [];
   const translatableIndices = [];
+  const hasGlossary =
+    Array.isArray(glossaryEntries) &&
+    glossaryEntries.length > 0 &&
+    typeof applyGlossaryPlaceholders === "function";
 
   for (const part of fenceParts) {
     if (!part) continue;
@@ -389,14 +393,18 @@ function prepareBergamotSegments(text) {
       const lead = leadMatch ? leadMatch[1] : "";
       const trail = trailMatch ? trailMatch[1] : "";
       const core = lp.slice(lead.length, lp.length - trail.length);
-      const { masked, tokens } = protectBergamotInline(core);
+      const { masked: codeMasked, tokens } = protectBergamotInline(core);
+      const termResult = hasGlossary
+        ? applyGlossaryPlaceholders(codeMasked, glossaryEntries)
+        : { masked: codeMasked, tokens: [] };
       const idx = segments.length;
       segments.push({
         kind: "translate",
         lead,
         trail,
-        masked,
+        masked: termResult.masked,
         tokens,
+        termTokens: termResult.tokens,
       });
       translatableIndices.push(idx);
     }
@@ -405,14 +413,23 @@ function prepareBergamotSegments(text) {
   return { segments, translatableIndices };
 }
 
-function reassembleBergamotSegments(prepared, translatedLines) {
+function reassembleBergamotSegments(prepared, translatedLines, { targetLang = "" } = {}) {
+  const toLang = normalizeBergamotLang(targetLang);
   let cursor = 0;
   return prepared.segments
     .map((seg) => {
       if (seg.kind === "raw") return seg.text;
       const rawOut = translatedLines[cursor] ?? seg.masked;
       cursor += 1;
-      const restored = restoreBergamotInline(rawOut, seg.tokens);
+      const hasTerms = Array.isArray(seg.termTokens) && seg.termTokens.length > 0;
+      const restored =
+        hasTerms && typeof restorePlaceholdersSinglePass === "function"
+          ? restorePlaceholdersSinglePass(rawOut, {
+              codeTokens: seg.tokens,
+              termTokens: seg.termTokens,
+              fixKoreanJosa: toLang === "ko",
+            })
+          : restoreBergamotInline(rawOut, seg.tokens);
       return `${seg.lead}${restored}${seg.trail}`;
     })
     .join("");
@@ -1524,7 +1541,11 @@ function createBergamotManager({
     if (!input.trim()) return "";
 
     const toLang = normalizeBergamotLang(settings?.targetLang || "ko");
-    const prepared = prepareBergamotSegments(input);
+    const glossaryEntries =
+      typeof resolveActiveGlossaryEntries === "function"
+        ? resolveActiveGlossaryEntries(settings, { engine: "bergamot" })
+        : [];
+    const prepared = prepareBergamotSegments(input, glossaryEntries);
     if (prepared.translatableIndices.length === 0) {
       return input;
     }
@@ -1662,7 +1683,7 @@ function createBergamotManager({
       return joined;
     });
 
-    return reassembleBergamotSegments(prepared, translatedLines);
+    return reassembleBergamotSegments(prepared, translatedLines, { targetLang: toLang });
   }
 
   async function downloadModelForTarget(targetLang, { onProgress = null } = {}) {

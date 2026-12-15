@@ -381,7 +381,7 @@ function stripNonProseForLangDetect(text) {
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
     .replace(/https?:\/\/\S+/g, " ")
-    .replace(/\bXCODE\d+X\b/gi, " ")
+    .replace(/\b(?:XCODE|XTERM)\d+X\b/gi, " ")
     .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
     .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
     .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
@@ -884,21 +884,39 @@ function cleanLocalLlmOutput(rawText, family = "generic", { trim = true } = {}) 
 }
 
 // Auto-apply official translation prompts when a dedicated translation model (PLaMo 3 / Hy-MT3) is selected
-// (전용 번역 모델 감지 시 공식 프롬프트 및 Ollama Hy-MT3 raw 우회 페이로드 자동 적용).
+// (전용 번역 모델 감지 시 공식 프롬프트 및 Ollama Hy-MT3 raw 우회 페이로드·사전 주입 자동 적용).
 function buildOpenAiTranslationPayload(
   modelName,
   text,
   targetLang,
-  { endpointUrl = "", stream = false } = {},
+  { endpointUrl = "", stream = false, glossary = [] } = {},
 ) {
   const model = typeof modelName === "string" ? modelName.trim() : "";
   const input = typeof text === "string" ? text : String(text ?? "");
   const chatUrl = endpointUrl ? resolveOpenAiChatUrl(endpointUrl, "endpointUrl") : "";
   const family = detectTranslationModelFamily(model);
+  const normalizedGlossary = normalizeGlossaryEntriesList(glossary, {
+    maxEntries: MAX_GLOSSARY_ENTRIES,
+  });
+  const matchedGlossary =
+    normalizedGlossary.length > 0
+      ? matchGlossaryEntries(input, normalizedGlossary, {
+          maxMatches: MAX_GLOSSARY_LLM_MATCHES,
+        })
+      : [];
 
   if (family === "plamo3") {
     const safeInput = input.replace(/<\|plamo:/g, "<\\|plamo:");
     const plamoLang = toPlamoLangCode(targetLang);
+    const headerLines = ["[plamo-translate]", `target_lang=${plamoLang}`];
+    for (const item of matchedGlossary) {
+      const safeSrc = item.source
+        .replace(/<\|plamo:/g, "<\\|plamo:")
+        .replace(/=>/g, "->");
+      const safeTgt = item.target.replace(/<\|plamo:/g, "<\\|plamo:");
+      headerLines.push(`glossary=${safeSrc} => ${safeTgt}`);
+    }
+    headerLines.push("---");
     return {
       family: "plamo3",
       protocol: "openai-chat",
@@ -911,7 +929,7 @@ function buildOpenAiTranslationPayload(
         messages: [
           {
             role: "system",
-            content: `[plamo-translate]\ntarget_lang=${plamoLang}\n---`,
+            content: headerLines.join("\n"),
           },
           {
             role: "user",
@@ -926,7 +944,20 @@ function buildOpenAiTranslationPayload(
     const key = String(targetLang || "").trim();
     const targetName = LOCAL_LLM_TARGET_ENGLISH_NAMES[key] || key || "Korean";
     const safeInput = input.replace(/<｜hy_/g, "<\\｜hy_");
+    const glossaryPrefix =
+      matchedGlossary.length > 0
+        ? `Reference the following translations:\n` +
+          matchedGlossary
+            .map((item) => {
+              const safeSrc = item.source.replace(/<｜hy_/g, "<\\｜hy_");
+              const safeTgt = item.target.replace(/<｜hy_/g, "<\\｜hy_");
+              return `${safeSrc} translates to ${safeTgt}`;
+            })
+            .join("\n") +
+          "\n"
+        : "";
     const userPrompt =
+      `${glossaryPrefix}` +
       `Translate the following text into ${targetName}. ` +
       `Note that you should only output the translated result without any additional explanation:\n\n` +
       safeInput;
@@ -979,6 +1010,14 @@ function buildOpenAiTranslationPayload(
     };
   }
 
+  const genericGlossaryBlock =
+    matchedGlossary.length > 0
+      ? `\nWhen the following terms appear, use these preferred translations (adjusting grammar and particles naturally):\n` +
+        matchedGlossary
+          .map((item) => `- ${item.source} => ${item.target}`)
+          .join("\n")
+      : "";
+
   return {
     family: "generic",
     protocol: "openai-chat",
@@ -994,7 +1033,8 @@ function buildOpenAiTranslationPayload(
           content:
             `Translate the following reasoning/thought text into ${targetLang}. ` +
             `Preserve file paths, CLI commands, code identifiers, error messages, and Markdown formatting verbatim. ` +
-            `Output only the translated text with no extra commentary.`,
+            `Output only the translated text with no extra commentary.` +
+            genericGlossaryBlock,
         },
         {
           role: "user",
@@ -1340,4 +1380,930 @@ function splitParallelLocalSegments(
   }
 
   return coalesced;
+}
+
+// Unified terminology glossary utilities shared by Bergamot (placeholder + Korean josa fix)
+// and Local/Private LLM prompts (PLaMo 3 / Hy-MT3 / generic dynamic injection)
+// (Bergamot 플레이스홀더·조사 보정과 로컬 LLM 동적 사전 주입이 공유하는 통합 용어 사전 유틸리티).
+const MAX_GLOSSARY_TEXT_CHARS = 32_000;
+const MAX_GLOSSARY_ENTRIES = 500;
+const MAX_GLOSSARY_RPC_ENTRIES = 64;
+const MAX_GLOSSARY_TERM_LEN = 120;
+const MAX_GLOSSARY_LLM_MATCHES = 24;
+const MAX_GLOSSARY_BERGAMOT_REPLACEMENTS_PER_LINE = 12;
+
+// Language-agnostic Do-Not-Translate technical identifiers and acronyms.
+const BUILTIN_TECH_DNT_TERMS = Object.freeze([
+  "TypeScript",
+  "JavaScript",
+  "WebAssembly",
+  "GraphQL",
+  "PostgreSQL",
+  "Kubernetes",
+  "Docker",
+  "Webpack",
+  "Vite",
+  "Node.js",
+  "Next.js",
+  "React",
+  "Rust",
+  "Python",
+  "OAuth",
+  "CORS",
+  "SSRF",
+  "XSS",
+  "CSRF",
+  "HTML",
+  "CSS",
+  "JSON",
+  "YAML",
+  "TOML",
+  "WASM",
+  "gRPC",
+  "REST",
+  "JWT",
+  "TLS",
+  "SSH",
+  "SQL",
+  "stdin",
+  "stdout",
+  "stderr",
+  "pnpm",
+  "npm",
+]);
+
+// Tier 1 (Core safe preset): en->ko multi-word technical phrases and unambiguous domain nouns.
+// Safe for both deterministic NMT (Bergamot placeholder masking) and Local LLM prompts.
+// Curated with public-domain references including RanolP/ko-translation-terms (Unlicense).
+const BUILTIN_TECH_GLOSSARY_KO = Object.freeze([
+  // Git, workflow & software engineering phrases
+  Object.freeze(["pull request", "PR"]),
+  Object.freeze(["merge request", "MR"]),
+  Object.freeze(["code review", "코드 리뷰"]),
+  Object.freeze(["breaking change", "브레이킹 체인지"]),
+  Object.freeze(["cherry-pick", "체리픽"]),
+  Object.freeze(["fast-forward", "패스트포워드"]),
+  Object.freeze(["semantic versioning", "시맨틱 버저닝"]),
+  Object.freeze(["best practice", "모범 사례"]),
+  Object.freeze(["single source of truth", "단일 진실 공급원"]),
+  Object.freeze(["dry run", "드라이 런"]),
+  Object.freeze(["end-to-end", "E2E"]),
+  Object.freeze(["feature flag", "피처 플래그"]),
+  Object.freeze(["edge case", "엣지 케이스"]),
+  Object.freeze(["side effect", "부수 효과"]),
+  Object.freeze(["entry point", "진입점"]),
+  Object.freeze(["call site", "호출 지점"]),
+  Object.freeze(["exit code", "종료 코드"]),
+  Object.freeze(["return value", "반환값"]),
+  Object.freeze(["third-party", "서드파티"]),
+  Object.freeze(["third party", "서드파티"]),
+  // Concurrency, runtime, web & systems phrases
+  Object.freeze(["race condition", "경쟁 상태"]),
+  Object.freeze(["stack trace", "스택 트레이스"]),
+  Object.freeze(["call stack", "콜 스택"]),
+  Object.freeze(["event loop", "이벤트 루프"]),
+  Object.freeze(["control flow", "흐름 제어"]),
+  Object.freeze(["memory leak", "메모리 누수"]),
+  Object.freeze(["memory alignment", "메모리 정렬"]),
+  Object.freeze(["automatic memory management", "자동 메모리 관리"]),
+  Object.freeze(["garbage collection", "가비지 컬렉션"]),
+  Object.freeze(["reference counting", "참조 카운팅"]),
+  Object.freeze(["inter-process communication", "프로세스 간 통신"]),
+  Object.freeze(["foreign function interface", "외부 함수 인터페이스"]),
+  Object.freeze(["operating system", "운영 체제"]),
+  Object.freeze(["fault tolerance", "장애 허용"]),
+  Object.freeze(["event-driven", "이벤트 기반"]),
+  Object.freeze(["floating point", "부동 소수점"]),
+  Object.freeze(["double precision", "배정밀도"]),
+  Object.freeze(["global variable", "전역 변수"]),
+  Object.freeze(["regular expression", "정규 표현식"]),
+  Object.freeze(["filename extension", "파일 확장자"]),
+  Object.freeze(["shallow copy", "얕은 복사"]),
+  Object.freeze(["deep copy", "깊은 복사"]),
+  Object.freeze(["lazy loading", "지연 로딩"]),
+  Object.freeze(["lazy evaluation", "지연 평가"]),
+  Object.freeze(["cold start", "콜드 스타트"]),
+  Object.freeze(["round trip", "라운드트립"]),
+  Object.freeze(["hot reload", "핫 리로드"]),
+  Object.freeze(["rate limiting", "요청 제한"]),
+  Object.freeze(["rate limit", "요청 제한"]),
+  Object.freeze(["tree shaking", "트리 셰이킹"]),
+  Object.freeze(["dependency injection", "의존성 주입"]),
+  Object.freeze(["source map", "소스 맵"]),
+  Object.freeze(["type guard", "타입 가드"]),
+  Object.freeze(["type inference", "타입 추론"]),
+  Object.freeze(["React hook", "React 훅"]),
+  Object.freeze(["custom hook", "커스텀 훅"]),
+  Object.freeze(["lifecycle hook", "라이프사이클 훅"]),
+  Object.freeze(["non-lexical lifetime", "NLL"]),
+  // Security & cryptography phrases
+  Object.freeze(["supply chain attack", "공급망 공격"]),
+  Object.freeze(["private key", "비밀 키"]),
+  Object.freeze(["public key", "공개 키"]),
+  Object.freeze(["brute force", "브루트포스"]),
+  Object.freeze(["zero-day", "제로데이"]),
+  // Algorithms & data structures phrases
+  Object.freeze(["abstract data type", "추상 자료형"]),
+  Object.freeze(["associative array", "연관 배열"]),
+  Object.freeze(["data structure", "자료 구조"]),
+  Object.freeze(["binary search tree", "이진 탐색 트리"]),
+  Object.freeze(["binary search", "이진 탐색"]),
+  Object.freeze(["binary tree", "이진 트리"]),
+  Object.freeze(["breadth-first search", "너비 우선 탐색"]),
+  Object.freeze(["depth-first search", "깊이 우선 탐색"]),
+  Object.freeze(["divide and conquer", "분할 정복"]),
+  Object.freeze(["dynamic programming", "동적 계획법"]),
+  Object.freeze(["linked list", "연결 리스트"]),
+  Object.freeze(["merge sort", "병합 정렬"]),
+  Object.freeze(["bubble sort", "버블 정렬"]),
+  Object.freeze(["insertion sort", "삽입 정렬"]),
+  Object.freeze(["selection sort", "선택 정렬"]),
+  Object.freeze(["segment tree", "세그먼트 트리"]),
+  Object.freeze(["hash table", "해시 테이블"]),
+  Object.freeze(["hash map", "해시맵"]),
+  Object.freeze(["hash set", "해시셋"]),
+  Object.freeze(["time complexity", "시간 복잡도"]),
+  Object.freeze(["space complexity", "공간 복잡도"]),
+  // AI & coding agent phrases
+  Object.freeze(["artificial intelligence", "인공지능"]),
+  Object.freeze(["machine learning", "머신러닝"]),
+  Object.freeze(["transfer learning", "전이 학습"]),
+  Object.freeze(["state of the art", "최신 최고 성능(SOTA)"]),
+  Object.freeze(["system prompt", "시스템 프롬프트"]),
+  Object.freeze(["context window", "컨텍스트 윈도우"]),
+  Object.freeze(["tool call", "도구 호출"]),
+  Object.freeze(["function calling", "함수 호출"]),
+  Object.freeze(["fine-tuning", "파인튜닝"]),
+  Object.freeze(["tokenization", "토큰화"]),
+  Object.freeze(["quantization", "양자화"]),
+  // Unambiguous single-word technical nouns (low polysemy risk in NMT)
+  Object.freeze(["subagent", "서브에이전트"]),
+  Object.freeze(["boilerplate", "보일러플레이트"]),
+  Object.freeze(["worktree", "워크트리"]),
+  Object.freeze(["monorepo", "모노레포"]),
+  Object.freeze(["middleware", "미들웨어"]),
+  Object.freeze(["rehydration", "리하이드레이션"]),
+  Object.freeze(["dehydration", "디하이드레이션"]),
+  Object.freeze(["hydration", "하이드레이션"]),
+  Object.freeze(["deserialization", "역직렬화"]),
+  Object.freeze(["serialization", "직렬화"]),
+  Object.freeze(["polymorphism", "다형성"]),
+  Object.freeze(["internationalization", "국제화"]),
+  Object.freeze(["localization", "지역화"]),
+  Object.freeze(["concurrency", "동시성"]),
+  Object.freeze(["refactoring", "리팩터링"]),
+  Object.freeze(["memoization", "메모이제이션"]),
+  Object.freeze(["idempotent", "멱등"]),
+  Object.freeze(["debounce", "디바운스"]),
+  Object.freeze(["throttle", "스로틀"]),
+  Object.freeze(["deadlock", "데드락"]),
+  Object.freeze(["livelock", "라이브락"]),
+  Object.freeze(["webhook", "웹훅"]),
+  Object.freeze(["callback", "콜백"]),
+  Object.freeze(["closure", "클로저"]),
+  Object.freeze(["namespace", "네임스페이스"]),
+  Object.freeze(["polyfill", "폴리필"]),
+  Object.freeze(["linter", "린터"]),
+  Object.freeze(["bundler", "번들러"]),
+  Object.freeze(["transpiler", "트랜스파일러"]),
+  Object.freeze(["toolchain", "툴체인"]),
+  Object.freeze(["codebase", "코드베이스"]),
+  Object.freeze(["frontmatter", "프론트매터"]),
+  Object.freeze(["workstream", "워크스트림"]),
+  Object.freeze(["lockfile", "락파일"]),
+  Object.freeze(["codepoint", "코드포인트"]),
+  Object.freeze(["runbook", "런북"]),
+  Object.freeze(["subshell", "서브셸"]),
+  Object.freeze(["sandbox", "샌드박스"]),
+  Object.freeze(["daemon", "데몬"]),
+  Object.freeze(["symlink", "심볼릭 링크"]),
+  Object.freeze(["regex", "정규식"]),
+  Object.freeze(["bruteforce", "브루트포스"]),
+  Object.freeze(["minifying", "미니파이"]),
+  Object.freeze(["automata", "오토마타"]),
+  Object.freeze(["superscript", "위 첨자"]),
+  Object.freeze(["subscript", "아래 첨자"]),
+]);
+
+// Tier 2 (Local LLM context-aware extension): single-word dev terms that can overlap with
+// common verbs/nouns in static NMT, so they are injected only for context-aware Local/Private LLMs
+// (문맥 구분이 가능한 로컬 LLM 전용 확장 용어 — Bergamot 오탐 방지를 위해 NMT 경로에서는 자동 제외).
+const BUILTIN_TECH_GLOSSARY_KO_LLM = Object.freeze([
+  Object.freeze(["branch", "브랜치"]),
+  Object.freeze(["commit", "커밋"]),
+  Object.freeze(["repository", "저장소"]),
+  Object.freeze(["merge", "병합"]),
+  Object.freeze(["rebase", "리베이스"]),
+  Object.freeze(["stash", "스태시"]),
+  Object.freeze(["conflict", "충돌"]),
+  Object.freeze(["upstream", "업스트림"]),
+  Object.freeze(["downstream", "다운스트림"]),
+  Object.freeze(["changelog", "변경 이력"]),
+  Object.freeze(["hook", "훅"]),
+  Object.freeze(["props", "props"]),
+  Object.freeze(["component", "컴포넌트"]),
+  Object.freeze(["effect", "이펙트"]),
+  Object.freeze(["attribute", "속성"]),
+  Object.freeze(["responsive", "반응형"]),
+  Object.freeze(["directive", "디렉티브"]),
+  Object.freeze(["router", "라우터"]),
+  Object.freeze(["endpoint", "엔드포인트"]),
+  Object.freeze(["payload", "페이로드"]),
+  Object.freeze(["header", "헤더"]),
+  Object.freeze(["cookie", "쿠키"]),
+  Object.freeze(["session", "세션"]),
+  Object.freeze(["token", "토큰"]),
+  Object.freeze(["cache", "캐시"]),
+  Object.freeze(["proxy", "프록시"]),
+  Object.freeze(["origin", "오리진"]),
+  Object.freeze(["array", "배열"]),
+  Object.freeze(["object", "객체"]),
+  Object.freeze(["class", "클래스"]),
+  Object.freeze(["method", "메서드"]),
+  Object.freeze(["function", "함수"]),
+  Object.freeze(["interface", "인터페이스"]),
+  Object.freeze(["instance", "인스턴스"]),
+  Object.freeze(["module", "모듈"]),
+  Object.freeze(["package", "패키지"]),
+  Object.freeze(["library", "라이브러리"]),
+  Object.freeze(["framework", "프레임워크"]),
+  Object.freeze(["dependency", "의존성"]),
+  Object.freeze(["annotation", "어노테이션"]),
+  Object.freeze(["assertion", "어설션"]),
+  Object.freeze(["exception", "예외"]),
+  Object.freeze(["error", "오류"]),
+  Object.freeze(["warning", "경고"]),
+  Object.freeze(["regression", "회귀"]),
+  Object.freeze(["inheritance", "상속"]),
+  Object.freeze(["declaration", "선언"]),
+  Object.freeze(["expression", "표현식"]),
+  Object.freeze(["statement", "구문"]),
+  Object.freeze(["property", "속성"]),
+  Object.freeze(["reference", "참조"]),
+  Object.freeze(["pointer", "포인터"]),
+  Object.freeze(["buffer", "버퍼"]),
+  Object.freeze(["stream", "스트림"]),
+  Object.freeze(["thread", "스레드"]),
+  Object.freeze(["process", "프로세스"]),
+  Object.freeze(["worker", "워커"]),
+  Object.freeze(["socket", "소켓"]),
+  Object.freeze(["pipeline", "파이프라인"]),
+  Object.freeze(["queue", "큐"]),
+  Object.freeze(["stack", "스택"]),
+  Object.freeze(["heap", "힙"]),
+  Object.freeze(["shell", "셸"]),
+  Object.freeze(["terminal", "터미널"]),
+  Object.freeze(["console", "콘솔"]),
+  Object.freeze(["directory", "디렉터리"]),
+  Object.freeze(["path", "경로"]),
+  Object.freeze(["archive", "아카이브"]),
+  Object.freeze(["lifecycle", "생명주기"]),
+  Object.freeze(["lifetime", "수명"]),
+  Object.freeze(["ownership", "소유권"]),
+  Object.freeze(["borrow", "대여"]),
+  Object.freeze(["permission", "권한"]),
+  Object.freeze(["encrypt", "암호화"]),
+  Object.freeze(["decrypt", "복호화"]),
+  Object.freeze(["bandwidth", "대역폭"]),
+  Object.freeze(["latency", "지연 시간"]),
+  Object.freeze(["throughput", "처리량"]),
+  Object.freeze(["schema", "스키마"]),
+  Object.freeze(["migration", "마이그레이션"]),
+  Object.freeze(["fixture", "픽스처"]),
+  Object.freeze(["mock", "목"]),
+  Object.freeze(["stub", "스텁"]),
+  Object.freeze(["lint", "린트"]),
+  Object.freeze(["build", "빌드"]),
+  Object.freeze(["deploy", "배포"]),
+  Object.freeze(["rollback", "롤백"]),
+  Object.freeze(["state", "상태"]),
+  Object.freeze(["context", "컨텍스트"]),
+  Object.freeze(["prompt", "프롬프트"]),
+  Object.freeze(["embedding", "임베딩"]),
+  Object.freeze(["inference", "추론"]),
+  Object.freeze(["corpus", "코퍼스"]),
+  Object.freeze(["fallback", "폴백"]),
+]);
+
+function escapeGlossaryRegExp(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizeGlossaryTerm(raw) {
+  const cleaned = String(raw ?? "")
+    .replace(/[\r\n\0\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > MAX_GLOSSARY_TERM_LEN
+    ? cleaned.slice(0, MAX_GLOSSARY_TERM_LEN).trim()
+    : cleaned;
+}
+
+function shouldAutoCaseSensitiveGlossaryTerm(source) {
+  // Short all-uppercase ASCII acronyms (e.g. PR, UI, OS, CORS, SSRF) match case-sensitively
+  // so lowercase prose words are never mis-matched (짧은 영문 대문자 약어 소문자 오탐 방지).
+  return /^[A-Z]{2,6}$/.test(String(source || ""));
+}
+
+function makeGlossaryLookupKey(source, caseSensitive = false) {
+  return caseSensitive ? source : source.toLowerCase();
+}
+
+function getBuiltinGlossaryEntries(
+  targetLang,
+  { includeLlmExtended = false } = {},
+) {
+  const lang = typeof targetLang === "string" ? targetLang.trim().toLowerCase() : "";
+  const out = [];
+  const seen = new Set();
+  const pushItem = (rawSource, rawTarget, tier = "core") => {
+    const source = sanitizeGlossaryTerm(rawSource);
+    const target = sanitizeGlossaryTerm(rawTarget);
+    if (!source || !target) return;
+    const caseSensitive = shouldAutoCaseSensitiveGlossaryTerm(source);
+    const key = source.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ source, target, caseSensitive, builtin: true, tier });
+  };
+
+  if (lang === "ko") {
+    for (const [src, tgt] of BUILTIN_TECH_GLOSSARY_KO) {
+      pushItem(src, tgt, "core");
+    }
+    if (includeLlmExtended) {
+      for (const [src, tgt] of BUILTIN_TECH_GLOSSARY_KO_LLM) {
+        pushItem(src, tgt, "llm");
+      }
+    }
+  }
+  for (const term of BUILTIN_TECH_DNT_TERMS) {
+    pushItem(term, term, "core");
+  }
+  return out;
+}
+
+function parseGlossaryCsvTwoColumns(line) {
+  const fields = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' && current.length === 0) {
+      inQuotes = true;
+    } else if (ch === ",") {
+      fields.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (inQuotes) return null;
+  fields.push(current);
+  if (fields.length !== 2) return null;
+  return [fields[0], fields[1]];
+}
+
+// Parse user glossary text supporting `src => tgt`, `src -> tgt`, `src = tgt`, TSV, 2-col CSV,
+// standalone DNT lines (`Term`), and `!Term` / `Term = -` exclusions for built-in presets.
+function parseGlossaryText(rawText, { maxEntries = MAX_GLOSSARY_ENTRIES } = {}) {
+  const text = typeof rawText === "string" ? rawText.slice(0, MAX_GLOSSARY_TEXT_CHARS) : "";
+  const entries = [];
+  const excluded = new Set();
+  const seenIdx = new Map();
+  let skippedCount = 0;
+  const cap = Math.max(1, Math.min(MAX_GLOSSARY_ENTRIES, Number(maxEntries) || MAX_GLOSSARY_ENTRIES));
+
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) {
+      continue;
+    }
+
+    if (trimmed.startsWith("!")) {
+      const excl = sanitizeGlossaryTerm(trimmed.slice(1));
+      if (excl) {
+        excluded.add(excl.toLowerCase());
+      } else {
+        skippedCount += 1;
+      }
+      continue;
+    }
+
+    let rawSource = "";
+    let rawTarget = "";
+    let hasExplicitSep = false;
+
+    const arrowIdx = trimmed.indexOf("=>");
+    const thinArrowIdx = trimmed.indexOf("->");
+    const eqIdx = trimmed.indexOf("=");
+    const tabIdx = trimmed.indexOf("\t");
+
+    if (arrowIdx >= 0) {
+      rawSource = trimmed.slice(0, arrowIdx);
+      rawTarget = trimmed.slice(arrowIdx + 2);
+      hasExplicitSep = true;
+    } else if (thinArrowIdx >= 0) {
+      rawSource = trimmed.slice(0, thinArrowIdx);
+      rawTarget = trimmed.slice(thinArrowIdx + 2);
+      hasExplicitSep = true;
+    } else if (tabIdx >= 0) {
+      const parts = trimmed.split("\t");
+      rawSource = parts[0] || "";
+      rawTarget = parts[1] || "";
+      hasExplicitSep = true;
+    } else if (eqIdx >= 0) {
+      rawSource = trimmed.slice(0, eqIdx);
+      rawTarget = trimmed.slice(eqIdx + 1);
+      hasExplicitSep = true;
+    } else if (trimmed.includes(",")) {
+      const csvPair = parseGlossaryCsvTwoColumns(trimmed);
+      if (csvPair) {
+        rawSource = csvPair[0];
+        rawTarget = csvPair[1];
+        hasExplicitSep = true;
+      } else {
+        rawSource = trimmed;
+        rawTarget = trimmed;
+      }
+    } else {
+      rawSource = trimmed;
+      rawTarget = trimmed;
+    }
+
+    const source = sanitizeGlossaryTerm(rawSource);
+    const targetTrimmed = sanitizeGlossaryTerm(rawTarget);
+    if (!source) {
+      skippedCount += 1;
+      continue;
+    }
+    if (hasExplicitSep && targetTrimmed === "-") {
+      excluded.add(source.toLowerCase());
+      continue;
+    }
+
+    const target = targetTrimmed || source;
+    const lowerKey = source.toLowerCase();
+    // Skip common CSV/TSV header lines (e.g. "source,target" / "en,ko").
+    if (
+      hasExplicitSep &&
+      entries.length === 0 &&
+      /^(?:source|src|term|english|en|원문)$/i.test(source) &&
+      /^(?:target|tgt|translation|korean|ko|번역어|역어)$/i.test(target)
+    ) {
+      continue;
+    }
+
+    excluded.delete(lowerKey);
+    const entry = {
+      source,
+      target,
+      caseSensitive: shouldAutoCaseSensitiveGlossaryTerm(source),
+      builtin: false,
+    };
+
+    if (seenIdx.has(lowerKey)) {
+      entries[seenIdx.get(lowerKey)] = entry;
+    } else if (entries.length < cap) {
+      seenIdx.set(lowerKey, entries.length);
+      entries.push(entry);
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return { entries, excluded, skippedCount };
+}
+
+function normalizeGlossaryEntriesList(
+  rawList,
+  { maxEntries = MAX_GLOSSARY_RPC_ENTRIES } = {},
+) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const cap = Math.max(
+    1,
+    Math.min(MAX_GLOSSARY_ENTRIES, Number(maxEntries) || MAX_GLOSSARY_RPC_ENTRIES),
+  );
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (out.length >= cap) break;
+    if (!item || typeof item !== "object") continue;
+    const source = sanitizeGlossaryTerm(item.source);
+    const target = sanitizeGlossaryTerm(item.target ?? item.source);
+    if (!source || !target) continue;
+    const lowerKey = source.toLowerCase();
+    if (seen.has(lowerKey)) continue;
+    seen.add(lowerKey);
+    out.push({
+      source,
+      target,
+      caseSensitive:
+        typeof item.caseSensitive === "boolean"
+          ? item.caseSensitive
+          : shouldAutoCaseSensitiveGlossaryTerm(source),
+    });
+  }
+  return out;
+}
+
+function resolveActiveGlossaryEntries(
+  settings,
+  { engine = "", includeLlmExtended = null } = {},
+) {
+  const s = settings && typeof settings === "object" ? settings : {};
+  if (s.glossaryEnabled === false) return [];
+
+  const effectiveEngine =
+    typeof engine === "string" && engine.trim()
+      ? engine.trim()
+      : typeof s.engine === "string"
+        ? s.engine.trim()
+        : "";
+  const useLlmTier =
+    typeof includeLlmExtended === "boolean"
+      ? includeLlmExtended
+      : effectiveEngine === "openai-compatible";
+
+  const merged = new Map();
+  if (s.glossaryBuiltinPreset !== false) {
+    for (const item of getBuiltinGlossaryEntries(s.targetLang || "ko", {
+      includeLlmExtended: useLlmTier,
+    })) {
+      merged.set(item.source.toLowerCase(), item);
+    }
+  }
+
+  const parsed = parseGlossaryText(s.glossaryCustomText || "");
+  for (const excl of parsed.excluded) {
+    merged.delete(excl);
+  }
+  for (const item of parsed.entries) {
+    merged.set(item.source.toLowerCase(), item);
+  }
+
+  return [...merged.values()]
+    .slice(0, MAX_GLOSSARY_ENTRIES)
+    .sort((a, b) => b.source.length - a.source.length);
+}
+
+function serializeGlossaryEntries(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return "";
+  return entries
+    .map((e) => `${e.caseSensitive ? "1" : "0"}:${e.source}=>${e.target}`)
+    .join("\n");
+}
+
+function isAsciiWordChar(ch) {
+  return Boolean(ch) && /[A-Za-z0-9_]/.test(ch);
+}
+
+function buildGlossaryTermRegex(entry, global = true) {
+  const src = String(entry?.source || "");
+  if (!src) return null;
+  const escaped = escapeGlossaryRegExp(src);
+  const startBoundary = isAsciiWordChar(src[0]) ? "(?<![A-Za-z0-9_])" : "";
+  const endBoundary = isAsciiWordChar(src[src.length - 1])
+    ? "(?![A-Za-z0-9_])"
+    : "";
+  const flags = `${global ? "g" : ""}${entry?.caseSensitive ? "" : "i"}`;
+  return new RegExp(`${startBoundary}${escaped}${endBoundary}`, flags);
+}
+
+function stripFencedAndInlineCodeForMatch(text) {
+  const input = typeof text === "string" ? text : String(text ?? "");
+  if (!input) return "";
+  const ranges = computeFencedCodeRanges(input);
+  let out = "";
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start > cursor) {
+      out += input.slice(cursor, r.start);
+    }
+    out += " ";
+    cursor = r.end;
+  }
+  if (cursor < input.length) {
+    out += input.slice(cursor);
+  }
+  return out
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/https?:\/\/[^\s)>,\]"']+/g, " ");
+}
+
+// Filter glossary down to terms actually present in the current input chunk (excluding fenced/inline code)
+// so compact local LLMs receive only relevant terminology hints (현재 청크에 실제 등장한 용어만 동적 필터링).
+function matchGlossaryEntries(
+  text,
+  entries,
+  { maxMatches = MAX_GLOSSARY_LLM_MATCHES } = {},
+) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const searchable = stripFencedAndInlineCodeForMatch(text);
+  if (!searchable.trim()) return [];
+  const cap = Math.max(1, Number(maxMatches) || MAX_GLOSSARY_LLM_MATCHES);
+  const sorted = [...entries].sort((a, b) => b.source.length - a.source.length);
+  const hits = [];
+
+  for (const entry of sorted) {
+    if (hits.length >= cap) break;
+    const re = buildGlossaryTermRegex(entry, false);
+    if (!re) continue;
+    const m = re.exec(searchable);
+    if (m) {
+      hits.push({
+        source: entry.source,
+        target: entry.target,
+        caseSensitive: Boolean(entry.caseSensitive),
+        firstIndex: m.index,
+      });
+    }
+  }
+
+  hits.sort((a, b) => a.firstIndex - b.firstIndex);
+  return hits.map(({ source, target, caseSensitive }) => ({
+    source,
+    target,
+    caseSensitive,
+  }));
+}
+
+// Detect Korean final consonant (batchim) and rieul exception for Hangul, digits, acronyms, and English tech terms
+// (한글 종성·숫자·영문 약어·외래어 끝소리 기반 받침 및 ㄹ 예외 판별).
+function detectKoreanFinalConsonant(term) {
+  const cleaned = String(term ?? "")
+    .trim()
+    .replace(/[\])}"'`.,!?;:]+$/g, "")
+    .trim();
+  if (!cleaned) {
+    return { hasBatchim: false, isRieul: false };
+  }
+
+  const lastChar = cleaned[cleaned.length - 1];
+  const code = lastChar.charCodeAt(0);
+
+  // Hangul syllable U+AC00..U+D7A3
+  if (code >= 0xac00 && code <= 0xd7a3) {
+    const jong = (code - 0xac00) % 28;
+    return {
+      hasBatchim: jong !== 0,
+      isRieul: jong === 8,
+    };
+  }
+
+  // ASCII digits (Korean reading: 0 영, 1 일, 3 삼, 6 육, 7 칠, 8 팔 have batchim; 1/7/8 end with ㄹ)
+  if (code >= 0x30 && code <= 0x39) {
+    const hasBatchim = /[013678]/.test(lastChar);
+    const isRieul = /[178]/.test(lastChar);
+    return { hasBatchim, isRieul };
+  }
+
+  // Trailing ASCII token (acronyms & English technical terms)
+  const wordMatch = cleaned.match(/([A-Za-z]+)$/);
+  if (wordMatch) {
+    const word = wordMatch[1];
+    // Acronyms ending in 2+ uppercase letters (PR, API, URL, LLM, DOM, GraphQL, PostgreSQL)
+    if (/[A-Z]{2}$/.test(word) || (word.length === 1 && /[A-Z]/.test(word))) {
+      const upperLast = word[word.length - 1];
+      if (upperLast === "L" || upperLast === "R") {
+        return { hasBatchim: true, isRieul: true };
+      }
+      if (upperLast === "M" || upperLast === "N") {
+        return { hasBatchim: true, isRieul: false };
+      }
+      return { hasBatchim: false, isRieul: false };
+    }
+
+    const lower = word.toLowerCase();
+    if (/(?:le|ll|l)$/.test(lower)) {
+      return { hasBatchim: true, isRieul: true };
+    }
+    if (/(?:ng|[mn]|ck)$/.test(lower)) {
+      return { hasBatchim: true, isRieul: false };
+    }
+    return { hasBatchim: false, isRieul: false };
+  }
+
+  return { hasBatchim: false, isRieul: false };
+}
+
+const KOREAN_JOSA_BOUNDARY_SOURCE =
+  "(?=$|[\\s.,!?;:()\\[\\]\"'`~·\\-/—…])";
+
+const KOREAN_RO_COMPOUND_RE = new RegExp(
+  `^(으로서|로서|으로써|로써|으로부터|로부터)${KOREAN_JOSA_BOUNDARY_SOURCE}`,
+);
+const KOREAN_RO_SIMPLE_RE = new RegExp(
+  `^(으로|로)(?=$|[\\s.,!?;:()\\[\\]\"'\`~·\\-/—…]|(?:는|도|의|만|서|써|부터)${KOREAN_JOSA_BOUNDARY_SOURCE})`,
+);
+const KOREAN_GWA_WA_RE = new RegExp(
+  `^(과|와)(?=$|[\\s.,!?;:()\\[\\]\"'\`~·\\-/—…]|(?:는|도|의|만)${KOREAN_JOSA_BOUNDARY_SOURCE})`,
+);
+const KOREAN_CORE_JOSA_RE = new RegExp(
+  `^(은|는|이|가|을|를)${KOREAN_JOSA_BOUNDARY_SOURCE}`,
+);
+
+// Fix Korean postposition (josa) immediately following a substituted glossary term.
+function fixKoreanJosaAfterTerm(term, afterText) {
+  const rest = String(afterText ?? "");
+  if (!rest) return rest;
+  const { hasBatchim, isRieul } = detectKoreanFinalConsonant(term);
+
+  const roCompound = rest.match(KOREAN_RO_COMPOUND_RE);
+  if (roCompound) {
+    const raw = roCompound[1];
+    const suffix = raw.startsWith("으로") ? raw.slice(2) : raw.slice(1);
+    const fixed = hasBatchim && !isRieul ? `으로${suffix}` : `로${suffix}`;
+    return fixed + rest.slice(raw.length);
+  }
+
+  const roSimple = rest.match(KOREAN_RO_SIMPLE_RE);
+  if (roSimple) {
+    const raw = roSimple[1];
+    const fixed = hasBatchim && !isRieul ? "으로" : "로";
+    return fixed + rest.slice(raw.length);
+  }
+
+  const gwaWa = rest.match(KOREAN_GWA_WA_RE);
+  if (gwaWa) {
+    const raw = gwaWa[1];
+    const fixed = hasBatchim ? "과" : "와";
+    return fixed + rest.slice(raw.length);
+  }
+
+  const core = rest.match(KOREAN_CORE_JOSA_RE);
+  if (core) {
+    const raw = core[1];
+    let fixed = raw;
+    if (raw === "은" || raw === "는") fixed = hasBatchim ? "은" : "는";
+    else if (raw === "이" || raw === "가") fixed = hasBatchim ? "이" : "가";
+    else if (raw === "을" || raw === "를") fixed = hasBatchim ? "을" : "를";
+    return fixed + rest.slice(raw.length);
+  }
+
+  return rest;
+}
+
+// Mask glossary terms outside existing XCODE placeholders into XTERM<n>X tokens for deterministic NMT
+// (XCODE 보호 영역을 건드리지 않고 용어 사전 항목을 XTERM<n>X 플레이스홀더로 치환).
+function applyGlossaryPlaceholders(
+  text,
+  entries,
+  {
+    tokenPrefix = "XTERM",
+    maxReplacements = MAX_GLOSSARY_BERGAMOT_REPLACEMENTS_PER_LINE,
+  } = {},
+) {
+  const input = String(text ?? "");
+  if (!input || !Array.isArray(entries) || entries.length === 0) {
+    return { masked: input, tokens: [] };
+  }
+
+  const cap = Math.max(
+    0,
+    Number(maxReplacements) || MAX_GLOSSARY_BERGAMOT_REPLACEMENTS_PER_LINE,
+  );
+  if (cap === 0) return { masked: input, tokens: [] };
+
+  const sorted = [...entries].sort((a, b) => b.source.length - a.source.length);
+
+  // Preserve existing XCODE<n>X tokens verbatim so code/URL placeholders are never matched by glossary rules.
+  const codeRanges = [];
+  const codeRe = /XCODE\d+X/g;
+  let cm;
+  while ((cm = codeRe.exec(input)) !== null) {
+    codeRanges.push({ start: cm.index, end: cm.index + cm[0].length });
+  }
+
+  const occupied = [...codeRanges];
+  const overlaps = (start, end) =>
+    occupied.some((r) => start < r.end && end > r.start);
+
+  const matches = [];
+  for (const entry of sorted) {
+    const re = buildGlossaryTermRegex(entry, true);
+    if (!re) continue;
+    let m;
+    while ((m = re.exec(input)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (end <= start) {
+        re.lastIndex += 1;
+        continue;
+      }
+      if (overlaps(start, end)) continue;
+      occupied.push({ start, end });
+      matches.push({
+        start,
+        end,
+        source: m[0],
+        target: entry.target,
+      });
+    }
+  }
+
+  if (matches.length === 0) {
+    return { masked: input, tokens: [] };
+  }
+
+  matches.sort((a, b) => a.start - b.start);
+  const limited = matches.length > cap ? matches.slice(0, cap) : matches;
+  const tokens = [];
+  let out = "";
+  let cursor = 0;
+
+  for (const m of limited) {
+    out += input.slice(cursor, m.start);
+    const idx = tokens.push({ source: m.source, target: m.target }) - 1;
+    out += `${tokenPrefix}${idx}X`;
+    cursor = m.end;
+  }
+  out += input.slice(cursor);
+
+  return { masked: out, tokens };
+}
+
+// Single-pass restoration of XCODE and XTERM placeholders so code literals mentioning XTERM0X
+// or glossary targets mentioning XCODE0X can never interfere with each other
+// (XCODE·XTERM 단일 패스 동시 복원으로 상호 간섭 차단 및 한국어 조사 자동 보정).
+function restorePlaceholdersSinglePass(
+  text,
+  {
+    codeTokens = [],
+    termTokens = [],
+    termPrefix = "XTERM",
+    fixKoreanJosa = false,
+  } = {},
+) {
+  const input = String(text ?? "");
+  const hasCode = Array.isArray(codeTokens) && codeTokens.length > 0;
+  const hasTerm = Array.isArray(termTokens) && termTokens.length > 0;
+  if (!hasCode && !hasTerm) return input;
+
+  const escapedPrefix = escapeGlossaryRegExp(termPrefix);
+  const re = new RegExp(
+    `(XCODE\\s*(\\d+)\\s*X)|(${escapedPrefix}\\s*(\\d+)\\s*X)`,
+    "gi",
+  );
+
+  const pieces = [];
+  let lastIndex = 0;
+  let match;
+  while ((match = re.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      pieces.push({ kind: "text", value: input.slice(lastIndex, match.index) });
+    }
+    if (match[1] !== undefined) {
+      const idx = Number(match[2]);
+      const valid = hasCode && Number.isInteger(idx) && idx >= 0 && idx < codeTokens.length;
+      pieces.push({
+        kind: valid ? "code" : "text",
+        value: valid ? codeTokens[idx] : match[0],
+      });
+    } else {
+      const idx = Number(match[4]);
+      const valid = hasTerm && Number.isInteger(idx) && idx >= 0 && idx < termTokens.length;
+      const tokenEntry = valid ? termTokens[idx] : null;
+      const replacement =
+        tokenEntry && typeof tokenEntry === "object"
+          ? String(tokenEntry.target ?? "")
+          : typeof tokenEntry === "string"
+            ? tokenEntry
+            : match[0];
+      pieces.push({
+        kind: valid ? "term" : "text",
+        value: replacement,
+      });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < input.length) {
+    pieces.push({ kind: "text", value: input.slice(lastIndex) });
+  }
+
+  if (fixKoreanJosa) {
+    for (let i = 0; i < pieces.length - 1; i += 1) {
+      if (pieces[i].kind === "term" && pieces[i + 1].kind === "text") {
+        pieces[i + 1].value = fixKoreanJosaAfterTerm(
+          pieces[i].value,
+          pieces[i + 1].value,
+        );
+      }
+    }
+  }
+
+  return pieces.map((p) => p.value).join("");
 }

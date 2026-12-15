@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -7091,4 +7091,522 @@ test("final branch audit fixes: serial sessionGen reset guard, stream expand sto
   // 8. [Low-6] Single-hextet NAT64 0.0.0.0/16 compressed forms are blocked
   assert.equal(utils.isBlockedAddressHost("[64:ff9b::1]"), true);
   assert.equal(utils.isBlockedAddressHost("[64:ff9b:1::1]"), true);
+});
+
+test("glossary parser, built-in preset resolution, exclusions, and Korean josa fixer work accurately", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  // Parser supports =>, ->, =, TSV, 2-col CSV, DNT standalone, comments, header skip, and exclusions
+  const parsed = utils.parseGlossaryText([
+    "# comment line",
+    "// another comment",
+    "source\ttarget",
+    "worktree => 워크트리",
+    "race condition -> 경쟁 상태",
+    "custom term = 커스텀 용어",
+    "hot reload\t핫 리로드",
+    "\"edge, case\",\"엣지, 케이스\"",
+    "T3 Code",
+    "PR => PR",
+    "!deadlock",
+    "monorepo = -",
+  ].join("\n"));
+
+  assert.equal(parsed.entries.length, 7);
+  assert.deepEqual(
+    parsed.entries.map((e) => [e.source, e.target, e.caseSensitive]),
+    [
+      ["worktree", "워크트리", false],
+      ["race condition", "경쟁 상태", false],
+      ["custom term", "커스텀 용어", false],
+      ["hot reload", "핫 리로드", false],
+      ["edge, case", "엣지, 케이스", false],
+      ["T3 Code", "T3 Code", false],
+      ["PR", "PR", true],
+    ],
+  );
+  assert.equal(parsed.excluded.has("deadlock"), true);
+  assert.equal(parsed.excluded.has("monorepo"), true);
+
+  // Built-in preset + custom override + exclusion (2-tier scope separation)
+  const activeKoBergamot = utils.resolveActiveGlossaryEntries(
+    {
+      targetLang: "ko",
+      engine: "bergamot",
+      glossaryEnabled: true,
+      glossaryBuiltinPreset: true,
+      glossaryCustomText: "worktree => 작업 트리\n!deadlock\nMyApp",
+    },
+    { engine: "bergamot" },
+  );
+  assert.ok(activeKoBergamot.some((e) => e.source === "pull request" && e.target === "PR"));
+  assert.ok(activeKoBergamot.some((e) => e.source === "binary search" && e.target === "이진 탐색"));
+  assert.ok(activeKoBergamot.some((e) => e.source === "worktree" && e.target === "작업 트리"));
+  assert.ok(activeKoBergamot.some((e) => e.source === "MyApp" && e.target === "MyApp"));
+  assert.equal(activeKoBergamot.some((e) => e.source === "deadlock"), false);
+  // Tier 2 (LLM-only) single words must NOT leak into Bergamot NMT
+  assert.equal(activeKoBergamot.some((e) => e.source === "branch"), false);
+  assert.equal(activeKoBergamot.some((e) => e.source === "state"), false);
+  assert.equal(activeKoBergamot.some((e) => e.source === "fallback"), false);
+
+  // Local LLM tier includes both Tier 1 core and Tier 2 context-aware terms, and respects exclusions
+  const activeKoLlm = utils.resolveActiveGlossaryEntries(
+    {
+      targetLang: "ko",
+      engine: "openai-compatible",
+      glossaryEnabled: true,
+      glossaryBuiltinPreset: true,
+      glossaryCustomText: "!branch",
+    },
+    { engine: "openai-compatible" },
+  );
+  assert.ok(activeKoLlm.length > activeKoBergamot.length);
+  assert.ok(activeKoLlm.some((e) => e.source === "commit" && e.target === "커밋" && e.tier === "llm"));
+  assert.ok(activeKoLlm.some((e) => e.source === "state" && e.target === "상태" && e.tier === "llm"));
+  assert.ok(activeKoLlm.some((e) => e.source === "binary search" && e.target === "이진 탐색" && e.tier === "core"));
+  assert.equal(activeKoLlm.some((e) => e.source === "branch"), false);
+
+  // Disabled glossary returns empty list
+  assert.deepEqual(
+    utils.resolveActiveGlossaryEntries({
+      targetLang: "ko",
+      glossaryEnabled: false,
+      glossaryBuiltinPreset: true,
+      glossaryCustomText: "worktree => 워크트리",
+    }),
+    [],
+  );
+
+  // Non-ko target still preserves language-agnostic DNT terms
+  const activeJa = utils.resolveActiveGlossaryEntries({
+    targetLang: "ja",
+    glossaryEnabled: true,
+    glossaryBuiltinPreset: true,
+    glossaryCustomText: "",
+  });
+  assert.ok(activeJa.some((e) => e.source === "TypeScript" && e.target === "TypeScript"));
+  assert.equal(activeJa.some((e) => e.source === "pull request"), false);
+
+  // Korean josa fixer: Hangul batchim, rieul exception, English acronyms, tech nouns, and false-positive guards
+  assert.equal(utils.fixKoreanJosaAfterTerm("데드락", "를 피해야"), "을 피해야");
+  assert.equal(utils.fixKoreanJosaAfterTerm("워크트리", "을 분리"), "를 분리");
+  assert.equal(utils.fixKoreanJosaAfterTerm("React 훅", "는 상태"), "은 상태");
+  assert.equal(utils.fixKoreanJosaAfterTerm("스택 트레이스", "으로 확인"), "로 확인");
+  assert.equal(utils.fixKoreanJosaAfterTerm("데드락", "로 인해"), "으로 인해");
+  assert.equal(utils.fixKoreanJosaAfterTerm("데드락", "로써"), "으로써");
+  assert.equal(utils.fixKoreanJosaAfterTerm("모듈", "으로 변환"), "로 변환");
+  assert.equal(utils.fixKoreanJosaAfterTerm("PR", "를 검사"), "을 검사");
+  assert.equal(utils.fixKoreanJosaAfterTerm("PR", "으로 병합"), "로 병합");
+  assert.equal(utils.fixKoreanJosaAfterTerm("API", "을 호출"), "를 호출");
+  assert.equal(utils.fixKoreanJosaAfterTerm("URL", "으로 이동"), "로 이동");
+  assert.equal(utils.fixKoreanJosaAfterTerm("Webpack", "를 실행"), "을 실행");
+  assert.equal(utils.fixKoreanJosaAfterTerm("TypeScript", "을 사용"), "를 사용");
+  assert.equal(utils.fixKoreanJosaAfterTerm("경쟁 상태", "과 충돌"), "와 충돌");
+  assert.equal(utils.fixKoreanJosaAfterTerm("데드락", "와 충돌"), "과 충돌");
+  // Do not corrupt normal words starting with josa syllables or leading spaces
+  assert.equal(utils.fixKoreanJosaAfterTerm("하이드레이션", " 오류는"), " 오류는");
+  assert.equal(utils.fixKoreanJosaAfterTerm("PR", "가정을 확인"), "가정을 확인");
+  assert.equal(utils.fixKoreanJosaAfterTerm("PR", "로직을 수정"), "로직을 수정");
+});
+
+test("Bergamot glossary masking protects inline/fenced code, restores single-pass without interference, and fixes Korean josa", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const entries = utils.resolveActiveGlossaryEntries({
+    targetLang: "ko",
+    glossaryEnabled: true,
+    glossaryBuiltinPreset: true,
+    glossaryCustomText: "",
+  });
+
+  const input = [
+    "Inspect the pull request and `worktree` (`XTERM0X`) for a deadlock.",
+    "```js",
+    "const raceCondition = 'pull request';",
+    "```",
+  ].join("\n");
+
+  const prepared = utils.prepareBergamotSegments(input, entries);
+  assert.equal(prepared.translatableIndices.length, 1);
+  const seg = prepared.segments[prepared.translatableIndices[0]];
+  // Inline code (`worktree`, `XTERM0X`) stays in XCODE tokens; prose terms become XTERM tokens
+  assert.equal(seg.tokens.length, 2);
+  assert.equal(seg.tokens[0], "`worktree`");
+  assert.equal(seg.tokens[1], "`XTERM0X`");
+  assert.equal(seg.termTokens.length, 2);
+  assert.equal(seg.termTokens[0].target, "PR");
+  assert.equal(seg.termTokens[1].target, "데드락");
+  assert.ok(seg.masked.includes("XCODE0X"));
+  assert.ok(seg.masked.includes("XCODE1X"));
+  assert.ok(seg.masked.includes("XTERM0X"));
+  assert.ok(seg.masked.includes("XTERM1X"));
+
+  // Language detector ignores XTERM placeholders just like XCODE
+  assert.equal(utils.detectTextLanguage("XTERM0X XTERM1X").total, 0);
+
+  // Simulated Bergamot Korean output with wrong josa attached to placeholders
+  const translatedLines = [
+    "XTERM0X를 검사하고 XCODE0X (XCODE1X)에서 XTERM1X를 확인합니다.",
+  ];
+  const reassembled = utils.reassembleBergamotSegments(prepared, translatedLines, {
+    targetLang: "ko",
+  });
+  assert.equal(
+    reassembled,
+    [
+      "PR을 검사하고 `worktree` (`XTERM0X`)에서 데드락을 확인합니다.",
+      "```js",
+      "const raceCondition = 'pull request';",
+      "```",
+    ].join("\n"),
+  );
+
+  // Max replacements per line guard caps excessive placeholder density
+  const dense = utils.applyGlossaryPlaceholders(
+    "worktree monorepo middleware hydration deadlock webhook polyfill linter bundler transpiler toolchain codebase frontmatter lockfile",
+    entries,
+    { maxReplacements: 4 },
+  );
+  assert.equal(dense.tokens.length, 4);
+});
+
+test("Local LLM payloads inject matched glossary terms for PLaMo 3, Hy-MT3, and generic models and isolate server/client caches", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const activeGlossary = utils.resolveActiveGlossaryEntries({
+    targetLang: "ko",
+    glossaryEnabled: true,
+    glossaryBuiltinPreset: true,
+    glossaryCustomText: "custom token => 커스텀 토큰",
+  });
+
+  const sample = [
+    "Check the worktree and `hydration` before running.",
+    "```ts",
+    "const deadlock = 1;",
+    "```",
+    "Watch out for a race condition.",
+  ].join("\n");
+
+  // 1. PLaMo 3 official [plamo-translate] glossary lines (only prose matches: worktree, race condition; skips code)
+  const plamoPayload = utils.buildOpenAiTranslationPayload(
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    sample,
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", glossary: activeGlossary },
+  );
+  const plamoSys = plamoPayload.body.messages[0].content;
+  assert.ok(plamoSys.startsWith("[plamo-translate]\ntarget_lang=ko\n"));
+  assert.ok(plamoSys.includes("glossary=worktree => 워크트리\n"));
+  assert.ok(plamoSys.includes("glossary=race condition => 경쟁 상태\n"));
+  assert.equal(plamoSys.includes("hydration"), false);
+  assert.equal(plamoSys.includes("deadlock"), false);
+  assert.ok(plamoSys.endsWith("\n---"));
+
+  // No matches keeps exact original PLaMo prompt
+  const plamoNoMatch = utils.buildOpenAiTranslationPayload(
+    "hf.co/pfnet/plamo-3-translate-0.8b-GGUF:Q4_K_M",
+    "Hello world.",
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", glossary: activeGlossary },
+  );
+  assert.equal(plamoNoMatch.body.messages[0].content, "[plamo-translate]\ntarget_lang=ko\n---");
+
+  // 2. Hy-MT3 official Terminology Intervention prompt (both Ollama raw and chat fallback)
+  const hyPayload = utils.buildOpenAiTranslationPayload(
+    "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M",
+    sample,
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", glossary: activeGlossary },
+  );
+  assert.equal(hyPayload.protocol, "ollama-generate-raw");
+  assert.ok(hyPayload.body.prompt.includes("Reference the following translations:\n"));
+  assert.ok(hyPayload.body.prompt.includes("worktree translates to 워크트리\n"));
+  assert.ok(hyPayload.body.prompt.includes("race condition translates to 경쟁 상태\n"));
+  assert.ok(hyPayload.fallbackChatBody.messages[0].content.includes("worktree translates to 워크트리\n"));
+
+  // 3. Generic local LLM dynamic system prompt injection
+  const genPayload = utils.buildOpenAiTranslationPayload(
+    "qwen2.5:7b",
+    sample,
+    "ko",
+    { endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", glossary: activeGlossary },
+  );
+  assert.ok(genPayload.body.messages[0].content.includes("- worktree => 워크트리"));
+  assert.ok(genPayload.body.messages[0].content.includes("- race condition => 경쟁 상태"));
+  assert.equal(genPayload.body.messages[0].content.includes("custom token"), false);
+
+  // 4. Server translator service respects req.glossary in prompt & cache key isolation
+  const serverBodies = [];
+  const svc = createTranslatorService({
+    fetchImpl: async (_url, init) => {
+      const parsedBody = JSON.parse(init.body);
+      serverBodies.push(parsedBody);
+      const sysText = parsedBody.messages?.[0]?.content || "";
+      const tag = sysText.includes("작업 공간") ? "CUSTOM" : sysText.includes("워크트리") ? "DEFAULT" : "NONE";
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ choices: [{ message: { content: `[${tag}] translated` } }] }),
+      };
+    },
+  });
+
+  const s1 = await svc.translate({
+    text: "Inspect the worktree.",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "qwen2.5:7b",
+    glossary: [{ source: "worktree", target: "워크트리" }],
+  });
+  assert.equal(s1.translatedText, "[DEFAULT] translated");
+  assert.equal(s1.cached, false);
+
+  // Different glossary target must miss cache and re-translate
+  const s2 = await svc.translate({
+    text: "Inspect the worktree.",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "qwen2.5:7b",
+    glossary: [{ source: "worktree", target: "작업 공간" }],
+  });
+  assert.equal(s2.translatedText, "[CUSTOM] translated");
+  assert.equal(s2.cached, false);
+
+  // Same glossary hits cache
+  const s3 = await svc.translate({
+    text: "Inspect the worktree.",
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "qwen2.5:7b",
+    glossary: [{ source: "worktree", target: "작업 공간" }],
+  });
+  assert.equal(s3.translatedText, "[CUSTOM] translated");
+  assert.equal(s3.cached, true);
+  assert.equal(serverBodies.length, 2);
+
+  // 5. Client RPC forwards only matched glossary entries and busts memory cache when glossary settings change
+  const rpcCalls = [];
+  const rpcHost = createMockHost({
+    serverCallImpl: async (method, params) => {
+      if (method === "translate") {
+        rpcCalls.push(params);
+        const tgt = params.glossary?.[0]?.target || "plain";
+        return { translatedText: `OUT:${tgt}`, usedEngine: "openai-compatible", cached: false };
+      }
+      return { ok: true };
+    },
+  });
+  const client = utils.createTranslationClient(rpcHost.host);
+  const c1 = await client.translate("Inspect the worktree.", {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "qwen2.5:7b",
+    glossaryEnabled: true,
+    glossaryBuiltinPreset: true,
+    glossaryCustomText: "",
+  });
+  assert.equal(c1.translatedText, "OUT:워크트리");
+  assert.equal(rpcCalls[0].glossary.length, 1);
+  assert.equal(rpcCalls[0].glossary[0].source, "worktree");
+
+  const c2 = await client.translate("Inspect the worktree.", {
+    engine: "openai-compatible",
+    targetLang: "ko",
+    endpointUrl: "http://127.0.0.1:1234/v1/chat/completions",
+    model: "qwen2.5:7b",
+    glossaryEnabled: false,
+    glossaryBuiltinPreset: true,
+    glossaryCustomText: "",
+  });
+  assert.equal(c2.translatedText, "OUT:plain");
+  assert.equal(rpcCalls[1].glossary, undefined);
+  client.dispose();
+});
+
+test("Settings UI renders glossary section, toggles preset preview, and supports quick-add custom terms", async () => {
+  const manifest = JSON.parse(
+    await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"),
+  );
+  const parts = [];
+  for (const rel of manifest.entries.web) {
+    parts.push(await fs.readFile(path.join(ROOT_DIR, rel), "utf8"));
+  }
+  const combined = parts.join("\n;\n");
+  const ui = new Proxy(
+    {},
+    {
+      get(_t, prop) {
+        return String(prop);
+      },
+    },
+  );
+
+  const store = new Map([
+    [
+      "settings",
+      {
+        uiLang: "ko",
+        engine: "bergamot",
+        targetLang: "ko",
+        glossaryEnabled: true,
+        glossaryBuiltinPreset: true,
+        glossaryCustomText: "",
+      },
+    ],
+  ]);
+  const states = [];
+  const refs = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let settingsComponent = null;
+
+  const statefulReact = {
+    Fragment: Symbol.for("react.fragment"),
+    createElement(type, props, ...children) {
+      return { type, props: props ?? null, children };
+    },
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in states)) {
+        states[idx] = typeof init === "function" ? init() : init;
+      }
+      return [
+        states[idx],
+        (next) => {
+          states[idx] = typeof next === "function" ? next(states[idx]) : next;
+        },
+      ];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) refs[idx] = { current: init };
+      return refs[idx];
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useEffect() {},
+  };
+
+  const mockHost = {
+    React: statefulReact,
+    h: statefulReact.createElement,
+    register() {},
+    settings(comp) {
+      settingsComponent = comp;
+    },
+    openSettings() {},
+    useLang: () => "ko",
+    lang: () => "ko",
+    t: (_zh, en) => en,
+    storage: {
+      get: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      set: (k, v) => {
+        store.set(k, v);
+        return Promise.resolve();
+      },
+      use: (k, fb) => (store.has(k) ? store.get(k) : fb),
+      subscribe: () => () => {},
+    },
+    server: {
+      call: async () => ({ ok: true }),
+    },
+  };
+
+  new Function("host", combined)(mockHost);
+  assert.ok(typeof settingsComponent === "function");
+
+  const renderTree = () => {
+    stateCursor = 0;
+    refCursor = 0;
+    return settingsComponent({ ui });
+  };
+
+  const findNodes = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (pred(node)) acc.push(node);
+    if (Array.isArray(node.children)) {
+      for (const ch of node.children) findNodes(ch, pred, acc);
+    }
+    if (node.props?.control) findNodes(node.props.control, pred, acc);
+    return acc;
+  };
+
+  const tree1 = renderTree();
+  const glossarySection = findNodes(
+    tree1,
+    (n) => n.type === "Section" && n.props?.title === "용어 사전 (Glossary)",
+  )[0];
+  assert.ok(glossarySection, "Glossary section should be rendered");
+
+  const enabledRow = findNodes(
+    glossarySection,
+    (n) => n.type === "Row" && n.props?.title === "용어 사전 사용",
+  )[0];
+  assert.ok(enabledRow);
+  assert.match(enabledRow.props.description, /적용 중 · 활성 용어/);
+
+  // Toggle built-in preset preview
+  const previewBtn = findNodes(
+    glossarySection,
+    (n) => n.type === "Button" && n.children?.includes("목록 보기"),
+  )[0];
+  assert.ok(previewBtn);
+  previewBtn.props.onClick();
+
+  const tree2 = renderTree();
+  const chips = findNodes(
+    tree2,
+    (n) => n.type === "span" && String(n.props?.className || "").includes("t3x-tt-glossary-chip"),
+  );
+  assert.ok(chips.length >= 150, "Preview chips should display expanded Tier 1 built-in glossary entries");
+  assert.equal(
+    chips.some((c) => String(c.children?.[0] || "").startsWith("[LLM] ")),
+    false,
+    "Bergamot-only mode should not display Tier 2 LLM-only chips",
+  );
+
+  // Switch engine to openai-compatible -> Tier 2 LLM chips appear
+  store.set("settings", {
+    ...store.get("settings"),
+    engine: "openai-compatible",
+  });
+  const treeLlm = renderTree();
+  const llmChips = findNodes(
+    treeLlm,
+    (n) => n.type === "span" && String(n.props?.className || "").includes("t3x-tt-glossary-chip-llm"),
+  );
+  assert.ok(llmChips.length >= 50, "Local LLM mode should include Tier 2 context-aware chips");
+  store.set("settings", {
+    ...store.get("settings"),
+    engine: "bergamot",
+  });
+
+  // Quick-add a custom term
+  const quickRow = findNodes(
+    tree2,
+    (n) => n.type === "Row" && n.props?.title === "용어 빠르게 추가",
+  )[0];
+  const inputs = findNodes(quickRow, (n) => n.type === "Input");
+  const addBtn = findNodes(quickRow, (n) => n.type === "Button" && n.children?.includes("추가"))[0];
+  assert.equal(inputs.length, 2);
+  inputs[0].props.onChange({ target: { value: "agentic loop" } });
+  inputs[1].props.onChange({ target: { value: "에이전트 루프" } });
+  const tree3 = renderTree();
+  const addBtn3 = findNodes(
+    tree3,
+    (n) => n.type === "Button" && n.children?.includes("추가"),
+  )[0];
+  addBtn3.props.onClick();
+
+  assert.equal(store.get("settings").glossaryCustomText, "agentic loop => 에이전트 루프");
 });
