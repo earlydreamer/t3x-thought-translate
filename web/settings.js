@@ -1705,6 +1705,35 @@ function Settings({ ui }) {
         const customCount = parsedCustom.entries.length;
         const excludedCount = parsedCustom.excluded.size;
 
+        // Top overview switch reports counts for the active translation targetLang, not the inspected editLang
+        const activeTargetLang = settings.targetLang || "ko";
+        const isEditingActiveTarget = editLang === activeTargetLang;
+        const targetBuiltinEntries = isEditingActiveTarget
+          ? builtinEntries
+          : typeof getBuiltinGlossaryEntries === "function"
+            ? getBuiltinGlossaryEntries(activeTargetLang, {
+                includeLlmExtended: includeLlmPreset,
+              })
+            : [];
+        const targetCustomText = isEditingActiveTarget
+          ? editCustomText
+          : typeof getCustomGlossaryTextForLang === "function"
+            ? getCustomGlossaryTextForLang(settings, activeTargetLang)
+            : "";
+        const targetParsedCustom = isEditingActiveTarget
+          ? parsedCustom
+          : typeof parseGlossaryText === "function"
+            ? parseGlossaryText(targetCustomText)
+            : { entries: [], excluded: new Set(), skippedCount: 0 };
+        const targetActiveEntries = isEditingActiveTarget
+          ? activeEntries
+          : typeof resolveActiveGlossaryEntries === "function"
+            ? resolveActiveGlossaryEntries(settings, {
+                targetLang: activeTargetLang,
+                includeLlmExtended: includeLlmPreset,
+              })
+            : [];
+
         const formatLangGlossaryOptionLabel = (langItem) => {
           const langCustomText =
             typeof getCustomGlossaryTextForLang === "function"
@@ -2125,12 +2154,18 @@ function Settings({ ui }) {
             key: "glossary-enabled",
             title: uiLabel("용어 사전 사용", "Use terminology glossary", settings),
             description: formatGlossaryOverviewDescription(settings, {
-              activeCount: activeEntries.length,
-              builtinCount,
-              builtinCoreCount,
-              builtinLlmCount,
-              customCount,
-              excludedCount,
+              activeCount: targetActiveEntries.length,
+              builtinCount: settings.glossaryBuiltinPreset
+                ? targetBuiltinEntries.length
+                : 0,
+              builtinCoreCount: settings.glossaryBuiltinPreset
+                ? targetBuiltinEntries.filter((e) => e.tier !== "llm").length
+                : 0,
+              builtinLlmCount: settings.glossaryBuiltinPreset
+                ? targetBuiltinEntries.filter((e) => e.tier === "llm").length
+                : 0,
+              customCount: targetParsedCustom.entries.length,
+              excludedCount: targetParsedCustom.excluded.size,
             }),
             control: h(ui.Switch, {
               checked: settings.glossaryEnabled,
@@ -2279,7 +2314,7 @@ function Settings({ ui }) {
                   "div",
                   {
                     key: "glossary-builtin-preview-wrap",
-                    className: "flex flex-col gap-2",
+                    className: "t3x-tt-glossary-block",
                   },
                   h(
                     "div",
@@ -2452,7 +2487,7 @@ function Settings({ ui }) {
                   "div",
                   {
                     key: "glossary-editor-wrap",
-                    className: "flex flex-col gap-2 pt-1",
+                    className: "t3x-tt-glossary-block",
                   },
                   h(
                     "div",
@@ -2551,8 +2586,8 @@ function Settings({ ui }) {
                               { className: "t3x-tt-glossary-empty" },
                               customCount === 0
                                 ? uiLabel(
-                                    "등록된 사용자 용어가 없습니다. 위 '용어 빠르게 추가'나 로컬 glossary.tsv 파일, '가져오기'로 추가하세요.",
-                                    "No custom terms yet. Use Quick add, local glossary.tsv, or Import above.",
+                                    `등록된 사용자 용어가 없습니다. 위 '용어 빠르게 추가'나 로컬 glossary-${editLang}.tsv 파일, '가져오기'로 추가하세요.`,
+                                    `No custom terms yet. Use Quick add, local glossary-${editLang}.tsv, or Import above.`,
                                     settings,
                                   )
                                 : uiLabel(

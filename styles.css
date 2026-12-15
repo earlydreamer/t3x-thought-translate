@@ -178,6 +178,13 @@
   opacity: 0.78;
 }
 
+.t3x-tt-glossary-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
 .t3x-tt-glossary-textarea {
   width: 100%;
   min-height: 112px;

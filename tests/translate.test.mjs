@@ -7594,6 +7594,16 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   previewBtn.props.onClick();
 
   const tree2 = renderTree();
+  const builtinWrap = findNodes(
+    tree2,
+    (n) => n.props?.key === "glossary-builtin-preview-wrap",
+  )[0];
+  const editorWrap = findNodes(
+    tree2,
+    (n) => n.props?.key === "glossary-editor-wrap",
+  )[0];
+  assert.equal(builtinWrap?.props?.className, "t3x-tt-glossary-block");
+  assert.equal(editorWrap?.props?.className, "t3x-tt-glossary-block");
   const chips = findNodes(
     tree2,
     (n) => n.type === "button" && String(n.props?.className || "").includes("t3x-tt-glossary-chip"),
@@ -7618,6 +7628,36 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   )[0];
   deadlockChip2.props.onClick();
   assert.equal(store.get("settings").glossaryCustomText, "");
+
+  // Inspecting 'en' dictionary must keep the top overview row counting settings.targetLang ('ko')
+  // and render language-specific glossary-en.tsv guidance
+  const langRowKo = findNodes(
+    tree2b,
+    (n) => n.type === "Row" && n.props?.title === "편집할 사전 언어",
+  )[0];
+  const langSelectKo = findNodes(langRowKo, (n) => n.type === "Select")[0];
+  langSelectKo.props.onValueChange("en");
+  const treeEnInspect = renderTree();
+  const enabledRowWhileEn = findNodes(
+    treeEnInspect,
+    (n) => n.type === "Row" && n.props?.title === "용어 사전 사용",
+  )[0];
+  assert.match(
+    enabledRowWhileEn.props.description,
+    /적용 중 · 활성 용어 177개/,
+    "Top overview row must reflect active targetLang ('ko') rather than inspected editLang ('en')",
+  );
+  const emptyHintEn = findNodes(
+    treeEnInspect,
+    (n) => n.props?.className === "t3x-tt-glossary-empty",
+  )[0];
+  assert.match(String(emptyHintEn?.children?.join("") || ""), /glossary-en\.tsv/);
+  const backBtnFromEn = findNodes(
+    treeEnInspect,
+    (n) => n.type === "Button" && n.children?.includes("목표 언어(ko)로"),
+  )[0];
+  assert.ok(backBtnFromEn);
+  backBtnFromEn.props.onClick();
 
   // Switch engine to openai-compatible & change glossary language selector directly to ja (without changing targetLang)
   store.set("settings", {
