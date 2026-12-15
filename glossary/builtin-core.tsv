@@ -1,0 +1,146 @@
+# Tier 1 (Core safe preset): multi-word technical phrases & unambiguous domain nouns.
+# Applied to BOTH offline Bergamot NMT and Local/Private LLM.
+# Reference curation includes RanolP/ko-translation-terms (Unlicense).
+# Edit this TSV and run: node scripts/sync-core.mjs
+source	ko	ja	zh-CN	zh-TW
+pull request	PR	プルリクエスト	拉取请求	拉取請求
+merge request	MR	マージリクエスト	合并请求	合併請求
+code review	코드 리뷰	コードレビュー	代码审查	程式碼審查
+breaking change	브레이킹 체인지	破壊的変更	破坏性变更	破壞性變更
+cherry-pick	체리픽	チェリーピック	遴选提交	揀選提交
+fast-forward	패스트포워드	ファストフォワード	快进合并	快轉合併
+semantic versioning	시맨틱 버저닝	セマンティックバージョニング	语义化版本	語意化版本
+best practice	모범 사례	ベストプラクティス	最佳实践	最佳實踐
+single source of truth	단일 진실 공급원	信頼できる唯一の情報源	单一事实来源	單一事實來源
+dry run	드라이 런	ドライラン	试运行	試運行
+end-to-end	E2E	E2E	端到端	端對端
+feature flag	피처 플래그	フィーチャーフラグ	特性开关	功能開關
+edge case	엣지 케이스	エッジケース	边界情况	邊界情況
+side effect	부수 효과	副作用	副作用	副作用
+entry point	진입점	エントリーポイント	入口点	進入點
+call site	호출 지점	呼び出し元	调用点	呼叫點
+exit code	종료 코드	終了コード	退出码	結束代碼
+return value	반환값	戻り値	返回值	回傳值
+third-party	서드파티	サードパーティ	第三方	第三方
+third party	서드파티	サードパーティ	第三方	第三方
+race condition	경쟁 상태	競合状態	竞态条件	競態條件
+stack trace	스택 트레이스	スタックトレース	堆栈跟踪	堆疊追蹤
+call stack	콜 스택	コールスタック	调用栈	呼叫堆疊
+event loop	이벤트 루프	イベントループ	事件循环	事件迴圈
+control flow	흐름 제어	制御フロー	控制流	控制流程
+memory leak	메모리 누수	メモリリーク	内存泄漏	記憶體洩漏
+memory alignment	메모리 정렬	メモリアライメント	内存对齐	記憶體對齊
+automatic memory management	자동 메모리 관리	自動メモリ管理	自动内存管理	自動記憶體管理
+garbage collection	가비지 컬렉션	ガベージコレクション	垃圾回收	垃圾回收
+reference counting	참조 카운팅	参照カウント	引用计数	參考計數
+inter-process communication	프로세스 간 통신	プロセス間通信	进程间通信	行程間通訊
+foreign function interface	외부 함수 인터페이스	外部関数インターフェース	外部函数接口	外部函式介面
+operating system	운영 체제	オペレーティングシステム	操作系统	作業系統
+fault tolerance	장애 허용	フォールトトレランス	容错	容錯
+event-driven	이벤트 기반	イベント駆動	事件驱动	事件驅動
+floating point	부동 소수점	浮動小数点	浮点数	浮點數
+double precision	배정밀도	倍精度	双精度	雙精度
+global variable	전역 변수	グローバル変数	全局变量	全域變數
+regular expression	정규 표현식	正規表現	正则表达式	正規表示式
+filename extension	파일 확장자	ファイル拡張子	文件扩展名	副檔名
+shallow copy	얕은 복사	シャローコピー	浅拷贝	淺層複製
+deep copy	깊은 복사	ディープコピー	深拷贝	深層複製
+lazy loading	지연 로딩	遅延読み込み	懒加载	延遲載入
+lazy evaluation	지연 평가	遅延評価	惰性求值	惰性求值
+cold start	콜드 스타트	コールドスタート	冷启动	冷啟動
+round trip	라운드트립	ラウンドトリップ	往返	往返
+hot reload	핫 리로드	ホットリロード	热重载	熱重載
+rate limiting	요청 제한	レート制限	限流	速率限制
+rate limit	요청 제한	レート制限	速率限制	速率限制
+tree shaking	트리 셰이킹	ツリーシェイキング	摇树优化	搖樹最佳化
+dependency injection	의존성 주입	依存性注入	依赖注入	相依性注入
+source map	소스 맵	ソースマップ	源码映射	原始碼對應
+type guard	타입 가드	型ガード	类型守卫	型別守衛
+type inference	타입 추론	型推論	类型推断	型別推斷
+React hook	React 훅	React フック	React Hook	React Hook
+custom hook	커스텀 훅	カスタムフック	自定义 Hook	自訂 Hook
+lifecycle hook	라이프사이클 훅	ライフサイクルフック	生命周期钩子	生命週期鉤子
+non-lexical lifetime	NLL	ノンレキシカルライフタイム	非词法生命周期	非詞法生命週期
+supply chain attack	공급망 공격	サプライチェーン攻撃	供应链攻击	供應鏈攻擊
+private key	비밀 키	秘密鍵	私钥	私鑰
+public key	공개 키	公開鍵	公钥	公鑰
+brute force	브루트포스	ブルートフォース	暴力破解	暴力破解
+zero-day	제로데이	ゼロデイ	零日漏洞	零日漏洞
+abstract data type	추상 자료형	抽象データ型	抽象数据类型	抽象資料型別
+associative array	연관 배열	連想配列	关联数组	關聯陣列
+data structure	자료 구조	データ構造	数据结构	資料結構
+binary search tree	이진 탐색 트리	二分探索木	二叉搜索树	二元搜尋樹
+binary search	이진 탐색	二分探索	二分查找	二元搜尋
+binary tree	이진 트리	二分木	二叉树	二元樹
+breadth-first search	너비 우선 탐색	幅優先探索	广度优先搜索	廣度優先搜尋
+depth-first search	깊이 우선 탐색	深さ優先探索	深度优先搜索	深度優先搜尋
+divide and conquer	분할 정복	分割統治法	分治法	分治法
+dynamic programming	동적 계획법	動的計画法	动态规划	動態規劃
+linked list	연결 리스트	連結リスト	链表	鏈結串列
+merge sort	병합 정렬	マージソート	归并排序	合併排序
+bubble sort	버블 정렬	バブルソート	冒泡排序	氣泡排序
+insertion sort	삽입 정렬	挿入ソート	插入排序	插入排序
+selection sort	선택 정렬	選択ソート	选择排序	選擇排序
+segment tree	세그먼트 트리	セグメント木	线段树	線段樹
+hash table	해시 테이블	ハッシュテーブル	哈希表	雜湊表
+hash map	해시맵	ハッシュマップ	哈希映射	雜湊對映
+hash set	해시셋	ハッシュセット	哈希集合	雜湊集合
+time complexity	시간 복잡도	時間計算量	时间复杂度	時間複雜度
+space complexity	공간 복잡도	空間計算量	空间复杂度	空間複雜度
+artificial intelligence	인공지능	人工知能	人工智能	人工智慧
+machine learning	머신러닝	機械学習	机器学习	機器學習
+transfer learning	전이 학습	転移学習	迁移学习	遷移學習
+state of the art	최신 최고 성능(SOTA)	最先端(SOTA)	最先进(SOTA)	最先進(SOTA)
+system prompt	시스템 프롬프트	システムプロンプト	系统提示词	系統提示詞
+context window	컨텍스트 윈도우	コンテキストウィンドウ	上下文窗口	上下文視窗
+tool call	도구 호출	ツール呼び出し	工具调用	工具呼叫
+function calling	함수 호출	関数呼び出し	函数调用	函式呼叫
+fine-tuning	파인튜닝	ファインチューニング	微调	微調
+tokenization	토큰화	トークン化	分词	分詞
+quantization	양자화	量子化	量化	量化
+subagent	서브에이전트	サブエージェント	子智能体	子代理
+boilerplate	보일러플레이트	ボイラープレート	样板代码	樣板程式碼
+worktree	워크트리	ワークツリー	工作树	工作樹
+monorepo	모노레포	モノレポ	单体仓库	單體儲存庫
+middleware	미들웨어	ミドルウェア	中间件	中介軟體
+rehydration	리하이드레이션	リハイドレーション	重新注水	重新注水
+dehydration	디하이드레이션	デハイドレーション	脱水	脫水
+hydration	하이드레이션	ハイドレーション	注水	注水
+deserialization	역직렬화	デシリアライズ	反序列化	反序列化
+serialization	직렬화	シリアライズ	序列化	序列化
+polymorphism	다형성	ポリモーフィズム	多态	多型
+internationalization	국제화	国際化	国际化	國際化
+localization	지역화	ローカライズ	本地化	在地化
+concurrency	동시성	並行性	并发	並行
+refactoring	리팩터링	リファクタリング	重构	重構
+memoization	메모이제이션	メモ化	记忆化	記憶化
+idempotent	멱등	べき等	幂等	冪等
+debounce	디바운스	デバウンス	防抖	防彈跳
+throttle	스로틀	スロットル	节流	節流
+deadlock	데드락	デッドロック	死锁	死鎖
+livelock	라이브락	ライブロック	活锁	活鎖
+webhook	웹훅	Webhook	Webhook	Webhook
+callback	콜백	コールバック	回调	回呼
+closure	클로저	クロージャ	闭包	閉包
+namespace	네임스페이스	名前空間	命名空间	命名空間
+polyfill	폴리필	ポリフィル	垫片	墊片
+linter	린터	リンター	代码检查工具	程式碼檢查工具
+bundler	번들러	バンドラー	打包工具	打包工具
+transpiler	트랜스파일러	トランスパイラー	转译器	轉譯器
+toolchain	툴체인	ツールチェーン	工具链	工具鏈
+codebase	코드베이스	コードベース	代码库	程式碼庫
+frontmatter	프론트매터	フロントマター	前置元数据	前置中繼資料
+workstream	워크스트림	ワークストリーム	工作流	工作流
+lockfile	락파일	ロックファイル	锁文件	鎖定檔
+codepoint	코드포인트	コードポイント	码点	碼位
+runbook	런북	ランブック	运维手册	維運手冊
+subshell	서브셸	サブシェル	子 Shell	子 Shell
+sandbox	샌드박스	サンドボックス	沙箱	沙箱
+daemon	데몬	デーモン	守护进程	守護行程
+symlink	심볼릭 링크	シンボリックリンク	符号链接	符號連結
+regex	정규식	正規表現	正则	正規式
+bruteforce	브루트포스	ブルートフォース	暴力破解	暴力破解
+minifying	미니파이	ミニファイ	代码压缩	程式碼壓縮
+automata	오토마타	オートマトン	自动机	自動機
+superscript	위 첨자	上付き文字	上标	上標
+subscript	아래 첨자	下付き文字	下标	下標

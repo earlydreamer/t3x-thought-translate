@@ -1402,7 +1402,9 @@ const MAX_GLOSSARY_TERM_LEN = 120;
 const MAX_GLOSSARY_LLM_MATCHES = 24;
 const MAX_GLOSSARY_BERGAMOT_REPLACEMENTS_PER_LINE = 12;
 
-// Language-agnostic Do-Not-Translate technical identifiers and acronyms.
+// @sync-glossary:start
+// Auto-generated from glossary/builtin-dnt.txt, glossary/builtin-core.tsv, glossary/builtin-llm.tsv.
+// Do not edit this block manually; edit files under glossary/ and run `node scripts/sync-core.mjs`.
 const BUILTIN_TECH_DNT_TERMS = Object.freeze([
   "TypeScript",
   "JavaScript",
@@ -1442,12 +1444,7 @@ const BUILTIN_TECH_DNT_TERMS = Object.freeze([
   "npm",
 ]);
 
-// Compact 4-language (ko, ja, zh-CN, zh-TW) Tier 1 core safe technical terminology table.
-// Tuple layout: [source, ko, ja, zh-CN, zh-TW].
-// Safe for both deterministic NMT (Bergamot placeholder masking) and Local LLM prompts.
-// Curated with public-domain references including RanolP/ko-translation-terms (Unlicense).
 const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
-  // Git, workflow & software engineering phrases
   Object.freeze(["pull request", "PR", "プルリクエスト", "拉取请求", "拉取請求"]),
   Object.freeze(["merge request", "MR", "マージリクエスト", "合并请求", "合併請求"]),
   Object.freeze(["code review", "코드 리뷰", "コードレビュー", "代码审查", "程式碼審查"]),
@@ -1468,7 +1465,6 @@ const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
   Object.freeze(["return value", "반환값", "戻り値", "返回值", "回傳值"]),
   Object.freeze(["third-party", "서드파티", "サードパーティ", "第三方", "第三方"]),
   Object.freeze(["third party", "서드파티", "サードパーティ", "第三方", "第三方"]),
-  // Concurrency, runtime, web & systems phrases
   Object.freeze(["race condition", "경쟁 상태", "競合状態", "竞态条件", "競態條件"]),
   Object.freeze(["stack trace", "스택 트레이스", "スタックトレース", "堆栈跟踪", "堆疊追蹤"]),
   Object.freeze(["call stack", "콜 스택", "コールスタック", "调用栈", "呼叫堆疊"]),
@@ -1507,13 +1503,11 @@ const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
   Object.freeze(["custom hook", "커스텀 훅", "カスタムフック", "自定义 Hook", "自訂 Hook"]),
   Object.freeze(["lifecycle hook", "라이프사이클 훅", "ライフサイクルフック", "生命周期钩子", "生命週期鉤子"]),
   Object.freeze(["non-lexical lifetime", "NLL", "ノンレキシカルライフタイム", "非词法生命周期", "非詞法生命週期"]),
-  // Security & cryptography phrases
   Object.freeze(["supply chain attack", "공급망 공격", "サプライチェーン攻撃", "供应链攻击", "供應鏈攻擊"]),
   Object.freeze(["private key", "비밀 키", "秘密鍵", "私钥", "私鑰"]),
   Object.freeze(["public key", "공개 키", "公開鍵", "公钥", "公鑰"]),
   Object.freeze(["brute force", "브루트포스", "ブルートフォース", "暴力破解", "暴力破解"]),
   Object.freeze(["zero-day", "제로데이", "ゼロデイ", "零日漏洞", "零日漏洞"]),
-  // Algorithms & data structures phrases
   Object.freeze(["abstract data type", "추상 자료형", "抽象データ型", "抽象数据类型", "抽象資料型別"]),
   Object.freeze(["associative array", "연관 배열", "連想配列", "关联数组", "關聯陣列"]),
   Object.freeze(["data structure", "자료 구조", "データ構造", "数据结构", "資料結構"]),
@@ -1535,7 +1529,6 @@ const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
   Object.freeze(["hash set", "해시셋", "ハッシュセット", "哈希集合", "雜湊集合"]),
   Object.freeze(["time complexity", "시간 복잡도", "時間計算量", "时间复杂度", "時間複雜度"]),
   Object.freeze(["space complexity", "공간 복잡도", "空間計算量", "空间复杂度", "空間複雜度"]),
-  // AI & coding agent phrases
   Object.freeze(["artificial intelligence", "인공지능", "人工知能", "人工智能", "人工智慧"]),
   Object.freeze(["machine learning", "머신러닝", "機械学習", "机器学习", "機器學習"]),
   Object.freeze(["transfer learning", "전이 학습", "転移学習", "迁移学习", "遷移學習"]),
@@ -1547,7 +1540,6 @@ const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
   Object.freeze(["fine-tuning", "파인튜닝", "ファインチューニング", "微调", "微調"]),
   Object.freeze(["tokenization", "토큰화", "トークン化", "分词", "分詞"]),
   Object.freeze(["quantization", "양자화", "量子化", "量化", "量化"]),
-  // Unambiguous single-word technical nouns (low polysemy risk in NMT)
   Object.freeze(["subagent", "서브에이전트", "サブエージェント", "子智能体", "子代理"]),
   Object.freeze(["boilerplate", "보일러플레이트", "ボイラープレート", "样板代码", "樣板程式碼"]),
   Object.freeze(["worktree", "워크트리", "ワークツリー", "工作树", "工作樹"]),
@@ -1596,9 +1588,6 @@ const BUILTIN_TECH_GLOSSARY_CORE_TABLE = Object.freeze([
   Object.freeze(["subscript", "아래 첨자", "下付き文字", "下标", "下標"]),
 ]);
 
-// Compact 4-language (ko, ja, zh-CN, zh-TW) Tier 2 Local LLM context-aware extension table.
-// Tuple layout: [source, ko, ja, zh-CN, zh-TW].
-// Injected only for context-aware Local/Private LLMs (automatically excluded from Bergamot NMT).
 const BUILTIN_TECH_GLOSSARY_LLM_TABLE = Object.freeze([
   Object.freeze(["branch", "브랜치", "ブランチ", "分支", "分支"]),
   Object.freeze(["commit", "커밋", "コミット", "提交", "提交"]),
@@ -1695,6 +1684,7 @@ const BUILTIN_TECH_GLOSSARY_LLM_TABLE = Object.freeze([
   Object.freeze(["corpus", "코퍼스", "コーパス", "语料库", "語料庫"]),
   Object.freeze(["fallback", "폴백", "フォールバック", "回退", "備援"]),
 ]);
+// @sync-glossary:end
 
 const BUILTIN_GLOSSARY_LANG_COL = Object.freeze({
   ko: 1,
