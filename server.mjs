@@ -456,11 +456,18 @@ function stripNonProseForLangDetect(text) {
     .replace(/\b[a-z]{2,3}(?:-[a-z]{2,4})?\s*(?:->|→|↔|<-|\|)\s*[a-z]{2,3}(?:-[a-z]{2,4})?\b/gi, " ")
     .replace(/\b[a-z0-9_-]+\.(?:js|mjs|cjs|ts|tsx|json|md|css|html|wasm|bin|zip|com|net|org|io|dev|local)\b/gi, " ")
     .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
-    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ");
+    .replace(/\b[a-z0-9]+_[a-z0-9_]+\b/gi, " ")
+    .replace(/(^|[\s([{"'])--[a-z0-9][a-z0-9-]*(?=\b|$)/gi, "$1 ")
+    .replace(/\bv\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?\b/gi, " ")
+    .replace(/(^|[\s([{"'])\.[a-z][a-z0-9_-]*(?:\/[a-z0-9._*-]*)?/gi, "$1 ")
+    .replace(/\b[a-z0-9._-]+\/(?:[a-z0-9._*-]+\/)*[a-z0-9._*-]*/gi, (m) =>
+      /^[a-z]+\/[a-z]+$/i.test(m) ? m : " ",
+    )
+    .replace(/\b[a-z0-9._-]+\*[a-z0-9._*-]*/gi, " ");
 }
 
-function countScriptCharacters(text) {
-  const clean = stripNonProseForLangDetect(text);
+function countScriptCharacters(text, { alreadyStripped = false } = {}) {
+  const clean = alreadyStripped ? String(text ?? "") : stripNonProseForLangDetect(text);
   const counts = {
     latin: 0,
     hangul: 0,
@@ -662,30 +669,122 @@ function detectLatinDocumentLanguage(text) {
   return (decided > 0 ? votes[wholeWinner] * 2 > decided : true) ? wholeWinner : "en";
 }
 
+const EXTRA_LATIN_FUNCTION_WORDS = Object.freeze(
+  new Set([
+    "a", "an", "in", "on", "at", "by", "as", "do", "does", "did",
+    "we", "i", "you", "he", "she", "us", "my", "no", "so", "up",
+    "out", "all", "new", "try", "run", "get", "set", "add", "fix",
+    "keep", "using", "after", "before", "while", "where", "other",
+    "also", "still", "must", "may", "might", "could", "between",
+    "through", "without", "within", "against", "during",
+  ]),
+);
+
+function extractLatinTokens(clean) {
+  // Exclude U+00D7 (multiply) and U+00F7 (divide) to match countScriptCharacters,
+  // and keep hyphenated technical compounds (e.g. in-memory, built-in) as a single token.
+  return (
+    String(clean ?? "").match(
+      /[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]+(?:-[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]+)*/g,
+    ) || []
+  );
+}
+
+// Attenuate Latin character weight when mixed with non-Latin scripts and lacking function words,
+// so dense English technical terms inside Korean/CJK/Cyrillic prose do not flip language detection
+// (비라틴 기술 문서 속 영문 식별자 밀도로 인해 영어로 오판되지 않게 기능어 밀도 기반 가중치 적용).
+function resolveLatinScriptWeight(clean, nonLatinChars) {
+  if (nonLatinChars <= 0) return 1.0;
+  const tokens = extractLatinTokens(clean);
+  if (tokens.length < 3) return 1.0;
+  let hits = 0;
+  for (const raw of tokens) {
+    const w = raw.toLowerCase();
+    if (
+      EXTRA_LATIN_FUNCTION_WORDS.has(w) ||
+      LATIN_SCRIPT_LANGS.some((lang) => LATIN_LANG_STOPWORDS[lang].has(w))
+    ) {
+      hits += 1;
+    }
+  }
+  if (hits === 0 || (tokens.length >= 4 && hits / tokens.length < 0.08)) {
+    return 0.4;
+  }
+  return 1.0;
+}
+
 function detectTextLanguage(text) {
   const clean = stripNonProseForLangDetect(text);
-  const counts = countScriptCharacters(clean);
+  const counts = countScriptCharacters(clean, { alreadyStripped: true });
   const total = Object.keys(counts).reduce((sum, key) => sum + counts[key], 0);
   if (total === 0) {
-    return { lang: "en", total: 0, confidence: 0, mixed: false, scores: {} };
+    return {
+      lang: "en",
+      total: 0,
+      weightedTotal: 0,
+      confidence: 0,
+      mixed: false,
+      scores: {},
+      rawCounts: {},
+    };
   }
-  const ratio = (value) => value / total;
+  // Balance information density across scripts (Hangul/Kana ~2.0, Hanzi ~2.5) while keeping
+  // alphabetic non-Latin scripts (Cyrillic/Arabic/etc.) at 1.0 (스크립트 정보 밀도 균형 보정).
+  const nonLatin = total - counts.latin;
+  const latinWeight = resolveLatinScriptWeight(clean, nonLatin);
+  const weightedLatin = counts.latin * latinWeight;
+  const weightedHangul = counts.hangul * 2.0;
+  const weightedKana = counts.kana * 2.0;
+  const weightedHanzi = counts.hanzi * 2.5;
+  const weightedTotal = Math.max(
+    1,
+    weightedLatin +
+      weightedHangul +
+      weightedKana +
+      weightedHanzi +
+      counts.cyrillic +
+      counts.arabic +
+      counts.devanagari +
+      counts.bengali +
+      counts.tamil +
+      counts.telugu +
+      counts.thai,
+  );
+  const ratio = (value) => value / weightedTotal;
   // Brief Japanese kana quote inside Chinese Hanzi prose must not flip zh->ja (한자 문맥 내 짧은 가나 인용 오판 방지).
   const isMinorKanaQuoteInHanzi =
     counts.hanzi > 0 &&
     counts.kana > 0 &&
     counts.kana < 4 &&
     counts.kana / (counts.kana + counts.hanzi) < 0.08;
-  const scores = {
-    en: ratio(counts.latin),
-    ko: ratio(counts.hangul),
+  const rawCounts = {
+    en: counts.latin,
+    ko: counts.hangul,
     ja:
       counts.kana > 0
         ? isMinorKanaQuoteInHanzi
-          ? ratio(counts.kana)
-          : ratio(counts.kana + counts.hanzi)
+          ? counts.kana
+          : counts.kana + counts.hanzi
         : 0,
-    zh: counts.kana === 0 || isMinorKanaQuoteInHanzi ? ratio(counts.hanzi) : 0,
+    zh: counts.kana === 0 || isMinorKanaQuoteInHanzi ? counts.hanzi : 0,
+    ru: counts.cyrillic,
+    ar: counts.arabic,
+    hi: counts.devanagari,
+    bn: counts.bengali,
+    ta: counts.tamil,
+    te: counts.telugu,
+    th: counts.thai,
+  };
+  const scores = {
+    en: ratio(weightedLatin),
+    ko: ratio(weightedHangul),
+    ja:
+      counts.kana > 0
+        ? isMinorKanaQuoteInHanzi
+          ? ratio(weightedKana)
+          : ratio(weightedKana + weightedHanzi)
+        : 0,
+    zh: counts.kana === 0 || isMinorKanaQuoteInHanzi ? ratio(weightedHanzi) : 0,
     ru: ratio(counts.cyrillic),
     ar: ratio(counts.arabic),
     hi: ratio(counts.devanagari),
@@ -705,11 +804,13 @@ function detectTextLanguage(text) {
   return {
     lang,
     total,
+    weightedTotal,
     confidence,
     mixed,
     secondaryLang: secondary || "",
     secondaryRatio: secondary ? scores[secondary] : 0,
     scores,
+    rawCounts,
   };
 }
 
@@ -731,38 +832,31 @@ function detectMyMemorySourceLang(text, targetLang) {
 
 function looksLikeTargetLang(text, targetLang) {
   if (typeof text !== "string" || !text.trim()) return false;
-  const lang = String(targetLang || "").toLowerCase();
-  const baseLang = lang.split("-")[0];
+  const baseLang = String(targetLang || "").toLowerCase().split("-")[0];
 
-  const counts = countScriptCharacters(text);
-  const total =
-    counts.latin +
-    counts.hangul +
-    counts.kana +
-    counts.hanzi +
-    counts.cyrillic +
-    counts.arabic +
-    counts.devanagari +
-    counts.bengali +
-    counts.tamil +
-    counts.telugu +
-    counts.thai;
-  if (total === 0) return false;
+  // Share the weighted scoring system with detectTextLanguage so target-skip and source
+  // detection never contradict each other (언어 감지와 목표 언어 판정의 기준을 일치시킴).
+  const info = detectTextLanguage(text);
+  if (info.total === 0) return false;
+  const s = info.scores;
 
-  if (baseLang === "ko") return counts.hangul / total >= 0.35;
-  if (baseLang === "ja") return counts.kana / total >= 0.2;
-  if (baseLang === "zh") return counts.hanzi / total >= 0.35 && counts.hangul / total < 0.05;
-  if (baseLang === "ru" || baseLang === "uk") return counts.cyrillic / total >= 0.35;
-  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return counts.arabic / total >= 0.35;
-  if (baseLang === "hi" || baseLang === "mr") return counts.devanagari / total >= 0.35;
-  if (baseLang === "bn") return counts.bengali / total >= 0.35;
-  if (baseLang === "ta") return counts.tamil / total >= 0.35;
-  if (baseLang === "te") return counts.telugu / total >= 0.35;
-  if (baseLang === "th") return counts.thai / total >= 0.35;
-  if (LATIN_SCRIPT_LANG_SET.has(baseLang) && counts.latin / total >= 0.7) {
+  if (baseLang === "ko") return s.ko >= 0.5;
+  if (baseLang === "ja") {
     const clean = stripNonProseForLangDetect(text);
-    const words = clean.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) || [];
-    if (words.length < 4) return false;
+    const c = countScriptCharacters(clean, { alreadyStripped: true });
+    return s.ja >= 0.35 && (c.kana * 2.0) / info.weightedTotal >= 0.2;
+  }
+  if (baseLang === "zh") return s.zh >= 0.5 && s.ko < 0.08;
+  if (baseLang === "ru" || baseLang === "uk") return s.ru >= 0.45;
+  if (baseLang === "ar" || baseLang === "fa" || baseLang === "ur") return s.ar >= 0.45;
+  if (baseLang === "hi" || baseLang === "mr") return s.hi >= 0.45;
+  if (baseLang === "bn") return s.bn >= 0.45;
+  if (baseLang === "ta") return s.ta >= 0.45;
+  if (baseLang === "te") return s.te >= 0.45;
+  if (baseLang === "th") return s.th >= 0.45;
+  if (LATIN_SCRIPT_LANG_SET.has(baseLang) && s.en >= 0.7) {
+    const tokens = extractLatinTokens(stripNonProseForLangDetect(text));
+    if (tokens.length < 4) return false;
     return detectLatinDocumentLanguage(text) === baseLang;
   }
   return false;

@@ -241,8 +241,13 @@ function detectBergamotSegmentLang(
       docScoreKey && info.scores && typeof info.scores[docScoreKey] === "number"
         ? info.scores[docScoreKey]
         : 0;
-    const docChars = Math.round(docScore * info.total);
-    if (doc && (docScore >= 0.15 || docChars >= 4)) {
+    const docChars =
+      docScoreKey && info.rawCounts && typeof info.rawCounts[docScoreKey] === "number"
+        ? info.rawCounts[docScoreKey]
+        : Math.round(docScore * info.total);
+    // Keep non-Latin document segments on their pivot only when doc-script presence is meaningful
+    // (비라틴 문서 내 실질적 원문 스크립트가 있을 때만 피벗 유지, 짧은 인용 오판 방지).
+    if (doc && (docScore >= 0.25 || docChars >= 4)) {
       return doc;
     }
     return "en";

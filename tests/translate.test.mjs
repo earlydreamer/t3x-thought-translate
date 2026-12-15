@@ -2868,11 +2868,12 @@ test("non-Latin segments with English technical terms stay on document pivot ins
     });
     assert.equal(
       koToJa.translatedText,
-      "[en->ja] [ko->en] 사용자가 추론 번역 테스트를 요청했다. [en->ja] [ko->en] 도구 호출 없이 한국어로만 분석하고 바로 답변을 작성한다. [en->ja] [ko->en] Redlock 논쟁( Kleppmann vs antirez) 언급 가능.",
+      "[en->ja] [ko->en] 사용자가 추론 번역 테스트를 요청했다. 도구 호출 없이 한국어로만 분석하고 바로 답변을 작성한다. Redlock 논쟁( Kleppmann vs antirez) 언급 가능.",
     );
 
     const ruMixed =
       "Пользователь требует отвечать только на русском.\n\nСоставлю 5 предложений: (а) round-robin vs least connections, (б) circuit breaker, (в) прогрев.";
+
     const ruToKo = await client.translate(ruMixed, {
       engine: "bergamot",
       fallbackEngine: "none",
@@ -2890,6 +2891,67 @@ test("non-Latin segments with English technical terms stay on document pivot ins
     URL.revokeObjectURL = prevRevokeUrl;
     crypto.subtle.digest = origDigest;
   }
+});
+
+test("Latin identifiers inside Korean technical reasoning do not flip source detection to English", async () => {
+  const { host } = createMockHost();
+  const utils = await loadTranslatorUtils(host);
+
+  const koreanTech =
+    "이제 main 체크아웃 → merge --no-ff feat/glossary → tag v0.4.0. 그런데 working tree에 untracked 파일들(.omo/, tmp-*)이 있어도 checkout은 문제없다. 다만 dist/가 .gitignore인지 확인. git status에서 dist 안 떴으니 ignored.";
+  assert.equal(utils.detectTextLanguage(koreanTech).lang, "ko");
+  assert.equal(utils.looksLikeTargetLang(koreanTech, "ko"), true);
+  assert.equal(utils.looksLikeTargetLang(koreanTech, "en"), false);
+  assert.equal(utils.resolveBergamotPair(koreanTech, "ko").pairKey, "ko->ko");
+  assert.equal(utils.resolveBergamotRoute("ko", "ko").mode, "noop");
+  assert.equal(utils.detectBergamotSegmentLang(koreanTech, "ko"), "ko");
+
+  const koreanCompound =
+    "main branch에서 pull request의 in-memory cache를 확인하자.";
+  assert.equal(utils.detectTextLanguage(koreanCompound).lang, "ko");
+  assert.equal(utils.looksLikeTargetLang(koreanCompound, "ko"), true);
+
+  const englishWithKoreanQuote =
+    'The user wrote "안녕" in the test prompt to verify greeting handling.';
+  assert.equal(utils.detectTextLanguage(englishWithKoreanQuote).lang, "en");
+  assert.equal(utils.looksLikeTargetLang(englishWithKoreanQuote, "ko"), false);
+  assert.equal(utils.detectBergamotSegmentLang(englishWithKoreanQuote, "ko"), "en");
+  assert.equal(utils.resolveBergamotPair(englishWithKoreanQuote, "ko").pairKey, "en->ko");
+
+  const englishWithKoreanPromptQuote =
+    'The user asked "지금 용어집은 뭘 베이스로 하고 있는데". I need to check the glossary source files and explain clearly.';
+  assert.equal(utils.detectTextLanguage(englishWithKoreanPromptQuote).lang, "en");
+  assert.equal(utils.looksLikeTargetLang(englishWithKoreanPromptQuote, "ko"), false);
+  assert.equal(utils.resolveBergamotPair(englishWithKoreanPromptQuote, "ko").pairKey, "en->ko");
+
+  const englishWithKoreanErrorQuote =
+    'Check the error message "설정 저장에 실패했습니다" when offline and retry the request.';
+  assert.equal(utils.detectTextLanguage(englishWithKoreanErrorQuote).lang, "en");
+  assert.equal(utils.looksLikeTargetLang(englishWithKoreanErrorQuote, "ko"), false);
+
+  const englishWithRussianQuote =
+    'The user asked to translate the Russian word "приветствие" into English.';
+  assert.equal(utils.detectTextLanguage(englishWithRussianQuote).lang, "en");
+  assert.equal(utils.looksLikeTargetLang(englishWithRussianQuote, "ru"), false);
+  assert.equal(utils.resolveBergamotPair(englishWithRussianQuote, "ko").pairKey, "en->ko");
+
+  const koreanMathSymbols = "3×4 ÷ 2 한글";
+  assert.equal(utils.detectTextLanguage(koreanMathSymbols).lang, "ko");
+  assert.equal(utils.looksLikeTargetLang(koreanMathSymbols, "ko"), true);
+
+  const jaTech =
+    "mainブランチにcheckoutしてmerge --no-ffでfeat/glossaryを取り込む。git statusで確認する。";
+  assert.equal(utils.detectTextLanguage(jaTech).lang, "ja");
+  assert.equal(utils.looksLikeTargetLang(jaTech, "ja"), true);
+
+  const zhTech =
+    "先切换main分支再执行merge --no-ff合并feat/glossary，然后检查git status确认working tree干净。";
+  assert.equal(utils.detectTextLanguage(zhTech).lang, "zh");
+  assert.equal(utils.looksLikeTargetLang(zhTech, "zh-CN"), true);
+
+  const mixedProse =
+    "The build is green and the tests pass. 한국어 문장은 여기에 따로 들어 있습니다. 이 줄은 한국어로 번역되어야 합니다.";
+  assert.equal(utils.detectTextLanguage(mixedProse).mixed, true);
 });
 
 test("recommended Ollama allowlist, model family detection, and official translation prompt builders work", async () => {
