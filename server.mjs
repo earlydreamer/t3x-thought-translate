@@ -2011,13 +2011,67 @@ function normalizeGlossaryEntriesList(
   return out;
 }
 
+function normalizeCustomGlossaryByLang(rawMap) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+    return out;
+  }
+  for (const [rawLang, rawText] of Object.entries(rawMap)) {
+    const lang = typeof rawLang === "string" ? rawLang.trim() : "";
+    if (!VALID_TARGET_LANGS.has(lang)) continue;
+    if (typeof rawText !== "string") continue;
+    const clamped = rawText.slice(0, MAX_GLOSSARY_TEXT_CHARS);
+    if (clamped.length > 0) {
+      out[lang] = clamped;
+    }
+  }
+  return out;
+}
+
+function getCustomGlossaryTextForLang(settings, targetLang = "") {
+  const s = settings && typeof settings === "object" ? settings : {};
+  const lang =
+    typeof targetLang === "string" && targetLang.trim()
+      ? targetLang.trim()
+      : typeof s.targetLang === "string" && s.targetLang.trim()
+        ? s.targetLang.trim()
+        : "ko";
+  if (
+    s.glossaryCustomByLang &&
+    typeof s.glossaryCustomByLang === "object" &&
+    typeof s.glossaryCustomByLang[lang] === "string"
+  ) {
+    return s.glossaryCustomByLang[lang];
+  }
+  // Backward compatibility: legacy single-slot glossaryCustomText applies to current targetLang
+  // when no per-language map entry exists yet (기존 단일 사전 설정 하위 호환).
+  const settingsLang =
+    typeof s.targetLang === "string" && s.targetLang.trim()
+      ? s.targetLang.trim()
+      : "ko";
+  const hasAnyByLang =
+    s.glossaryCustomByLang &&
+    typeof s.glossaryCustomByLang === "object" &&
+    Object.keys(s.glossaryCustomByLang).length > 0;
+  if (!hasAnyByLang && lang === settingsLang && typeof s.glossaryCustomText === "string") {
+    return s.glossaryCustomText;
+  }
+  return "";
+}
+
 function resolveActiveGlossaryEntries(
   settings,
-  { engine = "", includeLlmExtended = null } = {},
+  { engine = "", includeLlmExtended = null, targetLang = "" } = {},
 ) {
   const s = settings && typeof settings === "object" ? settings : {};
   if (s.glossaryEnabled === false) return [];
 
+  const effectiveLang =
+    typeof targetLang === "string" && targetLang.trim()
+      ? targetLang.trim()
+      : typeof s.targetLang === "string" && s.targetLang.trim()
+        ? s.targetLang.trim()
+        : "ko";
   const effectiveEngine =
     typeof engine === "string" && engine.trim()
       ? engine.trim()
@@ -2031,14 +2085,15 @@ function resolveActiveGlossaryEntries(
 
   const merged = new Map();
   if (s.glossaryBuiltinPreset !== false) {
-    for (const item of getBuiltinGlossaryEntries(s.targetLang || "ko", {
+    for (const item of getBuiltinGlossaryEntries(effectiveLang, {
       includeLlmExtended: useLlmTier,
     })) {
       merged.set(item.source.toLowerCase(), item);
     }
   }
 
-  const parsed = parseGlossaryText(s.glossaryCustomText || "");
+  const customText = getCustomGlossaryTextForLang(s, effectiveLang);
+  const parsed = parseGlossaryText(customText);
   for (const excl of parsed.excluded) {
     merged.delete(excl);
   }
@@ -3481,15 +3536,42 @@ export function createTranslatorService({
     };
   }
 
-  // Security: custom glossary file path is pinned to path.join(dataDir, "glossary.tsv") with size cap & atomic writes
-  // (보안 경계: 사용자 사전 파일 경로는 dataDir/glossary.tsv 고정, 크기 상한 및 직렬화 원자적 쓰기 적용).
+  // Security: custom glossary file path is pinned to dataDir/glossary.tsv (legacy) or dataDir/glossary-<validTargetLang>.tsv
+  // with allowlisted targetLang, size cap, and serialized atomic writes
+  // (보안 경계: 허용된 25개 목표 언어 코드 기반 고정 파일명만 허용, 크기 상한 및 직렬화 원자적 쓰기 적용).
+  function resolveCustomGlossaryFilePath(rawTargetLang = "") {
+    if (!dataDir) return { filePath: null, targetLang: "" };
+    const lang = typeof rawTargetLang === "string" ? rawTargetLang.trim() : "";
+    if (!lang) {
+      return {
+        filePath: path.join(dataDir, CUSTOM_GLOSSARY_FILENAME),
+        targetLang: "",
+      };
+    }
+    if (!VALID_TARGET_LANGS.has(lang)) {
+      throw createCodedError(
+        RangeError,
+        "ERR_UNSUPPORTED_TARGET_LANG",
+        `Unsupported target language for glossary file: ${lang}`,
+      );
+    }
+    return {
+      filePath: path.join(dataDir, `glossary-${lang}.tsv`),
+      targetLang: lang,
+    };
+  }
+
   async function writeCustomGlossaryFile(rawReq = {}) {
-    if (!glossaryPath) {
+    const { filePath: targetPath, targetLang } = resolveCustomGlossaryFilePath(
+      rawReq?.targetLang,
+    );
+    if (!targetPath) {
       return {
         ok: false,
         available: false,
         reason: "no-data-dir",
         filePath: "",
+        targetLang,
         mtimeMs: 0,
       };
     }
@@ -3505,22 +3587,23 @@ export function createTranslatorService({
 
     const run = (async () => {
       await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
-      const tmpPath = `${glossaryPath}.tmp.${process.pid}.${Math.random()
+      const tmpPath = `${targetPath}.tmp.${process.pid}.${Math.random()
         .toString(16)
         .slice(2, 8)}`;
       try {
         await fs.writeFile(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-        await fs.rename(tmpPath, glossaryPath);
+        await fs.rename(tmpPath, targetPath);
       } catch {
         await fs.unlink(tmpPath).catch(() => {});
-        await fs.writeFile(glossaryPath, content, { encoding: "utf8", mode: 0o600 });
+        await fs.writeFile(targetPath, content, { encoding: "utf8", mode: 0o600 });
       }
-      const stat = await fs.stat(glossaryPath).catch(() => null);
+      const stat = await fs.stat(targetPath).catch(() => null);
       return {
         ok: true,
         available: true,
         exists: true,
-        filePath: glossaryPath,
+        filePath: targetPath,
+        targetLang,
         text: stripAutoGlossaryFileHeader(content),
         mtimeMs: stat ? Math.trunc(stat.mtimeMs) : Date.now(),
       };
@@ -3537,13 +3620,17 @@ export function createTranslatorService({
   }
 
   async function readCustomGlossaryFile(rawReq = {}) {
-    if (!glossaryPath) {
+    const { filePath: targetPath, targetLang } = resolveCustomGlossaryFilePath(
+      rawReq?.targetLang,
+    );
+    if (!targetPath) {
       return {
         ok: false,
         available: false,
         reason: "no-data-dir",
         exists: false,
         filePath: "",
+        targetLang,
         text: "",
         mtimeMs: 0,
       };
@@ -3555,14 +3642,17 @@ export function createTranslatorService({
 
     let stat = null;
     try {
-      stat = await fs.stat(glossaryPath);
+      stat = await fs.stat(targetPath);
     } catch (err) {
       if (err?.code !== "ENOENT") throw err;
     }
 
     if (!stat) {
       if (ensureFile) {
-        const created = await writeCustomGlossaryFile({ text: rawReq?.initialText || "" });
+        const created = await writeCustomGlossaryFile({
+          targetLang,
+          text: rawReq?.initialText || "",
+        });
         return {
           ...created,
           created: true,
@@ -3572,7 +3662,8 @@ export function createTranslatorService({
         ok: true,
         available: true,
         exists: false,
-        filePath: glossaryPath,
+        filePath: targetPath,
+        targetLang,
         text: "",
         mtimeMs: 0,
       };
@@ -3586,37 +3677,44 @@ export function createTranslatorService({
       );
     }
 
-    const raw = await fs.readFile(glossaryPath, "utf8");
+    const raw = await fs.readFile(targetPath, "utf8");
     const text = stripAutoGlossaryFileHeader(raw).slice(0, MAX_GLOSSARY_TEXT_CHARS);
     return {
       ok: true,
       available: true,
       exists: true,
-      filePath: glossaryPath,
+      filePath: targetPath,
+      targetLang,
       text,
       mtimeMs: Math.trunc(stat.mtimeMs),
     };
   }
 
   async function openCustomGlossaryFile(rawReq = {}) {
-    if (!glossaryPath) {
+    const { filePath: targetPath, targetLang } = resolveCustomGlossaryFilePath(
+      rawReq?.targetLang,
+    );
+    if (!targetPath) {
       return {
         ok: false,
         available: false,
         reason: "no-data-dir",
         filePath: "",
+        targetLang,
       };
     }
     const reveal = Boolean(rawReq?.reveal);
     const current = await readCustomGlossaryFile({
+      targetLang,
       ensureFile: true,
       initialText: typeof rawReq?.initialText === "string" ? rawReq.initialText : "",
     });
-    const launched = await openFileImpl(glossaryPath, { reveal });
+    const launched = await openFileImpl(targetPath, { reveal });
     return {
       ok: true,
       available: true,
-      filePath: glossaryPath,
+      filePath: targetPath,
+      targetLang,
       reveal,
       mtimeMs: current.mtimeMs || 0,
       ...(launched && typeof launched === "object" ? { launched } : {}),

@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_CORE_TABLE, BUILTIN_TECH_GLOSSARY_LLM_TABLE, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, hasBuiltinTranslatedGlossary, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, formatCustomGlossaryEntriesToText, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource, readCustomGlossaryFileClient, writeCustomGlossaryFileClient, openCustomGlossaryFileClient };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_CORE_TABLE, BUILTIN_TECH_GLOSSARY_LLM_TABLE, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, hasBuiltinTranslatedGlossary, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, normalizeCustomGlossaryByLang, getCustomGlossaryTextForLang, resolveActiveGlossaryEntries, serializeGlossaryEntries, formatCustomGlossaryEntriesToText, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource, readCustomGlossaryFileClient, writeCustomGlossaryFileClient, openCustomGlossaryFileClient };`,
   );
   return factory(host);
 }
@@ -7619,12 +7619,21 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   deadlockChip2.props.onClick();
   assert.equal(store.get("settings").glossaryCustomText, "");
 
-  // Switch engine to openai-compatible & targetLang to ja -> Tier 2 Japanese LLM chips appear
+  // Switch engine to openai-compatible & change glossary language selector directly to ja (without changing targetLang)
   store.set("settings", {
     ...store.get("settings"),
     engine: "openai-compatible",
-    targetLang: "ja",
   });
+  const treeForSelect = renderTree();
+  const langRow = findNodes(
+    treeForSelect,
+    (n) => n.type === "Row" && n.props?.title === "편집할 사전 언어",
+  )[0];
+  assert.ok(langRow, "Glossary language selector row should be rendered");
+  const langSelect = findNodes(langRow, (n) => n.type === "Select")[0];
+  assert.ok(langSelect);
+  langSelect.props.onValueChange("ja");
+
   const treeLlm = renderTree();
   const llmChips = findNodes(
     treeLlm,
@@ -7633,8 +7642,34 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   assert.ok(llmChips.length >= 50, "Local LLM mode should include Tier 2 context-aware chips");
   assert.ok(
     llmChips.some((c) => String(c.children?.[0] || "").includes("branch → ブランチ")),
-    "Japanese target should show localized Tier 2 LLM chips",
+    "Japanese glossary selector should show localized Tier 2 LLM chips",
   );
+
+  // Adding a term while editing ja stores it strictly under glossaryCustomByLang.ja without polluting ko
+  const quickJaRow = findNodes(
+    treeLlm,
+    (n) => n.type === "Row" && n.props?.title === "용어 빠르게 추가",
+  )[0];
+  const jaInputs = findNodes(quickJaRow, (n) => n.type === "Input");
+  jaInputs[0].props.onChange({ target: { value: "custom term" } });
+  jaInputs[1].props.onChange({ target: { value: "カスタム用語" } });
+  const treeJaAdd = renderTree();
+  const jaAddBtn = findNodes(
+    treeJaAdd,
+    (n) => n.type === "Button" && n.children?.includes("추가"),
+  )[0];
+  jaAddBtn.props.onClick();
+  assert.equal(store.get("settings").glossaryCustomByLang.ja, "custom term\tカスタム用語");
+  assert.equal(store.get("settings").glossaryCustomByLang.ko, undefined);
+
+  // Switch back to targetLang (ko) via quick return button
+  const treeBack = renderTree();
+  const backBtn = findNodes(
+    treeBack,
+    (n) => n.type === "Button" && n.children?.includes("목표 언어(ko)로"),
+  )[0];
+  assert.ok(backBtn, "Quick return button to active targetLang should appear when editing another language");
+  backBtn.props.onClick();
   store.set("settings", {
     ...store.get("settings"),
     engine: "bergamot",
@@ -7749,7 +7784,21 @@ test("server custom glossary.tsv RPCs support atomic read/write, BOM, size cap, 
       { targetPath: path.join(tmpDir, "glossary.tsv"), reveal: true },
     ]);
 
-    // 5. Oversized file (>128 KB) is rejected with ERR_GLOSSARY_FILE_TOO_LARGE
+    // 5. Per-language glossary-<lang>.tsv isolation and allowlist rejection for unsafe targetLang
+    const wJa = await svc.writeCustomGlossaryFile({
+      targetLang: "ja",
+      text: "worktree\tワークツリー",
+    });
+    assert.equal(wJa.ok, true);
+    assert.equal(wJa.filePath, path.join(tmpDir, "glossary-ja.tsv"));
+    const rJa = await svc.readCustomGlossaryFile({ targetLang: "ja" });
+    assert.equal(rJa.text, "worktree\tワークツリー");
+    await assert.rejects(
+      () => svc.readCustomGlossaryFile({ targetLang: "../evil" }),
+      (err) => err?.code === "ERR_UNSUPPORTED_TARGET_LANG",
+    );
+
+    // 6. Oversized file (>128 KB) is rejected with ERR_GLOSSARY_FILE_TOO_LARGE
     await fs.writeFile(path.join(tmpDir, "glossary.tsv"), "a".repeat(130 * 1024), "utf8");
     await assert.rejects(
       () => svc.readCustomGlossaryFile(),

@@ -18,7 +18,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   localLlmConcurrency: DEFAULT_LOCAL_LLM_CONCURRENCY,
   glossaryEnabled: true, // Enable terminology glossary for offline NMT & local/private LLM
   glossaryBuiltinPreset: true, // Include curated built-in technical terminology preset
-  glossaryCustomText: "", // User-defined glossary lines (`src = tgt`, TSV/CSV, or DNT)
+  glossaryCustomText: "", // Legacy single-slot custom glossary (migrated to glossaryCustomByLang)
+  glossaryCustomByLang: Object.freeze({}), // Per-target-language custom glossaries (`{ ko: "...", ja: "..." }`)
 });
 
 const VALID_UI_LANGS = new Set(["auto", "ko", "en"]);
@@ -144,15 +145,30 @@ function normalizeSettings(raw) {
     ? src.fallbackEngine
     : DEFAULT_SETTINGS.fallbackEngine;
   const fallbackEngine = rawFallback === engine ? "none" : rawFallback;
+  const normalizedTargetLang =
+    typeof src.targetLang === "string" &&
+    VALID_TARGET_LANGS.has(src.targetLang.trim())
+      ? src.targetLang.trim()
+      : DEFAULT_SETTINGS.targetLang;
+  const legacyCustomText =
+    typeof src.glossaryCustomText === "string"
+      ? src.glossaryCustomText.slice(0, MAX_GLOSSARY_TEXT_CHARS)
+      : DEFAULT_SETTINGS.glossaryCustomText;
+  const glossaryCustomByLang =
+    typeof normalizeCustomGlossaryByLang === "function"
+      ? normalizeCustomGlossaryByLang(src.glossaryCustomByLang)
+      : {};
+  if (
+    Object.keys(glossaryCustomByLang).length === 0 &&
+    legacyCustomText.trim()
+  ) {
+    glossaryCustomByLang[normalizedTargetLang] = legacyCustomText;
+  }
   return {
     uiLang: VALID_UI_LANGS.has(src.uiLang) ? src.uiLang : DEFAULT_SETTINGS.uiLang,
     engine,
     fallbackEngine,
-    targetLang:
-      typeof src.targetLang === "string" &&
-      VALID_TARGET_LANGS.has(src.targetLang.trim())
-        ? src.targetLang.trim()
-        : DEFAULT_SETTINGS.targetLang,
+    targetLang: normalizedTargetLang,
     autoTranslate:
       typeof src.autoTranslate === "boolean"
         ? src.autoTranslate
@@ -201,10 +217,8 @@ function normalizeSettings(raw) {
       typeof src.glossaryBuiltinPreset === "boolean"
         ? src.glossaryBuiltinPreset
         : DEFAULT_SETTINGS.glossaryBuiltinPreset,
-    glossaryCustomText:
-      typeof src.glossaryCustomText === "string"
-        ? src.glossaryCustomText.slice(0, MAX_GLOSSARY_TEXT_CHARS)
-        : DEFAULT_SETTINGS.glossaryCustomText,
+    glossaryCustomText: glossaryCustomByLang[normalizedTargetLang] || "",
+    glossaryCustomByLang,
   };
 }
 
@@ -3753,38 +3767,38 @@ function createStreamSession(translationClient) {
 
 async function readCustomGlossaryFileClient(
   host,
-  { ensureFile = false, initialText = "" } = {},
+  { targetLang = "", ensureFile = false, initialText = "" } = {},
 ) {
   if (!host?.server || typeof host.server.call !== "function") {
-    return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "" };
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "", targetLang };
   }
   try {
     return await withTimeout(
-      host.server.call("readCustomGlossaryFile", { ensureFile, initialText }),
+      host.server.call("readCustomGlossaryFile", { targetLang, ensureFile, initialText }),
       5000,
       "Reading custom glossary file timed out.",
     );
   } catch (error) {
     if (isServerUnavailableError(error)) {
-      return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "" };
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "", targetLang };
     }
     throw error;
   }
 }
 
-async function writeCustomGlossaryFileClient(host, text) {
+async function writeCustomGlossaryFileClient(host, text, { targetLang = "" } = {}) {
   if (!host?.server || typeof host.server.call !== "function") {
-    return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "", targetLang };
   }
   try {
     return await withTimeout(
-      host.server.call("writeCustomGlossaryFile", { text: String(text ?? "") }),
+      host.server.call("writeCustomGlossaryFile", { targetLang, text: String(text ?? "") }),
       5000,
       "Writing custom glossary file timed out.",
     );
   } catch (error) {
     if (isServerUnavailableError(error)) {
-      return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "", targetLang };
     }
     throw error;
   }
@@ -3792,20 +3806,20 @@ async function writeCustomGlossaryFileClient(host, text) {
 
 async function openCustomGlossaryFileClient(
   host,
-  { reveal = false, initialText = "" } = {},
+  { targetLang = "", reveal = false, initialText = "" } = {},
 ) {
   if (!host?.server || typeof host.server.call !== "function") {
-    return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "", targetLang };
   }
   try {
     return await withTimeout(
-      host.server.call("openCustomGlossaryFile", { reveal, initialText }),
+      host.server.call("openCustomGlossaryFile", { targetLang, reveal, initialText }),
       5000,
       "Opening custom glossary file timed out.",
     );
   } catch (error) {
     if (isServerUnavailableError(error)) {
-      return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "", targetLang };
     }
     throw error;
   }

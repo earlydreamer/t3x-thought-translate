@@ -1940,13 +1940,67 @@ function normalizeGlossaryEntriesList(
   return out;
 }
 
+function normalizeCustomGlossaryByLang(rawMap) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+    return out;
+  }
+  for (const [rawLang, rawText] of Object.entries(rawMap)) {
+    const lang = typeof rawLang === "string" ? rawLang.trim() : "";
+    if (!VALID_TARGET_LANGS.has(lang)) continue;
+    if (typeof rawText !== "string") continue;
+    const clamped = rawText.slice(0, MAX_GLOSSARY_TEXT_CHARS);
+    if (clamped.length > 0) {
+      out[lang] = clamped;
+    }
+  }
+  return out;
+}
+
+function getCustomGlossaryTextForLang(settings, targetLang = "") {
+  const s = settings && typeof settings === "object" ? settings : {};
+  const lang =
+    typeof targetLang === "string" && targetLang.trim()
+      ? targetLang.trim()
+      : typeof s.targetLang === "string" && s.targetLang.trim()
+        ? s.targetLang.trim()
+        : "ko";
+  if (
+    s.glossaryCustomByLang &&
+    typeof s.glossaryCustomByLang === "object" &&
+    typeof s.glossaryCustomByLang[lang] === "string"
+  ) {
+    return s.glossaryCustomByLang[lang];
+  }
+  // Backward compatibility: legacy single-slot glossaryCustomText applies to current targetLang
+  // when no per-language map entry exists yet (기존 단일 사전 설정 하위 호환).
+  const settingsLang =
+    typeof s.targetLang === "string" && s.targetLang.trim()
+      ? s.targetLang.trim()
+      : "ko";
+  const hasAnyByLang =
+    s.glossaryCustomByLang &&
+    typeof s.glossaryCustomByLang === "object" &&
+    Object.keys(s.glossaryCustomByLang).length > 0;
+  if (!hasAnyByLang && lang === settingsLang && typeof s.glossaryCustomText === "string") {
+    return s.glossaryCustomText;
+  }
+  return "";
+}
+
 function resolveActiveGlossaryEntries(
   settings,
-  { engine = "", includeLlmExtended = null } = {},
+  { engine = "", includeLlmExtended = null, targetLang = "" } = {},
 ) {
   const s = settings && typeof settings === "object" ? settings : {};
   if (s.glossaryEnabled === false) return [];
 
+  const effectiveLang =
+    typeof targetLang === "string" && targetLang.trim()
+      ? targetLang.trim()
+      : typeof s.targetLang === "string" && s.targetLang.trim()
+        ? s.targetLang.trim()
+        : "ko";
   const effectiveEngine =
     typeof engine === "string" && engine.trim()
       ? engine.trim()
@@ -1960,14 +2014,15 @@ function resolveActiveGlossaryEntries(
 
   const merged = new Map();
   if (s.glossaryBuiltinPreset !== false) {
-    for (const item of getBuiltinGlossaryEntries(s.targetLang || "ko", {
+    for (const item of getBuiltinGlossaryEntries(effectiveLang, {
       includeLlmExtended: useLlmTier,
     })) {
       merged.set(item.source.toLowerCase(), item);
     }
   }
 
-  const parsed = parseGlossaryText(s.glossaryCustomText || "");
+  const customText = getCustomGlossaryTextForLang(s, effectiveLang);
+  const parsed = parseGlossaryText(customText);
   for (const excl of parsed.excluded) {
     merged.delete(excl);
   }
