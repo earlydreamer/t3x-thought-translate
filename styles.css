@@ -177,3 +177,138 @@
   overflow-wrap: anywhere;
   opacity: 0.78;
 }
+
+.t3x-tt-glossary-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.t3x-tt-glossary-textarea {
+  width: 100%;
+  min-height: 112px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.t3x-tt-glossary-textarea:focus {
+  outline: none;
+  border-color: var(--ring, var(--foreground));
+}
+
+.t3x-tt-glossary-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.t3x-tt-glossary-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--background, transparent) 85%, transparent);
+  white-space: nowrap;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.t3x-tt-glossary-chip:hover {
+  background: var(--accent);
+}
+
+.t3x-tt-glossary-chip-llm {
+  border-style: dashed;
+  color: var(--muted-foreground);
+}
+
+.t3x-tt-glossary-chip-excluded {
+  opacity: 0.55;
+  text-decoration: line-through;
+  border-color: var(--destructive);
+}
+
+.t3x-tt-glossary-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.t3x-tt-glossary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--background, transparent) 90%, transparent);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.t3x-tt-glossary-row-terms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.t3x-tt-glossary-src {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 500;
+  color: var(--foreground);
+  word-break: break-word;
+}
+
+.t3x-tt-glossary-arrow {
+  color: var(--muted-foreground);
+}
+
+.t3x-tt-glossary-tgt {
+  color: var(--foreground);
+  word-break: break-word;
+}
+
+.t3x-tt-glossary-dnt {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.t3x-tt-glossary-empty {
+  padding: 12px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}

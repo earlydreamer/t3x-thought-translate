@@ -198,6 +198,13 @@ function formatTranslationError(error, settings) {
       settings,
     );
   }
+  if (error?.code === "ERR_GLOSSARY_FILE_TOO_LARGE") {
+    return uiLabel(
+      "로컬 사용자 사전 파일(glossary.tsv)이 최대 크기(128 KB)를 초과했습니다.",
+      "Local custom glossary file (glossary.tsv) exceeds the 128 KB limit.",
+      settings,
+    );
+  }
   if (
     error?.code === "ERR_TIMEOUT" ||
     error?.name === "TimeoutError" ||
@@ -644,6 +651,56 @@ function formatLocalSlotDescription(slotInfo, settings) {
   return uiLabel(
     "자동 모드 · 이 서버가 활성 슬롯 수를 보고하지 않아 임의 변경 없이 기본 직렬로 유지합니다. 서버가 병렬 슬롯을 지원한다면 토글을 꺼 수동으로 지정하세요.",
     "Auto mode · Server does not report active slot count, so translation stays serial without guessing. Turn off auto-sync to set slots manually if supported.",
+    settings,
+  );
+}
+
+function formatGlossaryOverviewDescription(
+  settings,
+  {
+    activeCount = 0,
+    builtinCount = 0,
+    builtinCoreCount = 0,
+    builtinLlmCount = 0,
+    customCount = 0,
+    excludedCount = 0,
+  } = {},
+) {
+  const usesGlossaryEngine =
+    settings?.engine === "bergamot" ||
+    settings?.engine === "openai-compatible" ||
+    settings?.fallbackEngine === "bergamot" ||
+    settings?.fallbackEngine === "openai-compatible";
+
+  if (!usesGlossaryEngine) {
+    return uiLabel(
+      "오프라인 Bergamot(플레이스홀더·한국어 조사 보정)과 로컬/사설 LLM(PLaMo 3 · Hy-MT3 · 일반 LLM 동적 프롬프트 주입)에 적용됩니다. 현재 MyMemory 단독 모드에서는 사용되지 않습니다.",
+      "Applies to Offline Bergamot (placeholder masking + Korean particle fix) and Local/Private LLM (dynamic prompt injection for PLaMo 3, Hy-MT3, and generic models). Unused in MyMemory-only mode.",
+      settings,
+    );
+  }
+
+  if (settings?.glossaryEnabled === false) {
+    return uiLabel(
+      "꺼짐 · 기술 용어 사전을 참조하지 않고 번역 엔진 기본 출력만 사용합니다.",
+      "Off · Translates without terminology glossary rules.",
+      settings,
+    );
+  }
+
+  const builtinDetailKo =
+    builtinLlmCount > 0
+      ? `내장 ${builtinCount} (공통 ${builtinCoreCount} + LLM ${builtinLlmCount})`
+      : `내장 ${builtinCount}`;
+  const builtinDetailEn =
+    builtinLlmCount > 0
+      ? `${builtinCount} built-in (${builtinCoreCount} core + ${builtinLlmCount} LLM)`
+      : `${builtinCount} built-in`;
+  const exclKo = excludedCount > 0 ? ` · 제외 ${excludedCount}` : "";
+  const exclEn = excludedCount > 0 ? `, ${excludedCount} excluded` : "";
+  return uiLabel(
+    `적용 중 · 활성 용어 ${activeCount}개 (${builtinDetailKo} · 사용자 ${customCount}${exclKo}). 오프라인 Bergamot과 로컬 LLM(PLaMo 3 · Hy-MT3 · 일반)에 자동 반영됩니다.`,
+    `Active · ${activeCount} terms (${builtinDetailEn}, ${customCount} custom${exclEn}). Applied automatically to Offline Bergamot and Local LLM (PLaMo 3, Hy-MT3, generic).`,
     settings,
   );
 }
