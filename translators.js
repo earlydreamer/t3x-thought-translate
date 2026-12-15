@@ -3750,3 +3750,63 @@ function createStreamSession(translationClient) {
     getCommittedLength: () => lockedPrefix.length,
   };
 }
+
+async function readCustomGlossaryFileClient(
+  host,
+  { ensureFile = false, initialText = "" } = {},
+) {
+  if (!host?.server || typeof host.server.call !== "function") {
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "" };
+  }
+  try {
+    return await withTimeout(
+      host.server.call("readCustomGlossaryFile", { ensureFile, initialText }),
+      5000,
+      "Reading custom glossary file timed out.",
+    );
+  } catch (error) {
+    if (isServerUnavailableError(error)) {
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "", text: "" };
+    }
+    throw error;
+  }
+}
+
+async function writeCustomGlossaryFileClient(host, text) {
+  if (!host?.server || typeof host.server.call !== "function") {
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+  }
+  try {
+    return await withTimeout(
+      host.server.call("writeCustomGlossaryFile", { text: String(text ?? "") }),
+      5000,
+      "Writing custom glossary file timed out.",
+    );
+  } catch (error) {
+    if (isServerUnavailableError(error)) {
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+    }
+    throw error;
+  }
+}
+
+async function openCustomGlossaryFileClient(
+  host,
+  { reveal = false, initialText = "" } = {},
+) {
+  if (!host?.server || typeof host.server.call !== "function") {
+    return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+  }
+  try {
+    return await withTimeout(
+      host.server.call("openCustomGlossaryFile", { reveal, initialText }),
+      5000,
+      "Opening custom glossary file timed out.",
+    );
+  } catch (error) {
+    if (isServerUnavailableError(error)) {
+      return { ok: false, available: false, reason: "server-unavailable", filePath: "" };
+    }
+    throw error;
+  }
+}

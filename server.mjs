@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +7,66 @@ const MAX_CACHE_ENTRIES = 500;
 const MAX_INPUT_CHARS = 50_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const CACHE_SAVE_DEBOUNCE_MS = 500;
+const MAX_GLOSSARY_FILE_BYTES = 128 * 1024;
+const CUSTOM_GLOSSARY_FILENAME = "glossary.tsv";
+const CUSTOM_GLOSSARY_HEADER_LINES = Object.freeze([
+  "# Thought Translate custom glossary (UTF-8 TSV)",
+  "# Format: source<TAB>target  (also accepts 'source => target', standalone 'Term' to keep verbatim, '!Term' to exclude built-in)",
+  "# Edit this file in any editor and click 'Reload from file' in Settings.",
+]);
+const CUSTOM_GLOSSARY_HEADER_BLOCK = `${CUSTOM_GLOSSARY_HEADER_LINES.join("\n")}\n`;
+
+function stripAutoGlossaryFileHeader(rawText) {
+  const normalized = String(rawText ?? "")
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n");
+  if (!normalized.startsWith(CUSTOM_GLOSSARY_HEADER_LINES[0])) {
+    return normalized.replace(/\n+$/, "");
+  }
+  const lines = normalized.split("\n");
+  let idx = 0;
+  while (
+    idx < CUSTOM_GLOSSARY_HEADER_LINES.length &&
+    lines[idx] === CUSTOM_GLOSSARY_HEADER_LINES[idx]
+  ) {
+    idx += 1;
+  }
+  while (idx < lines.length && lines[idx].trim() === "") {
+    idx += 1;
+  }
+  return lines.slice(idx).join("\n").replace(/\n+$/, "");
+}
+
+function buildCustomGlossaryFileContent(rawText) {
+  const body = stripAutoGlossaryFileHeader(rawText).slice(0, MAX_GLOSSARY_TEXT_CHARS).trim();
+  if (!body) {
+    return `${CUSTOM_GLOSSARY_HEADER_BLOCK}\n`;
+  }
+  return `${CUSTOM_GLOSSARY_HEADER_BLOCK}\n${body}\n`;
+}
+
+function defaultOpenLocalPath(filePath, { reveal = false } = {}) {
+  let cmd;
+  let args;
+  if (process.platform === "win32") {
+    cmd = "explorer.exe";
+    args = reveal ? [`/select,${filePath}`] : [filePath];
+  } else if (process.platform === "darwin") {
+    cmd = "open";
+    args = reveal ? ["-R", filePath] : [filePath];
+  } else {
+    cmd = "xdg-open";
+    args = [reveal ? path.dirname(filePath) : filePath];
+  }
+  const child = spawn(cmd, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.on("error", () => {});
+  child.unref();
+  return { command: cmd, args };
+}
 
 // @sync-core:start
 // Shared pure utilities for t3x-thought-translate (client & server).
@@ -1997,6 +2058,28 @@ function serializeGlossaryEntries(entries) {
     .join("\n");
 }
 
+// Serialize parsed custom entries and built-in exclusions into clean UTF-8 TSV lines
+// so both external editors (VS Code / Excel) and the Settings visual editor share one format
+// (사용자 사전 항목·제외 목록을 외부 편집기와 UI가 공유하는 깔끔한 TSV 텍스트로 직렬화).
+function formatCustomGlossaryEntriesToText(entries, excluded = []) {
+  const lines = [];
+  if (Array.isArray(entries)) {
+    for (const item of entries) {
+      const src = sanitizeGlossaryTerm(item?.source);
+      if (!src) continue;
+      const tgt = sanitizeGlossaryTerm(item?.target ?? src) || src;
+      lines.push(tgt === src ? src : `${src}\t${tgt}`);
+    }
+  }
+  const exclList = excluded instanceof Set ? [...excluded] : Array.isArray(excluded) ? excluded : [];
+  for (const rawExcl of exclList) {
+    const excl = sanitizeGlossaryTerm(rawExcl);
+    if (!excl) continue;
+    lines.push(`!${excl}`);
+  }
+  return lines.join("\n").slice(0, MAX_GLOSSARY_TEXT_CHARS);
+}
+
 function isAsciiWordChar(ch) {
   return Boolean(ch) && /[A-Za-z0-9_]/.test(ch);
 }
@@ -2574,6 +2657,7 @@ export function createTranslatorService({
   dataDir = null,
   log = () => {},
   maxCacheEntries = MAX_CACHE_ENTRIES,
+  openFileImpl = defaultOpenLocalPath,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw createCodedError(
@@ -2584,11 +2668,13 @@ export function createTranslatorService({
   }
 
   const cachePath = dataDir ? path.join(dataDir, "cache.json") : null;
+  const glossaryPath = dataDir ? path.join(dataDir, CUSTOM_GLOSSARY_FILENAME) : null;
   const cache = new Map();
   let loadPromise = null;
   let saveTimer = null;
   let cacheDirty = false;
   let flushPromise = null;
+  let glossaryWritePromise = null;
 
   async function ensureLoaded() {
     if (!cachePath) return;
@@ -3395,6 +3481,148 @@ export function createTranslatorService({
     };
   }
 
+  // Security: custom glossary file path is pinned to path.join(dataDir, "glossary.tsv") with size cap & atomic writes
+  // (보안 경계: 사용자 사전 파일 경로는 dataDir/glossary.tsv 고정, 크기 상한 및 직렬화 원자적 쓰기 적용).
+  async function writeCustomGlossaryFile(rawReq = {}) {
+    if (!glossaryPath) {
+      return {
+        ok: false,
+        available: false,
+        reason: "no-data-dir",
+        filePath: "",
+        mtimeMs: 0,
+      };
+    }
+    const text =
+      typeof rawReq?.text === "string"
+        ? rawReq.text.slice(0, MAX_GLOSSARY_TEXT_CHARS)
+        : "";
+    const content = buildCustomGlossaryFileContent(text);
+
+    while (glossaryWritePromise) {
+      await glossaryWritePromise;
+    }
+
+    const run = (async () => {
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      const tmpPath = `${glossaryPath}.tmp.${process.pid}.${Math.random()
+        .toString(16)
+        .slice(2, 8)}`;
+      try {
+        await fs.writeFile(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+        await fs.rename(tmpPath, glossaryPath);
+      } catch {
+        await fs.unlink(tmpPath).catch(() => {});
+        await fs.writeFile(glossaryPath, content, { encoding: "utf8", mode: 0o600 });
+      }
+      const stat = await fs.stat(glossaryPath).catch(() => null);
+      return {
+        ok: true,
+        available: true,
+        exists: true,
+        filePath: glossaryPath,
+        text: stripAutoGlossaryFileHeader(content),
+        mtimeMs: stat ? Math.trunc(stat.mtimeMs) : Date.now(),
+      };
+    })();
+
+    glossaryWritePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (glossaryWritePromise === run) {
+        glossaryWritePromise = null;
+      }
+    }
+  }
+
+  async function readCustomGlossaryFile(rawReq = {}) {
+    if (!glossaryPath) {
+      return {
+        ok: false,
+        available: false,
+        reason: "no-data-dir",
+        exists: false,
+        filePath: "",
+        text: "",
+        mtimeMs: 0,
+      };
+    }
+    const ensureFile = Boolean(rawReq?.ensureFile);
+    if (glossaryWritePromise) {
+      await glossaryWritePromise.catch(() => {});
+    }
+
+    let stat = null;
+    try {
+      stat = await fs.stat(glossaryPath);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    if (!stat) {
+      if (ensureFile) {
+        const created = await writeCustomGlossaryFile({ text: rawReq?.initialText || "" });
+        return {
+          ...created,
+          created: true,
+        };
+      }
+      return {
+        ok: true,
+        available: true,
+        exists: false,
+        filePath: glossaryPath,
+        text: "",
+        mtimeMs: 0,
+      };
+    }
+
+    if (stat.size > MAX_GLOSSARY_FILE_BYTES) {
+      throw createCodedError(
+        RangeError,
+        "ERR_GLOSSARY_FILE_TOO_LARGE",
+        `Custom glossary file exceeds ${MAX_GLOSSARY_FILE_BYTES} bytes.`,
+      );
+    }
+
+    const raw = await fs.readFile(glossaryPath, "utf8");
+    const text = stripAutoGlossaryFileHeader(raw).slice(0, MAX_GLOSSARY_TEXT_CHARS);
+    return {
+      ok: true,
+      available: true,
+      exists: true,
+      filePath: glossaryPath,
+      text,
+      mtimeMs: Math.trunc(stat.mtimeMs),
+    };
+  }
+
+  async function openCustomGlossaryFile(rawReq = {}) {
+    if (!glossaryPath) {
+      return {
+        ok: false,
+        available: false,
+        reason: "no-data-dir",
+        filePath: "",
+      };
+    }
+    const reveal = Boolean(rawReq?.reveal);
+    const current = await readCustomGlossaryFile({
+      ensureFile: true,
+      initialText: typeof rawReq?.initialText === "string" ? rawReq.initialText : "",
+    });
+    const launched = await openFileImpl(glossaryPath, { reveal });
+    return {
+      ok: true,
+      available: true,
+      filePath: glossaryPath,
+      reveal,
+      mtimeMs: current.mtimeMs || 0,
+      ...(launched && typeof launched === "object" ? { launched } : {}),
+    };
+  }
+
   async function status() {
     await ensureLoaded();
     return {
@@ -3408,11 +3636,17 @@ export function createTranslatorService({
   function dispose() {
     clearTimeout(saveTimer);
     saveTimer = null;
+    const pending = [];
     if (cacheDirty) {
-      return flushCacheToDisk().catch(() => {});
+      pending.push(flushCacheToDisk().catch(() => {}));
+    } else if (flushPromise) {
+      pending.push(flushPromise.catch(() => {}));
     }
-    if (flushPromise) {
-      return flushPromise.catch(() => {});
+    if (glossaryWritePromise) {
+      pending.push(glossaryWritePromise.catch(() => {}));
+    }
+    if (pending.length > 0) {
+      return Promise.all(pending).then(() => {});
     }
     return undefined;
   }
@@ -3426,6 +3660,9 @@ export function createTranslatorService({
     deleteOllamaModel,
     downloadLmStudioModel,
     getLmStudioDownloadStatus,
+    readCustomGlossaryFile,
+    writeCustomGlossaryFile,
+    openCustomGlossaryFile,
     status,
     dispose,
     flushCacheToDisk,
@@ -3451,6 +3688,15 @@ export function activate(t3x) {
   );
   t3x.handle("getLmStudioDownloadStatus", (req) =>
     service.getLmStudioDownloadStatus(req),
+  );
+  t3x.handle("readCustomGlossaryFile", (req) =>
+    service.readCustomGlossaryFile(req),
+  );
+  t3x.handle("writeCustomGlossaryFile", (req) =>
+    service.writeCustomGlossaryFile(req),
+  );
+  t3x.handle("openCustomGlossaryFile", (req) =>
+    service.openCustomGlossaryFile(req),
   );
   t3x.handle("status", () => service.status());
 

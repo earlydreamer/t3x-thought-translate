@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_CORE_TABLE, BUILTIN_TECH_GLOSSARY_LLM_TABLE, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, hasBuiltinTranslatedGlossary, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_CORE_TABLE, BUILTIN_TECH_GLOSSARY_LLM_TABLE, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, hasBuiltinTranslatedGlossary, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, formatCustomGlossaryEntriesToText, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource, readCustomGlossaryFileClient, writeCustomGlossaryFileClient, openCustomGlossaryFileClient };`,
   );
   return factory(host);
 }
@@ -7645,4 +7645,108 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
   addBtn3.props.onClick();
 
   assert.equal(store.get("settings").glossaryCustomText, "agentic loop => 에이전트 루프");
+});
+
+test("server custom glossary.tsv RPCs support atomic read/write, BOM, size cap, open hook, and client fallback", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3x-glossary-file-"));
+  const openedCalls = [];
+  try {
+    const svc = createTranslatorService({
+      fetchImpl: async () => {
+        throw new Error("unexpected fetch");
+      },
+      dataDir: tmpDir,
+      openFileImpl: (targetPath, opts) => {
+        openedCalls.push({ targetPath, reveal: Boolean(opts?.reveal) });
+        return { mocked: true };
+      },
+    });
+
+    // 1. Missing file with ensureFile=false reports exists: false cleanly
+    const r0 = await svc.readCustomGlossaryFile({ ensureFile: false });
+    assert.equal(r0.ok, true);
+    assert.equal(r0.available, true);
+    assert.equal(r0.exists, false);
+    assert.equal(r0.filePath, path.join(tmpDir, "glossary.tsv"));
+
+    // 2. Write custom TSV entries atomically and read back with auto-header stripped
+    const w1 = await svc.writeCustomGlossaryFile({
+      text: "worktree\t워크트리\nT3 Code\n!deadlock",
+    });
+    assert.equal(w1.ok, true);
+    assert.equal(w1.exists, true);
+    assert.equal(w1.text, "worktree\t워크트리\nT3 Code\n!deadlock");
+
+    const diskRaw = await fs.readFile(path.join(tmpDir, "glossary.tsv"), "utf8");
+    assert.ok(diskRaw.startsWith("# Thought Translate custom glossary"));
+    assert.ok(diskRaw.includes("worktree\t워크트리"));
+
+    const r1 = await svc.readCustomGlossaryFile();
+    assert.equal(r1.ok, true);
+    assert.equal(r1.text, "worktree\t워크트리\nT3 Code\n!deadlock");
+
+    // 3. External edit with UTF-8 BOM and CRLF is read cleanly
+    await fs.writeFile(
+      path.join(tmpDir, "glossary.tsv"),
+      "\uFEFF# user note\r\nagentic loop\t에이전트 루프\r\n",
+      "utf8",
+    );
+    const r2 = await svc.readCustomGlossaryFile();
+    assert.equal(r2.text, "# user note\nagentic loop\t에이전트 루프");
+
+    // 4. Open file & reveal folder invoke pinned path only
+    const o1 = await svc.openCustomGlossaryFile({ reveal: false });
+    const o2 = await svc.openCustomGlossaryFile({ reveal: true });
+    assert.equal(o1.ok, true);
+    assert.equal(o2.ok, true);
+    assert.deepEqual(openedCalls, [
+      { targetPath: path.join(tmpDir, "glossary.tsv"), reveal: false },
+      { targetPath: path.join(tmpDir, "glossary.tsv"), reveal: true },
+    ]);
+
+    // 5. Oversized file (>128 KB) is rejected with ERR_GLOSSARY_FILE_TOO_LARGE
+    await fs.writeFile(path.join(tmpDir, "glossary.tsv"), "a".repeat(130 * 1024), "utf8");
+    await assert.rejects(
+      () => svc.readCustomGlossaryFile(),
+      (err) => err?.code === "ERR_GLOSSARY_FILE_TOO_LARGE",
+    );
+
+    await svc.dispose();
+
+    // 6. activate registers the 3 custom glossary file RPCs and no-data-dir returns available: false
+    const handlers = new Map();
+    const cleanup = activate({
+      dataDir: null,
+      log: () => {},
+      handle: (name, fn) => handlers.set(name, fn),
+    });
+    assert.equal(typeof handlers.get("readCustomGlossaryFile"), "function");
+    assert.equal(typeof handlers.get("writeCustomGlossaryFile"), "function");
+    assert.equal(typeof handlers.get("openCustomGlossaryFile"), "function");
+    const noDirRes = await handlers.get("readCustomGlossaryFile")({});
+    assert.equal(noDirRes.available, false);
+    assert.equal(noDirRes.reason, "no-data-dir");
+    cleanup?.();
+
+    // 7. Client RPC helpers gracefully handle server-unavailable fallback and formatCustomGlossaryEntriesToText round-trips
+    const offlineHost = createMockHost({
+      serverCallImpl: async () => {
+        throw new Error("Background translation server is unavailable");
+      },
+    });
+    const utils = await loadTranslatorUtils(offlineHost.host);
+    const offlineRead = await utils.readCustomGlossaryFileClient(offlineHost.host);
+    assert.equal(offlineRead.available, false);
+    assert.equal(offlineRead.reason, "server-unavailable");
+    const formatted = utils.formatCustomGlossaryEntriesToText(
+      [
+        { source: "worktree", target: "워크트리" },
+        { source: "T3 Code", target: "T3 Code" },
+      ],
+      new Set(["deadlock"]),
+    );
+    assert.equal(formatted, "worktree\t워크트리\nT3 Code\n!deadlock");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

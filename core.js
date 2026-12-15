@@ -1987,6 +1987,28 @@ function serializeGlossaryEntries(entries) {
     .join("\n");
 }
 
+// Serialize parsed custom entries and built-in exclusions into clean UTF-8 TSV lines
+// so both external editors (VS Code / Excel) and the Settings visual editor share one format
+// (사용자 사전 항목·제외 목록을 외부 편집기와 UI가 공유하는 깔끔한 TSV 텍스트로 직렬화).
+function formatCustomGlossaryEntriesToText(entries, excluded = []) {
+  const lines = [];
+  if (Array.isArray(entries)) {
+    for (const item of entries) {
+      const src = sanitizeGlossaryTerm(item?.source);
+      if (!src) continue;
+      const tgt = sanitizeGlossaryTerm(item?.target ?? src) || src;
+      lines.push(tgt === src ? src : `${src}\t${tgt}`);
+    }
+  }
+  const exclList = excluded instanceof Set ? [...excluded] : Array.isArray(excluded) ? excluded : [];
+  for (const rawExcl of exclList) {
+    const excl = sanitizeGlossaryTerm(rawExcl);
+    if (!excl) continue;
+    lines.push(`!${excl}`);
+  }
+  return lines.join("\n").slice(0, MAX_GLOSSARY_TEXT_CHARS);
+}
+
 function isAsciiWordChar(ch) {
   return Boolean(ch) && /[A-Za-z0-9_]/.test(ch);
 }
