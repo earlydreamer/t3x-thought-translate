@@ -1607,9 +1607,13 @@ function Settings({ ui }) {
             : [];
         const builtinCoreEntries = builtinEntries.filter((e) => e.tier !== "llm");
         const builtinLlmEntries = builtinEntries.filter((e) => e.tier === "llm");
+        const hasTranslatedPreset =
+          typeof hasBuiltinTranslatedGlossary === "function"
+            ? hasBuiltinTranslatedGlossary(settings.targetLang)
+            : settings.targetLang === "ko";
         const llmPresetAvailableCount =
-          settings.targetLang === "ko" && Array.isArray(BUILTIN_TECH_GLOSSARY_KO_LLM)
-            ? BUILTIN_TECH_GLOSSARY_KO_LLM.length
+          hasTranslatedPreset && Array.isArray(BUILTIN_TECH_GLOSSARY_LLM_TABLE)
+            ? BUILTIN_TECH_GLOSSARY_LLM_TABLE.length
             : 0;
         const parsedCustom =
           typeof parseGlossaryText === "function"
@@ -1815,16 +1819,16 @@ function Settings({ ui }) {
                 key: "glossary-builtin",
                 title: uiLabel("기본 개발·기술 용어 프리셋", "Built-in tech terminology preset", settings),
                 description:
-                  settings.targetLang === "ko"
+                  hasTranslatedPreset
                     ? includeLlmPreset
                       ? uiLabel(
-                          `2계층 프리셋 · 공통 안전 용어 ${builtinCoreEntries.length}개(Bergamot·LLM 공용) + 문맥 확장 용어 ${builtinLlmEntries.length}개(로컬 LLM 전용, 총 ${builtinEntries.length}개)를 기본 적용합니다. 사용자 사전에서 덮어쓰거나 '!용어'로 개별 제외할 수 있습니다.`,
-                          `2-tier preset · Applies ${builtinCoreEntries.length} core safe terms (Bergamot & LLM) + ${builtinLlmEntries.length} context-aware terms (Local LLM only, ${builtinEntries.length} total). Override or exclude with '!term' below.`,
+                          `2계층 프리셋 (${settings.targetLang}) · 공통 안전 용어 ${builtinCoreEntries.length}개(Bergamot·LLM 공용) + 문맥 확장 용어 ${builtinLlmEntries.length}개(로컬 LLM 전용, 총 ${builtinEntries.length}개)를 기본 적용합니다. 사용자 사전에서 덮어쓰거나 '!용어'로 개별 제외할 수 있습니다.`,
+                          `2-tier preset (${settings.targetLang}) · Applies ${builtinCoreEntries.length} core safe terms (Bergamot & LLM) + ${builtinLlmEntries.length} context-aware terms (Local LLM only, ${builtinEntries.length} total). Override or exclude with '!term' below.`,
                           settings,
                         )
                       : uiLabel(
-                          `오프라인 Bergamot에서 오탐이 없는 다단어 기술 구문·전용 용어·고유명사 ${builtinCoreEntries.length}개를 기본 적용합니다(로컬 LLM 선택 시 문맥 확장 용어 ${llmPresetAvailableCount}개 추가 활성). '!용어'로 개별 제외할 수 있습니다.`,
-                          `Applies ${builtinCoreEntries.length} NMT-safe technical phrases, domain nouns, and DNT proper nouns for Bergamot (${llmPresetAvailableCount} extra context-aware terms activate for Local LLM). Exclude any term with '!term' below.`,
+                          `오프라인 Bergamot에서 오탐이 없는 다단어 기술 구문·전용 용어·고유명사 ${builtinCoreEntries.length}개(${settings.targetLang})를 기본 적용합니다(로컬 LLM 선택 시 문맥 확장 용어 ${llmPresetAvailableCount}개 추가 활성). '!용어'로 개별 제외할 수 있습니다.`,
+                          `Applies ${builtinCoreEntries.length} NMT-safe technical phrases, domain nouns, and DNT proper nouns for ${settings.targetLang} (${llmPresetAvailableCount} extra context-aware terms activate for Local LLM). Exclude any term with '!term' below.`,
                           settings,
                         )
                     : uiLabel(

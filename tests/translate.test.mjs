@@ -112,7 +112,7 @@ async function loadTranslatorUtils(host) {
   const src = await fs.readFile(path.join(ROOT_DIR, "translators.js"), "utf8");
   const factory = new Function(
     "host",
-    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
+    `${coreSrc}\n;\n${bergamotSrc}\n;\n${src}\n;\nreturn { DEFAULT_SETTINGS, ENGINE_ADAPTERS, BERGAMOT_RUNTIME, BERGAMOT_MODEL_PACKAGES, BERGAMOT_PIVOT_SOURCE_LANGS, RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_LOCAL_MODELS, LOCAL_OLLAMA_BASE_URL, LOCAL_OLLAMA_CHAT_URL, LOCAL_LM_STUDIO_BASE_URL, LOCAL_LM_STUDIO_CHAT_URL, MIN_LOCAL_LLM_CONCURRENCY, MAX_LOCAL_LLM_CONCURRENCY, DEFAULT_LOCAL_LLM_CONCURRENCY, MAX_GLOSSARY_TEXT_CHARS, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_RPC_ENTRIES, BUILTIN_TECH_DNT_TERMS, BUILTIN_TECH_GLOSSARY_CORE_TABLE, BUILTIN_TECH_GLOSSARY_LLM_TABLE, BUILTIN_TECH_GLOSSARY_KO, BUILTIN_TECH_GLOSSARY_KO_LLM, hasBuiltinTranslatedGlossary, getBuiltinGlossaryEntries, parseGlossaryText, normalizeGlossaryEntriesList, resolveActiveGlossaryEntries, serializeGlossaryEntries, matchGlossaryEntries, detectKoreanFinalConsonant, fixKoreanJosaAfterTerm, applyGlossaryPlaceholders, restorePlaceholdersSinglePass, clampLocalLlmConcurrency, parsePositiveSlotCount, computeFencedCodeRanges, extractLmStudioParallelSlots, extractLlamaCppSlotsFromProps, extractLlamaCppSlotsFromSlotsList, splitFenceAwareParagraphs, splitParallelLocalSegments, isIncompleteFlushUnit, extractStreamCommitUnits, detectLocalServerSlots, detectLocalServerSlotsDirect, getRecommendedOllamaModel, getDefaultRecommendedModelForTarget, matchesRecommendedLmStudioModel, parseProbeModelEntries, parseProbeModels, detectTranslationModelFamily, toPlamoLangCode, isOllamaEndpointUrl, resolveOllamaApiUrl, buildOpenAiTranslationPayload, cleanLocalLlmOutput, getOllamaInstallInfo, pullRecommendedOllamaModel, deleteRecommendedOllamaModel, downloadRecommendedLmStudioModel, fetchWithTimeout, readJsonWithTimeout, normalizeSettings, hashText, isBlockedAddressHost, assertHttpUrl, looksLikeTargetLang, detectTextLanguage, detectLatinDocumentLanguage, toMyMemoryLangCode, detectMyMemorySourceLangClient, createTranslationClient, translateWithOpenAiDirect, detectLocalModels, detectLocalModelsDirect, findStreamCommitBoundary, createStreamSession, getBergamotModelSpec, resolveBergamotRoute, splitMixedBergamotLine, detectBergamotSegmentLang, validateBergamotManifest, prepareBergamotSegments, reassembleBergamotSegments, resolveBergamotPair, resolveBergamotDefaultPair, createBergamotManager, buildBergamotWorkerSource };`,
   );
   return factory(host);
 }
@@ -7178,15 +7178,45 @@ test("glossary parser, built-in preset resolution, exclusions, and Korean josa f
     [],
   );
 
-  // Non-ko target still preserves language-agnostic DNT terms
-  const activeJa = utils.resolveActiveGlossaryEntries({
-    targetLang: "ja",
+  // Multilingual CJK 2-tier presets (ja, zh-CN, zh-TW) + DNT-only fallback for other languages (e.g. de)
+  const activeJaBergamot = utils.resolveActiveGlossaryEntries(
+    { targetLang: "ja", engine: "bergamot", glossaryEnabled: true, glossaryBuiltinPreset: true },
+    { engine: "bergamot" },
+  );
+  const activeJaLlm = utils.resolveActiveGlossaryEntries(
+    { targetLang: "ja", engine: "openai-compatible", glossaryEnabled: true, glossaryBuiltinPreset: true },
+    { engine: "openai-compatible" },
+  );
+  assert.ok(activeJaBergamot.some((e) => e.source === "pull request" && e.target === "プルリクエスト"));
+  assert.ok(activeJaBergamot.some((e) => e.source === "race condition" && e.target === "競合状態"));
+  assert.equal(activeJaBergamot.some((e) => e.source === "branch"), false);
+  assert.ok(activeJaLlm.some((e) => e.source === "branch" && e.target === "ブランチ" && e.tier === "llm"));
+
+  const activeZhCnLlm = utils.resolveActiveGlossaryEntries(
+    { targetLang: "zh-CN", engine: "openai-compatible", glossaryEnabled: true, glossaryBuiltinPreset: true },
+    { engine: "openai-compatible" },
+  );
+  assert.ok(activeZhCnLlm.some((e) => e.source === "race condition" && e.target === "竞态条件"));
+  assert.ok(activeZhCnLlm.some((e) => e.source === "thread" && e.target === "线程" && e.tier === "llm"));
+
+  const activeZhTwLlm = utils.resolveActiveGlossaryEntries(
+    { targetLang: "zh-TW", engine: "openai-compatible", glossaryEnabled: true, glossaryBuiltinPreset: true },
+    { engine: "openai-compatible" },
+  );
+  assert.ok(activeZhTwLlm.some((e) => e.source === "race condition" && e.target === "競態條件"));
+  assert.ok(activeZhTwLlm.some((e) => e.source === "thread" && e.target === "執行緒" && e.tier === "llm"));
+
+  // Non-CJK target still preserves language-agnostic DNT terms cleanly
+  const activeDe = utils.resolveActiveGlossaryEntries({
+    targetLang: "de",
     glossaryEnabled: true,
     glossaryBuiltinPreset: true,
     glossaryCustomText: "",
   });
-  assert.ok(activeJa.some((e) => e.source === "TypeScript" && e.target === "TypeScript"));
-  assert.equal(activeJa.some((e) => e.source === "pull request"), false);
+  assert.equal(utils.hasBuiltinTranslatedGlossary("de"), false);
+  assert.equal(utils.hasBuiltinTranslatedGlossary("ja"), true);
+  assert.ok(activeDe.some((e) => e.source === "TypeScript" && e.target === "TypeScript"));
+  assert.equal(activeDe.some((e) => e.source === "pull request"), false);
 
   // Korean josa fixer: Hangul batchim, rieul exception, English acronyms, tech nouns, and false-positive guards
   assert.equal(utils.fixKoreanJosaAfterTerm("데드락", "를 피해야"), "을 피해야");
@@ -7575,10 +7605,11 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
     "Bergamot-only mode should not display Tier 2 LLM-only chips",
   );
 
-  // Switch engine to openai-compatible -> Tier 2 LLM chips appear
+  // Switch engine to openai-compatible & targetLang to ja -> Tier 2 Japanese LLM chips appear
   store.set("settings", {
     ...store.get("settings"),
     engine: "openai-compatible",
+    targetLang: "ja",
   });
   const treeLlm = renderTree();
   const llmChips = findNodes(
@@ -7586,9 +7617,14 @@ test("Settings UI renders glossary section, toggles preset preview, and supports
     (n) => n.type === "span" && String(n.props?.className || "").includes("t3x-tt-glossary-chip-llm"),
   );
   assert.ok(llmChips.length >= 50, "Local LLM mode should include Tier 2 context-aware chips");
+  assert.ok(
+    llmChips.some((c) => String(c.children?.[0] || "").includes("branch → ブランチ")),
+    "Japanese target should show localized Tier 2 LLM chips",
+  );
   store.set("settings", {
     ...store.get("settings"),
     engine: "bergamot",
+    targetLang: "ko",
   });
 
   // Quick-add a custom term
