@@ -6,6 +6,7 @@ const AUTO_SETTLE_MS = 700;
 const STREAM_THROTTLE_MS = 250;
 const STREAM_FOLLOWUP_MS = 120;
 const SCAN_THROTTLE_MS = 120;
+const LIVE_HEADING_SETTLE_MS = 450;
 
 const translationClient = createTranslationClient(host);
 const bubbleStates = new WeakMap();
@@ -14,10 +15,9 @@ const liveStates = new WeakMap();
 const knownLiveButtons = new Set();
 const standaloneStates = new WeakMap();
 const knownStandaloneBodies = new Set();
+const observedDocuments = new Map();
 
 let disposed = false;
-let observer = null;
-let scrollHandler = null;
 let scanTimer = null;
 let scanPending = false;
 const mountTime = Date.now();
@@ -269,16 +269,17 @@ async function runTranslation(row, { force = false } = {}) {
 
   let header = getBubbleHeader(row);
   if (!header) return;
+  const toggle = getBubbleToggle(row, header) || header;
 
   if (
-    header.hasAttribute("aria-expanded") &&
-    header.getAttribute("aria-expanded") !== "true"
+    toggle.hasAttribute?.("aria-expanded") &&
+    toggle.getAttribute("aria-expanded") !== "true"
   ) {
     const expandToken = {};
     state.loading = true;
     state.loadingOwner = expandToken;
     updateButtonAppearance(row, state, settings);
-    clickElementSafely(header);
+    clickElementSafely(toggle);
     const loaded = await waitForBubbleContent(row);
     if (state.loadingOwner === expandToken) {
       state.loading = false;
@@ -432,17 +433,18 @@ async function runStreamStep(row, { flush = false } = {}) {
 
   let header = getBubbleHeader(row);
   if (!header) return;
+  const toggle = getBubbleToggle(row, header) || header;
 
   if (
-    header.hasAttribute("aria-expanded") &&
-    header.getAttribute("aria-expanded") !== "true"
+    toggle.hasAttribute?.("aria-expanded") &&
+    toggle.getAttribute("aria-expanded") !== "true"
   ) {
     const expandToken = {};
     state.loading = true;
     state.loadingOwner = expandToken;
     state.streamLoadingOwner = expandToken;
     updateButtonAppearance(row, state, settings);
-    clickElementSafely(header);
+    clickElementSafely(toggle);
     const loaded = await waitForBubbleContent(row);
     if (state.loadingOwner === expandToken) {
       state.loading = false;
@@ -571,7 +573,8 @@ function attachBubbleButton(row) {
 
   let btn = header.querySelector(':scope > [data-t3x-tt="btn"]');
   if (!btn) {
-    btn = document.createElement("button");
+    const targetDoc = row.ownerDocument || header.ownerDocument || document;
+    btn = targetDoc.createElement("button");
     btn.type = "button";
     btn.className = "t3x-tt-btn";
     btn.setAttribute("data-t3x-tt", "btn");
@@ -747,9 +750,12 @@ function getLiveState(btn) {
       usedFallback: false,
       targetLang: "",
       lastObservedText: "",
+      lastCommittedSource: "",
+      sourceKind: "clamp",
       inflight: false,
       needsFollowup: false,
       timer: null,
+      settleTimer: null,
       parallelFeedTimer: null,
       userDismissed: false,
       autoExpandedOnce: false,
@@ -767,6 +773,10 @@ function cleanupLiveButton(btn) {
   if (state.timer) {
     clearTimeout(state.timer);
     state.timer = null;
+  }
+  if (state.settleTimer) {
+    clearTimeout(state.settleTimer);
+    state.settleTimer = null;
   }
   if (state.parallelFeedTimer) {
     clearTimeout(state.parallelFeedTimer);
@@ -803,6 +813,7 @@ function syncLiveBoxRender(btn, state, settings) {
       attrValue: "live-result",
       className: "t3x-tt-result t3x-tt-live-result",
       allowRetrySettings: false,
+      doc: btn.ownerDocument || null,
     });
     btn.insertAdjacentElement("afterend", box);
     state.box = box;
@@ -820,6 +831,10 @@ function syncLiveBoxRender(btn, state, settings) {
         clearTimeout(state.timer);
         state.timer = null;
       }
+      if (state.settleTimer) {
+        clearTimeout(state.settleTimer);
+        state.settleTimer = null;
+      }
       if (state.parallelFeedTimer) {
         clearTimeout(state.parallelFeedTimer);
         state.parallelFeedTimer = null;
@@ -827,13 +842,31 @@ function syncLiveBoxRender(btn, state, settings) {
       syncLiveBoxRender(btn, state, getSettings());
     },
     applyMode: (mode) => {
-      if (mode === "replace") {
+      if (mode === "replace" && state.sourceKind === "clamp") {
         btn.setAttribute("data-t3x-tt-live", "replace");
       } else {
         btn.removeAttribute("data-t3x-tt-live");
       }
     },
   });
+}
+
+function scheduleLiveHeadingFlush(btn, expectedText) {
+  if (disposed || !btn || !btn.isConnected) return;
+  const state = getLiveState(btn);
+  if (state.settleTimer) {
+    clearTimeout(state.settleTimer);
+    state.settleTimer = null;
+  }
+  state.settleTimer = setTimeout(() => {
+    state.settleTimer = null;
+    if (disposed || !btn.isConnected || liveStates.get(btn) !== state) return;
+    if (state.inflight || state.userDismissed) return;
+    const currentText = extractLiveThoughtText(btn);
+    if (currentText && currentText === expectedText) {
+      runLiveStreamStep(btn, { flush: true });
+    }
+  }, LIVE_HEADING_SETTLE_MS);
 }
 
 function scheduleLiveStreamTick(btn, delayMs) {
@@ -858,7 +891,7 @@ function scheduleLiveStreamTick(btn, delayMs) {
   }, delayMs);
 }
 
-async function runLiveStreamStep(btn) {
+async function runLiveStreamStep(btn, { flush = false } = {}) {
   if (disposed || !btn || !btn.isConnected) return;
   const settings = getSettings();
   const state = getLiveState(btn);
@@ -879,6 +912,11 @@ async function runLiveStreamStep(btn) {
     state.session = createStreamSession(translationClient);
   }
 
+  if (state.settleTimer) {
+    clearTimeout(state.settleTimer);
+    state.settleTimer = null;
+  }
+
   state.inflight = true;
   state.error = null;
   const paintLiveToken = createTokenPaintThrottle((partial) => {
@@ -895,12 +933,15 @@ async function runLiveStreamStep(btn) {
     state.usedEngine = partial.usedEngine;
     state.usedFallback = Boolean(partial.usedFallback);
     state.targetLang = settings.targetLang;
+    if (partial.committedSource) {
+      state.lastCommittedSource = partial.committedSource;
+    }
     state.error = null;
     syncLiveBoxRender(btn, state, getSettings());
   });
   try {
     const res = await state.session.step(sourceText, settings, {
-      flush: false,
+      flush,
       onPartial: (partial) => paintLiveToken.push(partial),
     });
     paintLiveToken.cancel();
@@ -912,13 +953,22 @@ async function runLiveStreamStep(btn) {
     ) {
       return;
     }
-    if (res.hasCommitted) {
+    if (res.hasCommitted || (flush && res.translatedText)) {
       state.translatedText = res.translatedText;
       state.pendingTail = res.pendingTail;
       state.usedEngine = res.usedEngine;
       state.usedFallback = Boolean(res.usedFallback);
       state.targetLang = settings.targetLang;
+      state.lastCommittedSource = res.committedSource || sourceText;
       state.error = null;
+    } else if (
+      state.translatedText &&
+      !sourceText.startsWith(state.lastCommittedSource || "")
+    ) {
+      // Clear stale translation when liveThoughtLine swaps to a new heading (헤딩 교체 시 이전 번역 제거).
+      state.translatedText = "";
+      state.pendingTail = "";
+      state.lastCommittedSource = "";
     }
   } catch (error) {
     if (
@@ -939,6 +989,13 @@ async function runLiveStreamStep(btn) {
       syncLiveBoxRender(btn, state, getSettings());
       if (followup && !state.userDismissed) {
         scheduleLiveStreamTick(btn, STREAM_FOLLOWUP_MS);
+      } else if (
+        !flush &&
+        !state.userDismissed &&
+        (state.pendingTail || !state.translatedText) &&
+        sourceText.length <= 400
+      ) {
+        scheduleLiveHeadingFlush(btn, sourceText);
       }
     }
   }
@@ -970,7 +1027,8 @@ function syncCollapsedSummaryRender(row, settings) {
 
   let summaryEl = existing;
   if (!summaryEl || !summaryEl.isConnected) {
-    summaryEl = document.createElement("span");
+    const targetDoc = row.ownerDocument || header.ownerDocument || document;
+    summaryEl = targetDoc.createElement("span");
     summaryEl.className = "t3x-tt-summary";
     summaryEl.setAttribute("data-t3x-tt", "summary");
     origSpan.insertAdjacentElement("afterend", summaryEl);
@@ -1110,10 +1168,11 @@ function attachUserCollapseTracker(row, state) {
   if (state.headerListenerAttached) return;
   const header = getBubbleHeader(row);
   if (!header) return;
+  const toggle = getBubbleToggle(row, header) || header;
   state.headerListenerAttached = true;
-  header.addEventListener("click", () => {
+  toggle.addEventListener("click", () => {
     if (programmaticClick) return;
-    if (header.getAttribute("aria-expanded") === "true") {
+    if (toggle.getAttribute?.("aria-expanded") === "true") {
       state.userCollapsed = true;
     }
   });
@@ -1123,22 +1182,27 @@ function maybeAutoExpandRow(row, state, settings) {
   if (!settings.autoExpandReasoning) return;
   if (state.userCollapsed || state.autoExpandedOnce) return;
   const header = getBubbleHeader(row);
-  if (!header || !header.hasAttribute("aria-expanded")) return;
-  if (header.getAttribute("aria-expanded") === "true") {
+  if (!header) return;
+  const toggle = getBubbleToggle(row, header) || header;
+  if (!toggle.hasAttribute?.("aria-expanded")) return;
+  if (toggle.getAttribute("aria-expanded") === "true") {
     state.autoExpandedOnce = true;
     return;
   }
   const thinking = isBubbleThinking(row, header);
   if (!thinking && !state.eligibleForAutoExpand) return;
   state.autoExpandedOnce = true;
-  clickElementSafely(header);
+  clickElementSafely(toggle);
 }
 
-function scanLiveWorkRows(settings) {
-  if (disposed || typeof document === "undefined") return;
-  const liveButtons = new Set(
-    document.querySelectorAll('button[class*="group/live-work"]'),
-  );
+function scanLiveWorkRows(settings, docs = getActiveDocuments()) {
+  if (disposed || docs.length === 0) return;
+  const liveButtons = new Set();
+  for (const doc of docs) {
+    for (const btn of doc.querySelectorAll('button[class*="group/live-work"]')) {
+      liveButtons.add(btn);
+    }
+  }
 
   for (const prevBtn of [...knownLiveButtons]) {
     if (!prevBtn.isConnected || !liveButtons.has(prevBtn)) {
@@ -1147,11 +1211,12 @@ function scanLiveWorkRows(settings) {
   }
 
   for (const btn of liveButtons) {
-    const text = extractLiveThoughtText(btn);
-    const hasShine = Boolean(btn.querySelector(".live-tool-shine"));
+    const liveSource = getLiveThoughtSource(btn);
+    const text = liveSource?.text || "";
+    const isLive = hasLiveActivityIndicator(btn);
+    const labelText = (extractTextFromHidden(btn) || "").trim();
     const isThinkingBtn =
-      Boolean(text) ||
-      (hasShine && THINKING_LABEL_RE.test((btn.textContent || "").trim()));
+      Boolean(text) || (isLive && THINKING_LABEL_RE.test(labelText));
 
     if (
       settings.autoExpandReasoning &&
@@ -1176,6 +1241,7 @@ function scanLiveWorkRows(settings) {
       continue;
     }
     const state = getLiveState(btn);
+    state.sourceKind = liveSource.kind;
     if (state.userDismissed) continue;
     if (
       !state.translatedText &&
@@ -1185,6 +1251,10 @@ function scanLiveWorkRows(settings) {
       continue;
     }
     if (text !== state.lastObservedText) {
+      if (state.settleTimer) {
+        clearTimeout(state.settleTimer);
+        state.settleTimer = null;
+      }
       state.lastObservedText = text;
       state.error = null;
       scheduleLiveStreamTick(btn, STREAM_THROTTLE_MS);
@@ -1290,10 +1360,11 @@ function cleanupStandaloneBody(bodyEl) {
 function ensureStandaloneBar(bodyEl, state, settings) {
   let bar = state.bar;
   if (!bar || !bar.isConnected) {
-    bar = document.createElement("div");
+    const targetDoc = bodyEl.ownerDocument || document;
+    bar = targetDoc.createElement("div");
     bar.className = "t3x-tt-standalone-bar";
     bar.setAttribute("data-t3x-tt", "standalone-bar");
-    const btn = document.createElement("button");
+    const btn = targetDoc.createElement("button");
     btn.type = "button";
     btn.className = "t3x-tt-btn";
     btn.setAttribute("data-t3x-tt", "btn");
@@ -1522,14 +1593,16 @@ async function onStandaloneButtonClick(bodyEl) {
 
 // Detect standalone s1 reasoning bodies rendered outside div[data-v2-item-type="reasoning"]
 // when a turn emits pure reasoning without tool calls (도구 호출 없는 단독 s1 추론 본문 감지).
-function scanStandaloneReasoningBodies(settings) {
-  if (disposed || typeof document === "undefined") return;
+function scanStandaloneReasoningBodies(settings, docs = getActiveDocuments()) {
+  if (disposed || docs.length === 0) return;
   const candidates = new Set();
-  for (const el of document.querySelectorAll(
-    "div.cursor-auto.ms-7.max-h-96.overflow-auto.select-text",
-  )) {
-    if (el.closest('div[data-v2-item-type="reasoning"]')) continue;
-    candidates.add(el);
+  for (const doc of docs) {
+    for (const el of doc.querySelectorAll(
+      "div.cursor-auto.ms-7.max-h-96.overflow-auto.select-text",
+    )) {
+      if (el.closest?.('div[data-v2-item-type="reasoning"]')) continue;
+      candidates.add(el);
+    }
   }
 
   for (const prev of [...knownStandaloneBodies]) {
@@ -1655,8 +1728,19 @@ function hydrateRowFromCacheOrSnapshot(row, state, settings) {
   }
 }
 
+function getActiveDocuments() {
+  const docs = [];
+  if (typeof document !== "undefined") docs.push(document);
+  for (const doc of observedDocuments.keys()) {
+    if (doc && !docs.includes(doc)) docs.push(doc);
+  }
+  return docs;
+}
+
 function scanReasoningRows() {
-  if (disposed || typeof document === "undefined") return;
+  if (disposed) return;
+  const docs = getActiveDocuments();
+  if (docs.length === 0) return;
   const settings = getSettings();
 
   // Prune detached rows and cancel any pending timers to avoid timer/reference leaks
@@ -1682,11 +1766,12 @@ function scanReasoningRows() {
 
   // Process standalone bodies first so any unmounting s1 container records its snapshot
   // before newly mounted div[data-v2-item-type="reasoning"] rows hydrate from it.
-  scanStandaloneReasoningBodies(settings);
+  scanStandaloneReasoningBodies(settings, docs);
 
-  const rows = [
-    ...document.querySelectorAll('div[data-v2-item-type="reasoning"]'),
-  ];
+  const rows = [];
+  for (const doc of docs) {
+    rows.push(...doc.querySelectorAll('div[data-v2-item-type="reasoning"]'));
+  }
 
   const newRows = rows.filter((row) => !bubbleStates.has(row));
   const isHistoryBatch =
@@ -1710,7 +1795,7 @@ function scanReasoningRows() {
     scheduleAutoTranslate(row, settings);
   }
 
-  scanLiveWorkRows(settings);
+  scanLiveWorkRows(settings, docs);
 }
 
 function scheduleScan() {
@@ -1749,11 +1834,84 @@ function isOwnMutation(mutation) {
   return false;
 }
 
-function ensureObserver() {
-  if (observer || disposed || typeof MutationObserver !== "function") return;
-  if (!document.body) return;
+function cleanupDomForDocument(doc) {
+  if (!doc) return;
+  for (const el of doc.querySelectorAll("[data-t3x-tt]")) {
+    el.remove();
+  }
+  for (const el of doc.querySelectorAll("[data-t3x-tt-mode]")) {
+    el.removeAttribute("data-t3x-tt-mode");
+  }
+  for (const el of doc.querySelectorAll("[data-t3x-tt-live]")) {
+    el.removeAttribute("data-t3x-tt-live");
+  }
+  for (const el of doc.querySelectorAll("[data-t3x-tt-summary]")) {
+    el.removeAttribute("data-t3x-tt-summary");
+  }
+}
 
-  observer = new MutationObserver((mutations) => {
+function unobserveDocument(doc, { cleanupDom = false } = {}) {
+  const entry = observedDocuments.get(doc);
+  if (entry) {
+    entry.observer?.disconnect();
+    const view =
+      doc?.defaultView ||
+      (entry.isMain && typeof window !== "undefined" ? window : null);
+    if (entry.scrollHandler && view?.removeEventListener) {
+      view.removeEventListener("scroll", entry.scrollHandler, true);
+    }
+    if (entry.pagehideHandler && view?.removeEventListener) {
+      view.removeEventListener("pagehide", entry.pagehideHandler);
+    }
+    observedDocuments.delete(doc);
+  }
+
+  if (cleanupDom && doc) {
+    for (const row of [...knownRows]) {
+      if (row.ownerDocument === doc) {
+        const state = bubbleStates.get(row);
+        if (state?.autoTimer) {
+          clearTimeout(state.autoTimer);
+          state.autoTimer = null;
+        }
+        if (state?.streamTimer) {
+          clearTimeout(state.streamTimer);
+          state.streamTimer = null;
+        }
+        if (state?.parallelFeedTimer) {
+          clearTimeout(state.parallelFeedTimer);
+          state.parallelFeedTimer = null;
+        }
+        knownRows.delete(row);
+      }
+    }
+    for (const btn of [...knownLiveButtons]) {
+      if (btn.ownerDocument === doc) {
+        cleanupLiveButton(btn);
+      }
+    }
+    for (const bodyEl of [...knownStandaloneBodies]) {
+      if (bodyEl.ownerDocument === doc) {
+        cleanupStandaloneBody(bodyEl);
+      }
+    }
+    cleanupDomForDocument(doc);
+  }
+}
+
+function ensureObserverForDocument(doc) {
+  if (!doc || disposed || !doc.body) return;
+  if (observedDocuments.has(doc)) return;
+
+  const isMain = typeof document !== "undefined" && doc === document;
+  const view =
+    doc.defaultView || (isMain && typeof window !== "undefined" ? window : null);
+  const MO =
+    view?.MutationObserver ||
+    (typeof MutationObserver === "function" ? MutationObserver : null);
+  if (typeof MO !== "function") return;
+
+  const docObserver = new MO((mutations) => {
     let relevant = false;
     let hasAddedReasoning = false;
     for (const m of mutations) {
@@ -1780,22 +1938,50 @@ function ensureObserver() {
     }
   });
 
-  observer.observe(document.body, {
+  docObserver.observe(doc.body, {
     childList: true,
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["aria-expanded", "aria-label", "data-v2-item-type"],
+    attributeFilter: [
+      "aria-expanded",
+      "aria-label",
+      "data-v2-item-type",
+      "data-streaming",
+    ],
   });
-  if (!scrollHandler && typeof window !== "undefined") {
+
+  let scrollHandler = null;
+  if (view?.addEventListener) {
     scrollHandler = () => {
       if (getSettings().translateCollapsedSummary) {
         scheduleScan();
       }
     };
-    window.addEventListener("scroll", scrollHandler, true);
+    view.addEventListener("scroll", scrollHandler, true);
   }
+
+  let pagehideHandler = null;
+  if (!isMain && view?.addEventListener) {
+    pagehideHandler = () => {
+      unobserveDocument(doc, { cleanupDom: true });
+    };
+    view.addEventListener("pagehide", pagehideHandler);
+  }
+
+  observedDocuments.set(doc, {
+    observer: docObserver,
+    scrollHandler,
+    pagehideHandler,
+    isMain,
+  });
   scanReasoningRows();
+}
+
+function ensureObserver() {
+  if (typeof document !== "undefined") {
+    ensureObserverForDocument(document);
+  }
 }
 
 function ThoughtOverlay({ embedded }) {
@@ -1806,6 +1992,32 @@ function ThoughtOverlay({ embedded }) {
   }, [embedded]);
 
   return null;
+}
+
+// Mounts inside both main windows and popout threads (`chat.header`), registering each ownerDocument.
+// (팝아웃 창에서는 chat.overlay가 마운트되지 않으므로 chat.header 브릿지로 문서 관찰 등록).
+function ChatHeaderDocumentBridge() {
+  const ref =
+    typeof React.useRef === "function" ? React.useRef(null) : { current: null };
+  React.useEffect(() => {
+    const doc = ref.current?.ownerDocument;
+    if (doc && doc.body) {
+      ensureObserverForDocument(doc);
+      scheduleScan();
+    }
+  }, []);
+  return React.createElement("span", {
+    ref: (el) => {
+      ref.current = el;
+      const doc = el?.ownerDocument;
+      if (doc && doc.body && !observedDocuments.has(doc)) {
+        ensureObserverForDocument(doc);
+        scheduleScan();
+      }
+    },
+    hidden: true,
+    "data-t3x-tt-bridge": "header",
+  });
 }
 
 const offSettings = host.storage.subscribe("settings", () => {
@@ -1825,6 +2037,11 @@ const offSettings = host.storage.subscribe("settings", () => {
 });
 
 host.register("chat.overlay", ThoughtOverlay);
+try {
+  host.register("chat.header", ChatHeaderDocumentBridge);
+} catch {
+  // Ignore on minimal test mocks that only accept chat.overlay.
+}
 host.settings(Settings);
 
 if (typeof document !== "undefined" && document.body) {
@@ -1835,11 +2052,8 @@ return () => {
   disposed = true;
   translationClient.dispose?.();
   offSettings?.();
-  observer?.disconnect();
-  observer = null;
-  if (scrollHandler && typeof window !== "undefined") {
-    window.removeEventListener("scroll", scrollHandler, true);
-    scrollHandler = null;
+  for (const doc of [...observedDocuments.keys()]) {
+    unobserveDocument(doc, { cleanupDom: true });
   }
   clearTimeout(scanTimer);
   scanTimer = null;
@@ -1878,17 +2092,6 @@ return () => {
   knownStandaloneBodies.clear();
 
   if (typeof document !== "undefined") {
-    for (const el of document.querySelectorAll("[data-t3x-tt]")) {
-      el.remove();
-    }
-    for (const el of document.querySelectorAll("[data-t3x-tt-mode]")) {
-      el.removeAttribute("data-t3x-tt-mode");
-    }
-    for (const el of document.querySelectorAll("[data-t3x-tt-live]")) {
-      el.removeAttribute("data-t3x-tt-live");
-    }
-    for (const el of document.querySelectorAll("[data-t3x-tt-summary]")) {
-      el.removeAttribute("data-t3x-tt-summary");
-    }
+    cleanupDomForDocument(document);
   }
 };

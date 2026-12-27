@@ -303,9 +303,11 @@ function findOfficialT3Dir(
   try {
     const psScript =
       "$env:PSModulePath = \"$PSHOME\\Modules\"; Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | " +
-      "ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | " +
-      "Where-Object { $_.DisplayName -like 'T3 Code (Beta)*' -and $_.InstallLocation } | " +
-      "Select-Object -ExpandProperty InstallLocation -First 1";
+      "ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; " +
+      "if ($p.DisplayName -like 'T3 Code (Beta)*') { " +
+      "if ($p.InstallLocation) { $p.InstallLocation } " +
+      "else { (Get-ItemProperty ('HKCU:\\Software\\' + $_.PSChildName) -ErrorAction SilentlyContinue).InstallLocation } } } | " +
+      "Where-Object { $_ } | Select-Object -First 1";
     const found = execSync(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
@@ -342,6 +344,96 @@ function getWindowsShortcutPath(env = process.env) {
     "Programs",
     `${APP_NAME}.lnk`,
   );
+}
+
+function readOfficialT3Version(officialDir) {
+  if (!officialDir) return null;
+  const asarPath = path.join(officialDir, "resources", "app.asar");
+  let fd = null;
+  try {
+    if (!fs.existsSync(asarPath)) return null;
+    fd = fs.openSync(asarPath, "r");
+    const preamble = Buffer.alloc(16);
+    if (fs.readSync(fd, preamble, 0, 16, 0) !== 16) return null;
+    const headerPayloadSize = preamble.readUInt32LE(4);
+    const jsonSize = preamble.readUInt32LE(12);
+    if (
+      headerPayloadSize < 8 ||
+      headerPayloadSize > 64 * 1024 * 1024 ||
+      jsonSize <= 0 ||
+      jsonSize > headerPayloadSize - 8
+    ) {
+      return null;
+    }
+    const headerBuf = Buffer.alloc(jsonSize);
+    if (fs.readSync(fd, headerBuf, 0, jsonSize, 16) !== jsonSize) return null;
+    const header = JSON.parse(headerBuf.toString("utf8"));
+    const pkgEntry = header?.files?.["package.json"];
+    const offset = Number(pkgEntry?.offset);
+    const size = Number(pkgEntry?.size);
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      size > 1024 * 1024
+    ) {
+      return null;
+    }
+    const dataStart = 8 + headerPayloadSize;
+    const pkgBuf = Buffer.alloc(size);
+    if (fs.readSync(fd, pkgBuf, 0, size, dataStart + offset) !== size) return null;
+    const pkg = JSON.parse(pkgBuf.toString("utf8"));
+    return typeof pkg?.version === "string" && pkg.version.trim()
+      ? pkg.version.trim()
+      : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors after read completion
+      }
+    }
+  }
+}
+
+// Non-traversing recursive removal to avoid Node 24 / Electron 44 Windows rmSync NTFS junction bugs
+// (NTFS junction/심볼릭 링크를 관통해 대상 폴더를 지우지 않도록 lstatSync 기반으로 링크만 제거).
+function removePathSafely(targetPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return false;
+    throw error;
+  }
+
+  if (stat.isSymbolicLink()) {
+    try {
+      fs.unlinkSync(targetPath);
+    } catch (error) {
+      if (error && (error.code === "EPERM" || error.code === "EISDIR")) {
+        fs.rmdirSync(targetPath);
+      } else {
+        throw error;
+      }
+    }
+    return true;
+  }
+
+  if (stat.isDirectory()) {
+    for (const entry of fs.readdirSync(targetPath)) {
+      removePathSafely(path.join(targetPath, entry));
+    }
+    fs.rmdirSync(targetPath);
+    return true;
+  }
+
+  fs.unlinkSync(targetPath);
+  return true;
 }
 
 function readInstalledMark(installDir) {
@@ -567,8 +659,7 @@ function cleanupPluginServerArtifacts({
     const outDir = path.join(path.dirname(serverDir), "t3x-out", pluginId);
 
     for (const target of [codeDir, dataDir, outDir]) {
-      if (fs.existsSync(target)) {
-        fs.rmSync(target, { recursive: true, force: true });
+      if (removePathSafely(target)) {
         removed.push(target);
       }
     }
@@ -599,8 +690,7 @@ function cleanupPluginServerArtifacts({
       path.join(localAppDataDir, "t3code-extensions"),
       path.join(localAppDataDir, "t3x-thought-translate"),
     ]) {
-      if (fs.existsSync(cacheDir)) {
-        fs.rmSync(cacheDir, { recursive: true, force: true });
+      if (removePathSafely(cacheDir)) {
         removed.push(cacheDir);
       }
     }
@@ -608,8 +698,7 @@ function cleanupPluginServerArtifacts({
 
   if (purgeProfile && isolated !== false && appDataDir) {
     const profileDir = path.join(appDataDir, PROFILE_NAME);
-    if (fs.existsSync(profileDir)) {
-      fs.rmSync(profileDir, { recursive: true, force: true });
+    if (removePathSafely(profileDir)) {
       removed.push(profileDir);
     }
   }
@@ -627,6 +716,8 @@ async function runInstall(opts, paths, meta) {
   }
 
   const officialDir = findOfficialT3Dir(opts.source);
+  const officialVersion =
+    process.platform === "win32" ? readOfficialT3Version(officialDir) : null;
   const modeLabel = opts.isolated
     ? "독립 모드 (--isolated, 포트 3775)"
     : "공유 모드 (기존 ~/.t3 세션·설정 유지)";
@@ -648,6 +739,9 @@ async function runInstall(opts, paths, meta) {
       `- 플러그인 자동 시드: ${opts.noSeed ? "사용 안 함 (--no-seed)" : "활성 (실패 시 순정 호스트로 폴백)"}`,
     );
     console.log(`- 공식 T3 Code 경로: ${officialDir}`);
+    if (officialVersion) {
+      console.log(`- 공식 T3 Code 버전: ${officialVersion}`);
+    }
     console.log(`- 설치 모드: ${modeLabel}`);
     console.log(`- 설치 대상 위치: ${installDir}`);
     return;
@@ -662,6 +756,20 @@ async function runInstall(opts, paths, meta) {
   console.log(
     `- 업스트림 호스트 v${upstream.pkg.version} (대상 T3 Code ${upstream.pkg.t3Version ?? "unknown"}) ${upstream.cached ? "캐시 사용" : "다운로드 완료"}`,
   );
+
+  if (
+    process.platform === "win32" &&
+    officialVersion &&
+    upstream.pkg?.t3Version &&
+    officialVersion !== upstream.pkg.t3Version
+  ) {
+    throw createCodedError(
+      Error,
+      "ERR_INSTALLER_T3_VERSION_MISMATCH",
+      `Official T3 Code version (${officialVersion}) does not match upstream target (${upstream.pkg.t3Version}).`,
+      { officialVersion, upstreamT3Version: upstream.pkg.t3Version },
+    );
+  }
 
   let seedState = null;
   if (!opts.noSeed) {
@@ -864,6 +972,8 @@ function formatCliError(error) {
       return `앱 폴더를 제거할 수 없습니다. 실행 중인 '${APP_NAME}'을 먼저 종료해 주세요. (${error.fsCode || msg}) [${code}]`;
     case "ERR_INSTALLER_MISSING_PLUGIN_DIR":
       return `설치 패키지 안에 plugin/ 폴더가 없어 설치를 진행할 수 없습니다. [${code}]`;
+    case "ERR_INSTALLER_T3_VERSION_MISMATCH":
+      return `공식 T3 Code 버전(${error.officialVersion ?? "unknown"})과 업스트림 호스트 대상 버전(${error.upstreamT3Version ?? "unknown"})이 일치하지 않습니다. 호환되는 --upstream-ref <태그>를 지정하거나 T3 Code 버전을 맞춰 주세요. [${code}]`;
     case "ERR_UPSTREAM_INVALID_REF":
       return `유효하지 않은 업스트림 태그/브랜치 이름입니다: ${error.ref ?? msg} [${code}]`;
     case "ERR_UPSTREAM_TAG_NOT_FOUND":
@@ -934,6 +1044,8 @@ module.exports = {
   resolvePaths,
   readBundleMetadata,
   findOfficialT3Dir,
+  readOfficialT3Version,
+  removePathSafely,
   getWindowsInstallDir,
   getWindowsShortcutPath,
   readInstalledMark,

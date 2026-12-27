@@ -54,7 +54,7 @@ T3 Code의 추론 버블에 `번역` / `원문` 버튼을 추가해 복사 없�
 
 [release-shield]: https://img.shields.io/github/v/release/earlydreamer/t3x-thought-translate?style=flat-square&color=5B5BD6
 [release-url]: https://github.com/earlydreamer/t3x-thought-translate/releases
-[host-shield]: https://img.shields.io/badge/T3_Code_Extensions-api_v6-1F2937?style=flat-square
+[host-shield]: https://img.shields.io/badge/T3_Code_Extensions-api_v10-1F2937?style=flat-square
 [host-url]: https://github.com/ZiHao256/t3code-extensions
 [license-shield]: https://img.shields.io/badge/license-MIT-blue?style=flat-square
 [license-url]: https://github.com/earlydreamer/t3x-thought-translate/blob/main/LICENSE

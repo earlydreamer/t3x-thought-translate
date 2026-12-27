@@ -124,7 +124,7 @@ test("plugin.json conforms to t3code-extensions manifest rules and referenced fi
   const iss = await fs.readFile(path.join(ROOT_DIR, "installer", "setup.iss"), "utf8");
 
   assert.match(manifest.id, /^[a-z0-9][a-z0-9.-]{1,63}$/);
-  assert.equal(manifest.apiVersion, 6);
+  assert.equal(manifest.apiVersion, 10);
   assert.ok(typeof manifest.name === "string" && manifest.name.length <= 60);
   assert.match(manifest.version, /^\d+\.\d+\.\d+/);
   assert.equal(pkg.version, manifest.version);
@@ -186,6 +186,7 @@ test("concatenated web entries compile inside new Function(host) and register/cl
 
   assert.equal(typeof cleanup, "function");
   assert.ok(mock.getSlots().has("chat.overlay"));
+  assert.ok(mock.getSlots().has("chat.header"));
   const SettingsComp = mock.getSettingsComponent();
   assert.equal(typeof SettingsComp, "function");
 
@@ -7944,5 +7945,624 @@ test("server custom glossary.tsv RPCs support atomic read/write, BOM, size cap, 
     assert.equal(formatted, "worktree\t워크트리\nT3 Code\n!deadlock");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Helper to load web/dom.js inside the same concatenated global scope as entries.web.
+async function loadDomUtils() {
+  const domSrc = await fs.readFile(path.join(ROOT_DIR, "web/dom.js"), "utf8");
+  return new Function(
+    `${domSrc}\n;\nreturn { EXPAND_WAIT_MS, THINKING_LABEL_RE, THOUGHT_LABEL_RE, DETAIL_STATUS_TEXT_RE, getBubbleHeader, getBubbleToggle, getDetailsWrap, isBubbleExpanded, hasLiveActivityIndicator, hasStreamingMarkdown, isBubbleThinking, isDetailStatusPlaceholder, extractTextFromHidden, extractReasoningText, getLiveThoughtSource, extractLiveThoughtText, extractCollapsedSummaryText, isStandaloneBodyLive, waitForBubbleContent };`,
+  )();
+}
+
+function makeTestElement(tag, { attrs = {}, className = "", children = [], childNodes = null, innerText = undefined, textContent = undefined, ownerDocument = null } = {}) {
+  const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+  const listeners = new Map();
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className,
+    classList: {
+      contains(tok) {
+        return new RegExp(`(?:^|\\s)${tok}(?:\\s|$)`).test(el.className || "");
+      },
+    },
+    children: [],
+    childNodes: [],
+    parentElement: null,
+    nextElementSibling: null,
+    previousElementSibling: null,
+    ownerDocument,
+    isConnected: true,
+    innerText,
+    textContent,
+    getAttribute(k) {
+      return attrMap.has(k) ? attrMap.get(k) : null;
+    },
+    hasAttribute(k) {
+      return attrMap.has(k);
+    },
+    setAttribute(k, v) {
+      attrMap.set(k, String(v));
+    },
+    removeAttribute(k) {
+      attrMap.delete(k);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    appendChild(child) {
+      child.parentElement = el;
+      if (child.nodeType === 1) {
+        const prev = el.children[el.children.length - 1];
+        if (prev) prev.nextElementSibling = child;
+        child.previousElementSibling = prev || null;
+        el.children.push(child);
+      }
+      el.childNodes.push(child);
+      return child;
+    },
+    insertAdjacentElement(pos, node) {
+      if (pos === "afterend" && el.parentElement) {
+        node.parentElement = el.parentElement;
+        const idx = el.parentElement.children.indexOf(el);
+        if (idx >= 0) {
+          el.parentElement.children.splice(idx + 1, 0, node);
+        } else {
+          el.parentElement.children.push(node);
+        }
+      }
+    },
+    remove() {
+      el.isConnected = false;
+      if (el.parentElement) {
+        el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+        el.parentElement.childNodes = el.parentElement.childNodes.filter((c) => c !== el);
+      }
+    },
+    click() {
+      const list = listeners.get("click") || [];
+      for (const fn of list) fn({ preventDefault() {}, stopPropagation() {} });
+    },
+    closest(sel) {
+      let cur = el;
+      while (cur) {
+        if (matchesSimpleSelector(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    matches(sel) {
+      return matchesSimpleSelector(el, sel);
+    },
+    querySelector(sel) {
+      return el.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      return querySimpleAll(el, sel);
+    },
+    getBoundingClientRect() {
+      return { width: 120, height: 40, top: 10, bottom: 50 };
+    },
+  };
+  for (const c of children) el.appendChild(c);
+  if (childNodes) {
+    el.childNodes = [...childNodes];
+  }
+  return el;
+}
+
+function makeTextNode(value) {
+  return { nodeType: 3, nodeValue: String(value) };
+}
+
+function matchesSimplePart(el, part) {
+  if (!el || el.nodeType !== 1) return false;
+  let rem = part.trim();
+  const tagMatch = rem.match(/^([a-zA-Z0-9-]+)/);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[1].toUpperCase()) return false;
+    rem = rem.slice(tagMatch[1].length);
+  }
+  const attrRe = /\[([a-zA-Z0-9_-]+)(?:(\*?=)"([^"]*)")?\]/g;
+  let m;
+  while ((m = attrRe.exec(rem)) !== null) {
+    const [, attr, op, val] = m;
+    if (!op) {
+      if (!el.hasAttribute(attr)) return false;
+    } else {
+      const actual = attr === "class" ? el.className || "" : el.getAttribute(attr);
+      if (actual === null) return false;
+      if (op === "=" && actual !== val) return false;
+      if (op === "*=" && !actual.includes(val)) return false;
+    }
+  }
+  const withoutAttrs = rem.replace(attrRe, "");
+  const classRe = /\.([a-zA-Z0-9_-]+)/g;
+  while ((m = classRe.exec(withoutAttrs)) !== null) {
+    if (!el.classList.contains(m[1])) return false;
+  }
+  return true;
+}
+
+function matchesSimpleSelector(el, selector) {
+  return selector.split(",").some((s) => matchesSimplePart(el, s.trim()));
+}
+
+function querySimpleAll(root, selector) {
+  const out = [];
+  const walk = (node, directOnly, chain) => {
+    for (const child of node.children || []) {
+      if (matchesSimplePart(child, chain[0])) {
+        if (chain.length === 1) {
+          if (!out.includes(child)) out.push(child);
+        } else {
+          walk(child, true, chain.slice(1));
+        }
+      }
+      if (!directOnly) {
+        walk(child, false, chain);
+      }
+    }
+  };
+  for (const raw of selector.split(",")) {
+    const s = raw.trim();
+    if (!s) continue;
+    if (s.startsWith(":scope >")) {
+      const parts = s.slice(":scope >".length).split(">").map((p) => p.trim());
+      walk(root, true, parts);
+    } else {
+      walk(root, false, [s]);
+    }
+  }
+  return out;
+}
+
+test("T3 Code 0.1.18: ActivityShimmerOverlay duplicate text still auto-expands live-work and flags standalone body live", async () => {
+  const dom = await loadDomUtils();
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combined = (await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))).join("\n;\n");
+
+  const shimmerText = makeTestElement("span", {
+    attrs: { "aria-hidden": "true" },
+    className: "live-activity-focus",
+    childNodes: [makeTextNode("Thinking")],
+  });
+  const realLabel = makeTestElement("span", {
+    childNodes: [makeTextNode("Thinking")],
+  });
+  let expandClicked = 0;
+  const liveBtn = makeTestElement("button", {
+    attrs: { "aria-expanded": "false", class: "group/live-work flex" },
+    className: "group/live-work flex",
+    children: [realLabel, shimmerText],
+  });
+  liveBtn.addEventListener("click", () => {
+    expandClicked += 1;
+    liveBtn.setAttribute("aria-expanded", "true");
+  });
+
+  const standaloneBody = makeTestElement("div", {
+    className: "cursor-auto ms-7 max-h-96 overflow-auto select-text",
+    children: [makeTestElement("p", { childNodes: [makeTextNode("Drafting plan")] })],
+  });
+  const siblingHeader = makeTestElement("div", {
+    children: [makeTestElement("span", { className: "live-activity-focus" })],
+  });
+  makeTestElement("div", { children: [siblingHeader, standaloneBody] });
+
+  assert.equal(dom.hasLiveActivityIndicator(liveBtn), true);
+  assert.equal(dom.extractTextFromHidden(liveBtn), "Thinking");
+  assert.equal(dom.isStandaloneBodyLive(standaloneBody), true);
+
+  const mock = createMockHost();
+  await mock.host.storage.set("settings", { autoExpandReasoning: true, autoTranslate: false, streamTranslate: false });
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = { innerHeight: 900, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    body: { tagName: "BODY" },
+    documentElement: { lang: "en" },
+    createElement: (tag) => makeTestElement(tag),
+    querySelectorAll(sel) {
+      if (sel === 'button[class*="group/live-work"]') return [liveBtn];
+      return [];
+    },
+    getElementById: () => null,
+  };
+  try {
+    const cleanup = new Function("host", combined)(mock.host);
+    assert.equal(expandClicked, 1);
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("T3 Code 0.1.18: WorkLogLine beside nests toggle inside header wrapper without breaking button attachment or controls lookup", async () => {
+  const dom = await loadDomUtils();
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combined = (await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))).join("\n;\n");
+
+  const detailsEl = makeTestElement("div", {
+    attrs: { id: "details-beside-1" },
+    children: [
+      makeTestElement("div", {
+        className: "chat-markdown",
+        children: [makeTestElement("p", { childNodes: [makeTextNode("Inspecting beside wrapper layout.")] })],
+      }),
+    ],
+  });
+  const toggleEl = makeTestElement("div", {
+    attrs: {
+      role: "button",
+      "aria-controls": "details-beside-1",
+      "aria-expanded": "true",
+      "aria-label": "Thought",
+    },
+    children: [makeTestElement("span", { childNodes: [makeTextNode("Thought")] })],
+  });
+  const besideEl = makeTestElement("span", { childNodes: [makeTextNode("2s")] });
+  const headerWrapper = makeTestElement("div", { children: [toggleEl, besideEl] });
+  const rowEl = makeTestElement("div", {
+    attrs: { "data-v2-item-type": "reasoning" },
+    children: [headerWrapper],
+  });
+
+  const mockDoc = {
+    body: { tagName: "BODY" },
+    documentElement: { lang: "en" },
+    createElement: (tag) => makeTestElement(tag, { ownerDocument: mockDoc }),
+    getElementById: (id) => (id === "details-beside-1" ? detailsEl : null),
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [rowEl];
+      return [];
+    },
+  };
+  rowEl.ownerDocument = mockDoc;
+  headerWrapper.ownerDocument = mockDoc;
+  toggleEl.ownerDocument = mockDoc;
+  detailsEl.ownerDocument = mockDoc;
+
+  assert.equal(dom.getBubbleHeader(rowEl), headerWrapper);
+  assert.equal(dom.getBubbleToggle(rowEl, headerWrapper), toggleEl);
+  assert.equal(dom.getDetailsWrap(rowEl, headerWrapper), detailsEl);
+  assert.equal(dom.isBubbleExpanded(rowEl, headerWrapper), true);
+
+  const mock = createMockHost();
+  await mock.host.storage.set("settings", { autoTranslate: false, autoExpandReasoning: false });
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = { innerHeight: 900, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = mockDoc;
+  try {
+    const cleanup = new Function("host", combined)(mock.host);
+    const attachedBtn = headerWrapper.querySelector(':scope > [data-t3x-tt="btn"]');
+    assert.ok(attachedBtn, "translate button should attach to header wrapper");
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("T3 Code 0.1.18: TurnItemDetailStatus placeholders are skipped while waitForBubbleContent resolves real markdown", async () => {
+  const dom = await loadDomUtils();
+  const koStatus = makeTestElement("div", {
+    className: "text-muted-foreground text-xs italic",
+    innerText: "출력을 불러오는 중…",
+    childNodes: [makeTextNode("출력을 불러오는 중…")],
+  });
+  const enStatus = makeTestElement("div", {
+    className: "text-muted-foreground text-xs italic",
+    innerText: "Loading output…",
+    childNodes: [makeTextNode("Loading output…")],
+  });
+  const normalDiv = makeTestElement("div", {
+    children: [makeTestElement("p", { childNodes: [makeTextNode("Loading output… should stay if plain paragraph")] })],
+  });
+  assert.equal(dom.isDetailStatusPlaceholder(koStatus), true);
+  assert.equal(dom.isDetailStatusPlaceholder(enStatus), true);
+  assert.equal(dom.isDetailStatusPlaceholder(normalDiv), false);
+
+  const detailsEl = makeTestElement("div", {
+    attrs: { id: "details-lazy-1" },
+    children: [koStatus],
+  });
+  const headerEl = makeTestElement("div", {
+    attrs: { role: "button", "aria-controls": "details-lazy-1", "aria-expanded": "true" },
+  });
+  const rowEl = makeTestElement("div", {
+    attrs: { "data-v2-item-type": "reasoning" },
+    children: [headerEl],
+  });
+  const mockDoc = {
+    getElementById: (id) => (id === "details-lazy-1" ? detailsEl : null),
+    defaultView: null,
+  };
+  rowEl.ownerDocument = mockDoc;
+  headerEl.ownerDocument = mockDoc;
+
+  assert.equal(dom.extractReasoningText(detailsEl), "");
+  assert.equal(dom.extractReasoningText(makeTestElement("div", { children: [normalDiv] })), "Loading output… should stay if plain paragraph");
+
+  const waitPromise = dom.waitForBubbleContent(rowEl, 300);
+  setTimeout(() => {
+    detailsEl.children.length = 0;
+    detailsEl.childNodes.length = 0;
+    detailsEl.appendChild(
+      makeTestElement("div", {
+        className: "chat-markdown",
+        children: [makeTestElement("p", { childNodes: [makeTextNode("Actual reasoning arrived.")] })],
+      }),
+    );
+  }, 50);
+
+  const hit = await waitPromise;
+  assert.ok(hit);
+  assert.equal(hit.text, "Actual reasoning arrived.");
+});
+
+test("T3 Code 0.1.18: 11-locale Thought labels are skipped in collapsed summary and French Réflexion uses static markdown check", async () => {
+  const dom = await loadDomUtils();
+  const localeLabels = [
+    "Denkt nach",
+    "Gedanke",
+    "Thinking",
+    "Thought",
+    "Pensando",
+    "Razonamiento",
+    "Réflexion",
+    "思考中",
+    "思考",
+    "생각 중",
+    "생각",
+    "Myślenie",
+    "Myśl",
+    "Raciocínio",
+    "Думает",
+    "Размышление",
+    "Tänker",
+    "Tanke",
+    "正在思考",
+    "已思考",
+  ];
+  for (const label of localeLabels) {
+    const header = makeTestElement("div", {
+      children: [makeTestElement("p", { children: [makeTestElement("span", { childNodes: [makeTextNode(label)] })] })],
+    });
+    assert.equal(dom.extractCollapsedSummaryText(header), "", `Expected ${label} to be skipped`);
+  }
+
+  const staticDetails = makeTestElement("div", {
+    attrs: { id: "fr-static" },
+    children: [makeTestElement("div", { className: "chat-markdown", childNodes: [makeTextNode("Done.")] })],
+  });
+  const streamingDetails = makeTestElement("div", {
+    attrs: { id: "fr-stream" },
+    children: [makeTestElement("div", { className: "chat-markdown", attrs: { "data-streaming": "" }, childNodes: [makeTextNode("Running.")] })],
+  });
+  const makeFrRow = (id, details) => {
+    const hdr = makeTestElement("div", {
+      attrs: { role: "button", "aria-controls": id, "aria-expanded": "true", "aria-label": "Réflexion" },
+    });
+    const row = makeTestElement("div", { attrs: { "data-v2-item-type": "reasoning" }, children: [hdr] });
+    const doc = { getElementById: (q) => (q === id ? details : null) };
+    row.ownerDocument = doc;
+    hdr.ownerDocument = doc;
+    return { row, hdr };
+  };
+
+  const completed = makeFrRow("fr-static", staticDetails);
+  const streaming = makeFrRow("fr-stream", streamingDetails);
+  assert.equal(dom.isBubbleThinking(completed.row, completed.hdr), false);
+  assert.equal(dom.isBubbleThinking(streaming.row, streaming.hdr), true);
+});
+
+test("T3 Code 0.1.18: liveThoughtLine heading swap flushes after 450ms settle and clears stale translation", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combined = (await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))).join("\n;\n");
+
+  const calls = [];
+  const mock = createMockHost({
+    serverCallImpl: async (_fn, payload) => {
+      calls.push(payload.text);
+      return {
+        translatedText: `KO:${payload.text}`,
+        usedEngine: "openai-compatible",
+        usedFallback: false,
+      };
+    },
+  });
+  await mock.host.storage.set("settings", {
+    autoTranslate: true,
+    streamTranslate: true,
+    autoExpandReasoning: false,
+    skipAlreadyTarget: false,
+    targetLang: "ko",
+    engine: "openai-compatible",
+    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "test-model",
+  });
+
+  const clampSpan = makeTestElement("span", {
+    className: "line-clamp-4",
+    childNodes: [makeTextNode("Inspecting auth middleware")],
+  });
+  const liveBtn = makeTestElement("button", {
+    attrs: { "aria-expanded": "true", class: "group/live-work" },
+    className: "group/live-work",
+    children: [clampSpan],
+  });
+  const wrapper = makeTestElement("div", { children: [liveBtn] });
+
+  let observerCb = null;
+  const mockDoc = {
+    body: { tagName: "BODY" },
+    documentElement: { lang: "en" },
+    createElement: (tag) => makeTestElement(tag, { ownerDocument: mockDoc }),
+    getElementById: () => null,
+    querySelectorAll(sel) {
+      if (sel === 'button[class*="group/live-work"]') return [liveBtn];
+      return [];
+    },
+  };
+  liveBtn.ownerDocument = mockDoc;
+  wrapper.ownerDocument = mockDoc;
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = { innerHeight: 900, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = mockDoc;
+  try {
+    const cleanup = new Function("host", combined)(mock.host);
+    // Initial heading waits throttle (250ms) + settle (450ms)
+    await new Promise((r) => setTimeout(r, 900));
+    assert.ok(calls.includes("Inspecting auth middleware"), `expected initial flush call, got ${JSON.stringify(calls)}`);
+    const box1 = wrapper.querySelector('[data-t3x-tt="live-result"]');
+    assert.ok(box1);
+    assert.equal(box1.querySelector(".t3x-tt-body").textContent, "KO:Inspecting auth middleware");
+
+    // Swap heading text (no trailing period)
+    clampSpan.childNodes = [makeTextNode("Updating token cache")];
+    observerCb?.([{ type: "characterData", target: clampSpan }]);
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.ok(calls.includes("Updating token cache"), `expected swapped heading flush, got ${JSON.stringify(calls)}`);
+    const box2 = wrapper.querySelector('[data-t3x-tt="live-result"]');
+    assert.ok(box2);
+    assert.equal(box2.querySelector(".t3x-tt-body").textContent, "KO:Updating token cache");
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test("T3 Code 0.1.18: chat.header bridge registers popout Document, scans via ownerDocument, and cleans up on pagehide", async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf8"));
+  const combined = (await Promise.all(manifest.entries.web.map((rel) => fs.readFile(path.join(ROOT_DIR, rel), "utf8")))).join("\n;\n");
+
+  const effectCleanups = [];
+  const mock = createMockHost();
+  mock.host.React.useEffect = (fn) => {
+    const ret = fn();
+    if (typeof ret === "function") effectCleanups.push(ret);
+  };
+  await mock.host.storage.set("settings", { autoTranslate: false, autoExpandReasoning: false });
+
+  const popListeners = new Map();
+  let popObserverDisconnected = false;
+  const popView = {
+    innerHeight: 800,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {
+        popObserverDisconnected = true;
+      }
+    },
+    addEventListener(type, fn) {
+      if (!popListeners.has(type)) popListeners.set(type, []);
+      popListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = popListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+  const popDetails = makeTestElement("div", {
+    attrs: { id: "pop-details-1" },
+    children: [makeTestElement("p", { childNodes: [makeTextNode("Popout reasoning body.")] })],
+  });
+  const popHeader = makeTestElement("div", {
+    attrs: { role: "button", "aria-controls": "pop-details-1", "aria-expanded": "true", "aria-label": "Thought" },
+  });
+  const popRow = makeTestElement("div", {
+    attrs: { "data-v2-item-type": "reasoning" },
+    children: [popHeader],
+  });
+  const popDoc = {
+    body: { tagName: "BODY" },
+    defaultView: popView,
+    createElement: (tag) => makeTestElement(tag, { ownerDocument: popDoc }),
+    getElementById: (id) => (id === "pop-details-1" ? popDetails : null),
+    querySelectorAll(sel) {
+      if (sel === 'div[data-v2-item-type="reasoning"]') return [popRow];
+      if (sel === "[data-t3x-tt]") return popHeader.querySelectorAll('[data-t3x-tt="btn"]');
+      return [];
+    },
+  };
+  popRow.ownerDocument = popDoc;
+  popHeader.ownerDocument = popDoc;
+  popDetails.ownerDocument = popDoc;
+
+  const mainDoc = {
+    body: { tagName: "BODY" },
+    documentElement: { lang: "en" },
+    createElement: (tag) => makeTestElement(tag, { ownerDocument: mainDoc }),
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  };
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.window = { innerHeight: 900, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = mainDoc;
+
+  try {
+    const cleanup = new Function("host", combined)(mock.host);
+    const Bridge = mock.getSlots().get("chat.header");
+    assert.equal(typeof Bridge, "function");
+    const vnode = Bridge();
+    vnode.props.ref({ ownerDocument: popDoc });
+    const btn = popHeader.querySelector(':scope > [data-t3x-tt="btn"]');
+    assert.ok(btn, "button should be attached in popout document");
+    assert.equal(btn.ownerDocument, popDoc);
+
+    // Fire pagehide on popout window -> disconnects observer & removes injected button
+    for (const fn of popListeners.get("pagehide") || []) fn();
+    assert.equal(popObserverDisconnected, true);
+    assert.equal(popHeader.querySelector(':scope > [data-t3x-tt="btn"]'), null);
+    while (effectCleanups.length) effectCleanups.pop()();
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.MutationObserver = prevMO;
   }
 });

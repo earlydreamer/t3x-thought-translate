@@ -45,24 +45,26 @@ function createResultContainerElement({
   attrValue = "result",
   className = "t3x-tt-result",
   allowRetrySettings = true,
+  doc = null,
 } = {}) {
-  const container = document.createElement("div");
+  const targetDoc = doc || document;
+  const container = targetDoc.createElement("div");
   container.className = className;
   container.setAttribute("data-t3x-tt", attrValue);
 
-  const meta = document.createElement("div");
+  const meta = targetDoc.createElement("div");
   meta.className = "t3x-tt-meta";
   meta.setAttribute("data-t3x-tt", "meta");
 
-  const badge = document.createElement("span");
+  const badge = targetDoc.createElement("span");
   badge.className = "t3x-tt-badge";
   meta.appendChild(badge);
 
-  const actions = document.createElement("span");
+  const actions = targetDoc.createElement("span");
   actions.className = "t3x-tt-actions";
 
   const makeActionBtn = (role) => {
-    const b = document.createElement("button");
+    const b = targetDoc.createElement("button");
     b.type = "button";
     b.className = "t3x-tt-action";
     b.setAttribute("data-t3x-tt-action", role);
@@ -78,10 +80,10 @@ function createResultContainerElement({
   }
   meta.appendChild(actions);
 
-  const body = document.createElement("div");
+  const body = targetDoc.createElement("div");
   body.className = "t3x-tt-body";
 
-  const tail = document.createElement("div");
+  const tail = targetDoc.createElement("div");
   tail.className = "t3x-tt-tail";
   tail.hidden = true;
 
@@ -102,6 +104,7 @@ function ensureResultContainer(detailsWrap) {
     attrValue: "result",
     className: "t3x-tt-result",
     allowRetrySettings: true,
+    doc: detailsWrap.ownerDocument || null,
   });
   detailsWrap.appendChild(container);
   return container;

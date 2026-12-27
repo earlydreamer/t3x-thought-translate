@@ -21,6 +21,7 @@ const {
 } = require("../installer/bundle-seed.cjs");
 
 const crypto = require("node:crypto");
+const zlib = require("node:zlib");
 
 const {
   buildArchiveUrl,
@@ -35,6 +36,8 @@ const {
   BUNDLE_ID,
   parseArgs,
   resolvePaths,
+  readOfficialT3Version,
+  removePathSafely,
   buildUninstallRegistryArgs,
   cleanupPluginServerArtifacts,
   removeWindowsInstalledApp,
@@ -401,6 +404,57 @@ test("buildDist generates clean plugin zip (default) and lightweight vendor-free
     assert.ok(installerDist && fs.existsSync(installerDist.zipPath));
     assert.ok(installerDist.zipSizeBytes < 200_000, "installer zip should stay lightweight without vendored host");
 
+    // Verify both generated archives use POSIX "/" separators, pass validateZipArchiveBuffer,
+    // and contain valid CRC-checked plugin.json (regression for Windows Compress-Archive backslash bug).
+    const readZipEntriesForTest = (buf) => {
+      let eocd = -1;
+      for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) {
+        if (buf.readUInt32LE(i) === 0x06054b50) {
+          eocd = i;
+          break;
+        }
+      }
+      assert.ok(eocd >= 0, "EOCD must exist");
+      const count = buf.readUInt16LE(eocd + 10);
+      let at = buf.readUInt32LE(eocd + 16);
+      const map = new Map();
+      for (let i = 0; i < count; i += 1) {
+        assert.equal(buf.readUInt32LE(at), 0x02014b50);
+        const method = buf.readUInt16LE(at + 10);
+        const crc = buf.readUInt32LE(at + 16);
+        const compSize = buf.readUInt32LE(at + 20);
+        const uncompSize = buf.readUInt32LE(at + 24);
+        const nameLen = buf.readUInt16LE(at + 28);
+        const extraLen = buf.readUInt16LE(at + 30);
+        const commentLen = buf.readUInt16LE(at + 32);
+        const localOffset = buf.readUInt32LE(at + 42);
+        const name = buf.subarray(at + 46, at + 46 + nameLen).toString("utf8");
+        assert.equal(name.includes("\\"), false, `ZIP entry must not contain backslash: ${name}`);
+        map.set(name, { method, crc, compSize, uncompSize, localOffset });
+        at += 46 + nameLen + extraLen + commentLen;
+      }
+      return map;
+    };
+    const pluginZipBuf = fs.readFileSync(pluginDist.zipPath);
+    const installerZipBuf = fs.readFileSync(installerDist.zipPath);
+    validateZipArchiveBuffer(pluginZipBuf);
+    validateZipArchiveBuffer(installerZipBuf);
+    const pluginZipEntries = readZipEntriesForTest(pluginZipBuf);
+    readZipEntriesForTest(installerZipBuf);
+    const manifestEntryName = `${pluginDist.bundleName}/plugin.json`;
+    assert.ok(pluginZipEntries.has(manifestEntryName));
+    assert.ok(pluginZipEntries.has(`${pluginDist.bundleName}/web/dom.js`));
+    const manifestEntry = pluginZipEntries.get(manifestEntryName);
+    const lfhNameLen = pluginZipBuf.readUInt16LE(manifestEntry.localOffset + 26);
+    const lfhExtraLen = pluginZipBuf.readUInt16LE(manifestEntry.localOffset + 28);
+    const dataStart = manifestEntry.localOffset + 30 + lfhNameLen + lfhExtraLen;
+    const rawManifest = pluginZipBuf.subarray(dataStart, dataStart + manifestEntry.compSize);
+    const unzippedManifest =
+      manifestEntry.method === 8 ? zlib.inflateRawSync(rawManifest) : rawManifest;
+    assert.equal(unzippedManifest.length, manifestEntry.uncompSize);
+    assert.equal(zlib.crc32(unzippedManifest) >>> 0, manifestEntry.crc);
+    assert.equal(JSON.parse(unzippedManifest.toString("utf8")).apiVersion, 10);
+
     // 1. Plugin-only dist contains only plugin files + LICENSE
     const manifest = JSON.parse(
       fs.readFileSync(path.join(ROOT_DIR, "plugin.json"), "utf8"),
@@ -629,7 +683,82 @@ test("installer security boundaries: fail-closed tag lookup, archive host/SHA-25
       formatCliError(Object.assign(new RangeError("slip"), { code: "ERR_ZIP_PATH_TRAVERSAL" })),
       /ZIP 아카이브.*ERR_ZIP_PATH_TRAVERSAL/,
     );
+    assert.match(
+      formatCliError(
+        Object.assign(new Error("mismatch"), {
+          code: "ERR_INSTALLER_T3_VERSION_MISMATCH",
+          officialVersion: "0.1.18",
+          upstreamT3Version: "0.1.17",
+        }),
+      ),
+      /0\.1\.18.*0\.1\.17.*ERR_INSTALLER_T3_VERSION_MISMATCH/,
+    );
   } finally {
     await fsp.rm(tmpCache, { recursive: true, force: true });
+  }
+});
+
+function buildMinimalAsarBuffer(pkgJson) {
+  const pkgBuf = Buffer.from(JSON.stringify(pkgJson), "utf8");
+  const headerJson = Buffer.from(
+    JSON.stringify({
+      files: {
+        "package.json": { size: pkgBuf.length, offset: "0" },
+      },
+    }),
+    "utf8",
+  );
+  const alignedSize = Math.ceil(headerJson.length / 4) * 4;
+  const headerPayloadSize = alignedSize + 8;
+  const preamble = Buffer.alloc(16);
+  preamble.writeUInt32LE(4, 0);
+  preamble.writeUInt32LE(headerPayloadSize, 4);
+  preamble.writeUInt32LE(headerPayloadSize - 4, 8);
+  preamble.writeUInt32LE(headerJson.length, 12);
+  const padding = Buffer.alloc(alignedSize - headerJson.length);
+  return Buffer.concat([preamble, headerJson, padding, pkgBuf]);
+}
+
+test("readOfficialT3Version parses minimal asar header and removePathSafely does not traverse junctions", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "t3x-asar-junc-"));
+  try {
+    const officialDir = path.join(tmpRoot, "official");
+    await fsp.mkdir(path.join(officialDir, "resources"), { recursive: true });
+    await fsp.writeFile(
+      path.join(officialDir, "resources", "app.asar"),
+      buildMinimalAsarBuffer({ name: "t3code", version: "0.1.18" }),
+    );
+    assert.equal(readOfficialT3Version(officialDir), "0.1.18");
+    assert.equal(readOfficialT3Version(path.join(tmpRoot, "missing")), null);
+
+    // Junction/symlink non-traversal verification
+    const externalDir = path.join(tmpRoot, "external-target");
+    await fsp.mkdir(externalDir, { recursive: true });
+    const keepFile = path.join(externalDir, "keep.txt");
+    await fsp.writeFile(keepFile, "must-survive", "utf8");
+
+    const homeDir = path.join(tmpRoot, "home");
+    const codeParent = path.join(homeDir, ".t3", "userdata", "t3x-server", "code");
+    await fsp.mkdir(codeParent, { recursive: true });
+    const junctionPath = path.join(codeParent, "t3x-thought-translate");
+    fs.symlinkSync(
+      externalDir,
+      junctionPath,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const removed = cleanupPluginServerArtifacts({
+      homeDir,
+      appDataDir: path.join(tmpRoot, "roaming"),
+      localAppDataDir: path.join(tmpRoot, "local"),
+      isolated: false,
+      keepCache: true,
+    });
+    assert.ok(removed.includes(junctionPath));
+    assert.equal(fs.existsSync(junctionPath), false);
+    assert.equal(fs.existsSync(keepFile), true);
+    assert.equal(removePathSafely(path.join(tmpRoot, "does-not-exist")), false);
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
